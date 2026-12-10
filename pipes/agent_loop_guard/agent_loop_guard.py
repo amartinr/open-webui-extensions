@@ -7,7 +7,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Pipe function that prevents AI agents from entering infinite tool-calling loops, without wasting tool results or burning LLM tokens. For DeepSeek-class models it also forces reasoning_content on assistant messages of tool-calling histories (required by the DeepSeek API contract, missing field silently degrades multi-turn reasoning). Opt-in per-request diagnostics behind the DEBUG_LOG valve.
 required_open_webui_version: 0.5.0
 requirements: httpx, pydantic
-version: 2.17.9
+version: 2.17.10
 licence: MIT
 """
 
@@ -263,6 +263,74 @@ def _force_reasoning_on_gateway_payload(body: dict) -> int:
     if not (has_tools or _history_has_tool_calls(messages)):
         return 0
     return _force_reasoning_content_on_assistant(messages)
+
+
+def _reasoning_replay_snapshot(messages: list) -> tuple[int, int, int, int]:
+    """Snapshot assistant reasoning state BEFORE the forcing step mutates it.
+
+    The forced placeholder overwrites missing/empty reasoning_content with a
+    single space, so the watchdog must inspect the rebuilt history first.
+
+    Returns (assistants, tool_call_assistants, with_reasoning_field,
+    real_reasoning). `with_reasoning_field` counts assistant messages that
+    already carry a reasoning_content key, including the explicit empty string
+    Open WebUI 0.13.5 adds to a tool-call turn when the reasoning format is
+    active. Any such key is evidence that the replay patch was applied.
+    """
+    assistants = tool_call_assistants = with_reasoning_field = real_reasoning = 0
+    for msg in messages if isinstance(messages, list) else []:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        assistants += 1
+        if isinstance(msg.get("tool_calls"), list) and msg["tool_calls"]:
+            tool_call_assistants += 1
+        if "reasoning_content" in msg:
+            with_reasoning_field += 1
+            value = msg.get("reasoning_content")
+            if isinstance(value, str) and value:
+                real_reasoning += 1
+    return (
+        assistants,
+        tool_call_assistants,
+        with_reasoning_field,
+        real_reasoning,
+    )
+
+
+def _thinking_disabled(body: dict) -> bool:
+    """True when the request explicitly disables provider-side reasoning."""
+    thinking = body.get("thinking")
+    return isinstance(thinking, dict) and thinking.get("type") == "disabled"
+
+
+def _should_warn_replay_ineffective(
+    *,
+    replay_enabled: bool,
+    patch_active: bool,
+    patch_newly_installed: bool,
+    forced: int,
+    history_has_tool_calls: bool,
+    thinking_disabled: bool,
+    assistants_with_reasoning_field: int,
+) -> bool:
+    """Whether the replay watchdog should emit its degradation warning.
+
+    Warn only when the patch is active, it was not installed by this very
+    request (whose history was rebuilt before installation), the request is
+    not deliberately thinking-disabled, and NO assistant already carried a
+    reasoning_content field before forcing. Any field (including "") is
+    evidence that Open WebUI applied the reasoning format; forcing then only
+    fills the legitimate empty cases.
+    """
+    return bool(
+        replay_enabled
+        and patch_active
+        and not patch_newly_installed
+        and forced > 0
+        and history_has_tool_calls
+        and not thinking_disabled
+        and assistants_with_reasoning_field == 0
+    )
 
 
 # --------------------------------------------------------------------------
@@ -1275,8 +1343,20 @@ class Pipe:
         # otherwise the forcing step below can only inject a single-space
         # placeholder. Installed lazily here (first call installs it before any
         # continuation is rebuilt) and idempotent.
-        if getattr(self.valves, "REPLAY_REASONING_TEXT", False):
+        replay_enabled = bool(getattr(self.valves, "REPLAY_REASONING_TEXT", False))
+        patch_was_active = _REASONING_REPLAY_PATCHED
+        if replay_enabled:
             _install_reasoning_replay_patch()
+        # A patch installed by THIS request is too late for the history that
+        # Open WebUI already rebuilt for it: skip one watchdog cycle instead of
+        # reporting a guaranteed transient degradation.
+        patch_newly_installed = (
+            replay_enabled and not patch_was_active and _REASONING_REPLAY_PATCHED
+        )
+        # Must be captured before the forcing below mutates every assistant.
+        replay_snapshot = (
+            _reasoning_replay_snapshot(messages) if replay_enabled else (0, 0, 0, 0)
+        )
 
         # NOTE: we intentionally do NOT rewrite the "model" field in the
         # upstream response. Open WebUI's frontend persists the assistant
@@ -1405,6 +1485,7 @@ class Pipe:
         # filter inlets, so this pipe is the only hop that sees every outbound
         # request to the gateway. Validated against LiteLLM (its own warning,
         # transformation.py) and Bifrost.
+        forced = 0
         try:
             forced = _force_reasoning_on_gateway_payload(body)
             has_tools = isinstance(body.get("tools"), list) and len(body["tools"]) > 0
@@ -1457,24 +1538,34 @@ class Pipe:
         # --- Replay-effectiveness watchdog (silent-degradation case) ---------
         # With REPLAY_REASONING_TEXT on, Open WebUI should replay the real
         # reasoning text and `forced` should stay 0 on tool-call continuations.
-        # If we still force placeholders on a tool-call history, the patch is
-        # installed but ineffective (Open WebUI internals changed in a way the
-        # patch does not cover) — the degradation is otherwise silent. Rate-
-        # limited so it does not spam on every request.
-        if (
-            getattr(self.valves, "REPLAY_REASONING_TEXT", False)
-            and forced > 0
-            and _history_has_tool_calls(messages)
+        # But `forced` also counts legitimate empty reasoning (thinking
+        # disabled, non-reasoning turns, plain assistants). The snapshot above
+        # distinguishes the cases: if ANY assistant already carried a
+        # reasoning_content field before forcing, the patch was applied. Warn
+        # only when there is no such evidence, the patch was not just installed
+        # by this request, and thinking is not deliberately disabled.
+        if _should_warn_replay_ineffective(
+            replay_enabled=replay_enabled,
+            patch_active=_REASONING_REPLAY_PATCHED,
+            patch_newly_installed=patch_newly_installed,
+            forced=forced,
+            history_has_tool_calls=_history_has_tool_calls(messages),
+            thinking_disabled=_thinking_disabled(body),
+            assistants_with_reasoning_field=replay_snapshot[2],
         ):
             _rate_limited_warning(
                 "replay_effectiveness_watchdog",
                 "warning",
-                "agent-loop-guard: REPLAY_REASONING_TEXT is on but assistant "
-                "messages still carry placeholder reasoning (forced=%d on a "
-                "tool-call history) — the get_reasoning_format patch appears "
-                "ineffective (Open WebUI internals may have changed); enable "
-                "DEBUG_LOG to inspect. Degrading to placeholder forcing.",
+                "agent-loop-guard: REPLAY_REASONING_TEXT is on and the patch is "
+                "installed, but no assistant in this tool-call history carried "
+                "a reasoning_content field before forcing (forced=%d, "
+                "tool_call_assistants=%d, real_reasoning=%d) — Open WebUI may "
+                "not be replaying reasoning on this request (internals changed, "
+                "or the history was rebuilt before the patch was installed). "
+                "Enable DEBUG_LOG to inspect. Degrading to placeholder forcing.",
                 forced,
+                replay_snapshot[1],
+                replay_snapshot[3],
             )
 
         # --- System-prompt budget templating (fail-open) ---------------------

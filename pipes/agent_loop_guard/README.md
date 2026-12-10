@@ -353,7 +353,10 @@ reasoning is ~19% richer and continues the previous chain instead of
 re-deriving from scratch. Trade-off: depends on Open WebUI private internals
 (`middleware.get_reasoning_format`); a future Open WebUI release can break or
 supersede it — the pipe then degrades to placeholder forcing (rate-limited
-warning).
+warning). Since v2.17.10 that warning is evidence-based: it fires only when
+no assistant in the tool-call history carried a `reasoning_content` field
+before forcing, the patch was not just installed by this request, and
+`thinking` is not disabled.
 
 Validated with the LiteLLM probes in `probes/litellm/` (see `01_toolcall_ab.js`
 and its verdict in `probes/litellm/README.md`).

@@ -8,7 +8,7 @@ Collection of filters, pipes, tools, and adapters for [Open WebUI](https://docs.
 
 | Component | Version | Purpose |
 |---|---|---|
-| [Agent Loop Guard](pipes/agent_loop_guard/) | 2.17.5 | Intercepts tool-calling loops; proxies requests to the gateway; forces `reasoning_content` on tool-call continuations (DeepSeek contract) and optionally replays the real reasoning text. |
+| [Agent Loop Guard](pipes/agent_loop_guard/) | 2.17.10 | Intercepts tool-calling loops; proxies requests to the gateway; forces `reasoning_content` on tool-call continuations (DeepSeek contract) and optionally replays the real reasoning text. |
 
 ### Filters
 

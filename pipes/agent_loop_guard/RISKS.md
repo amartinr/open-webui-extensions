@@ -25,13 +25,13 @@ section so it can be decided, fixed, and closed independently.
 | ALG-R02 | A guarded `call_tool` batch loses all batch results; call budget undercounts sub-calls | `ENABLE_TOOL_SEARCH=true` | Medium (conditional) | Accepted | Accept: keep `ENABLE_TOOL_SEARCH=false`; budget counts provider calls |
 | ALG-R03 | Open WebUI's built-in repeated-failure stop preempts the pipe's loop guard | Native tool calling (default) | Medium | Accepted | Accept: OWUI owns failed retries; pipe covers successful repeats and budget |
 | ALG-R04 | `request` hook runs on every continuation (inlets do not) | Filters defining `request` | Low | Accepted | No action for shipped filters; document |
-| ALG-R05 | Replay-effectiveness watchdog false positives | `REPLAY_REASONING_TEXT=true` (default) | Low | Open | Pending |
+| ALG-R05 | Replay-effectiveness watchdog false positives | `REPLAY_REASONING_TEXT=true` (default) | Low | Mitigated | Evidence-based watchdog (v2.17.10) |
 | ALG-R06 | Hard iteration cap raised from 256 to 1024 | Pipe disabled / `MAX_TOOL_CALLS_PER_TURN=0` | Medium | Accepted | Not applicable: every model call goes through the pipe |
 | ALG-R07 | Pipes gated by `ENABLE_FUNCTIONS` instead of `ENABLE_PLUGINS` | Explicit `ENABLE_FUNCTIONS=false` | Low | Accepted | No action; document |
 | ALG-R08 | Assistant message shape changes in `convert_output_to_messages` | Always | Info | Accepted | No action; monitor |
 
-Remaining open risk: **R05**. R01, R02, R03, R04, R06, R07 and R08 are
-accepted.
+No risks remain open. R01, R02, R03, R04, R06, R07 and R08 are accepted;
+R05 is mitigated in v2.17.10 and awaiting live confirmation.
 
 ## Prefix-cache impact
 
@@ -368,7 +368,7 @@ from mistakenly assuming inlets rerun on continuations.
 
 ## ALG-R05 — Replay-effectiveness watchdog false positives
 
-**Status:** Open · **Priority:** Low · **Decision:** Pending
+**Status:** Mitigated · **Priority:** Low · **Decision:** Evidence-based watchdog (v2.17.10)
 
 ### What changed in 0.13.5
 
@@ -376,44 +376,69 @@ from mistakenly assuming inlets rerun on continuations.
 tool-call assistant message when `reasoning_format ==
 "reasoning_content"` and no reasoning was stored (`utils/misc.py:513-515`).
 
-### Why it matters to the pipe
+### Why it mattered
 
 `_force_reasoning_content_on_assistant()` treats `""` as missing and
-replaces it with `" "`, incrementing `forced`. The watchdog
-(`agent_loop_guard.py:1469`) warns when `forced > 0` on a tool-call history
-and concludes the monkey patch is ineffective. But `forced` also counts:
+replaces it with `" "`, incrementing `forced`. The old watchdog warned when
+`forced > 0` on a tool-call history and concluded the monkey patch was
+ineffective. But `forced` also counted:
 
 - tool-call turns where the model legitimately produced no reasoning
   (`thinking: disabled`, non-reasoning models);
-- plain assistant messages in the history that never had reasoning.
+- plain assistant messages in the history that never had reasoning;
+- the first request after the patch was installed, whose history was
+  rebuilt before installation.
 
-The warning is rate-limited (once per 5 minutes per slot) and does not
-affect behavior, but it can mask a real patch breakage.
+### Fix (v2.17.10)
 
-### Impact if unchanged
+The watchdog is now evidence-based:
 
-Log noise only. The replay patch may be working correctly while the warning
-claims it is not.
+- a pre-force snapshot (`_reasoning_replay_snapshot`) counts assistants,
+  tool-call assistants, assistants already carrying a `reasoning_content`
+  key (including the explicit `""`), and real non-empty reasoning;
+- the warning fires only when the replay valve is on, the patch is active,
+  it was **not** installed by this request, `forced > 0`, the history has
+  tool calls, `thinking` is not disabled, and **no** assistant carried the
+  field before forcing;
+- the first request that installs the patch is skipped (known transient);
+- the log line now reports `forced`, `tool_call_assistants`, and
+  `real_reasoning`.
 
-### Options
+No payload or guard behaviour changed.
 
-1. **Accept.** Keep as a coarse signal; document the false-positive cases.
-2. **Refine the signal.** Track whether at least one assistant message
-   actually replayed non-empty reasoning (or whether the patch is
-   installed). Warn only when *no* real reasoning was replayed on a
-   tool-call continuation.
-3. **Downgrade to debug.** Log at `debug` when `forced` comes only from
-   messages that OWUI explicitly set to `""`.
+### Live evidence (2026-12-10, deepseek-v4-flash)
 
-### Acceptance criteria / tests
+- First continuation after enabling: patch installed mid-request,
+  `forced=3`, old watchdog warned. Transient; now suppressed.
+- Second request: `forced=4` (first turn's tool calls plus the plain
+  greeting). It did not warn only because the 5-minute rate limiter was
+  armed; without it, this was a false positive. The tool-call assistants
+  carried the explicit `""` field, so the new evidence check suppresses it.
+- Real `smart_fetch_url` continuation: `forced=0`, last assistant
+  `reasoning_content` was real text (42 chars: "The user asks to fetch
+  http://example.com."). The patch works.
 
-- Unit test: tool-call history with no reasoning → chosen behavior
-  (warning suppressed or reworded).
-- Unit test: patch absent / ineffective → warning still emitted.
+### Tests
+
+`tests/test_replay_watchdog.py` (8 tests) covers the snapshot, thinking
+disabled, newly installed, patch inactive, no forced messages, no tool-call
+history, valve off, and the warning/no-warning matrix. Full suite:
+**109 passed**.
+
+### Residual / validation
+
+Live confirmation after redeploying v2.17.10: the warning should no longer
+appear on the second request above, while a genuine patch failure (no
+assistant carries the field) still warns. Re-open if the warning persists
+with no real reasoning replayed.
 
 ### Decision log
 
 - 2026-12-10 — Risk identified. Decision pending.
+- 2026-12-10 — Live logs confirm the false positive; real reasoning is
+  replayed on continuations (`forced=0`, len=42).
+- 2026-12-10 — Mitigated in v2.17.10 with an evidence-based watchdog and
+  unit tests.
 
 ---
 
