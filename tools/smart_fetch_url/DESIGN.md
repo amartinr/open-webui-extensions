@@ -177,7 +177,7 @@ memory low. Under CPython reference counting these are immediate frees.
 
 ## 5. Testing
 
-Tracked suite in `test/` (39 tests, `pytest test/`):
+Tracked suite in `test/` (99 tests, `pytest test/`):
 
 - `test_detect_content_type.py`, `test_extract_content.py` — content-type
   routing and extraction behavior (21 tests).
@@ -189,13 +189,25 @@ Tracked suite in `test/` (39 tests, `pytest test/`):
   restoration.
 - `test_curl_sessions.py` — API guard (no `__del__`) + real session
   lifecycle (open after fetch, closed by `_aclose()`, reused across calls).
+- `test_sources.py` — citation-source shape and content.
+- `test_cache.py` — the on-disk cache: key derivation, file primitives,
+  wiring, the negative-cache TTL (`CACHE.md` §D9) and the end-to-end
+  "agent retry hits the cache" case.
+- `test_batch_dedup.py` — duplicate URLs in one batch: single fetch, stub
+  blocks, no duplicate citation, `[i/N]` labels preserved.
+
+Run them with the repo virtualenv (`.venv/bin/python -m pytest
+<tool>/test`). Tests that drive `async def` functions directly need
+`pytest-asyncio`; the suites above use `asyncio.run()` instead and run in a
+plain environment.
 
 Historical analysis of the pool-management fixes (hypotheses H1–H6 and the
 implementation plan) is preserved in `dist/owx-tests/{RESULTS,ACTION_PLAN}.md`.
 
 ## 6. Related documents
 
-- **`CACHE.md`** — the on-disk fetch cache (v0.11.0): design decisions
+- **`CACHE.md`** — the on-disk fetch cache (v0.11.0, extended in v0.11.5
+  with the negative cache and batch dedupe — §D9): design decisions
   (freshness vs retention clocks, key derivation, sweep) and the
   implementation plan. The cache lives outside this pool contract: it is
   plain disk I/O offloaded to the default executor, deliberately not routed

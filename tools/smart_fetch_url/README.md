@@ -57,6 +57,12 @@ Pass a single-element list for a single fetch, or multiple URLs for
 concurrent batch fetching — batches are truncated at 10 URLs (with a
 warning note), fetched with at most ``batch_concurrency`` in flight.
 
+**Duplicate URLs in a batch are fetched once.** Every later occurrence
+returns a `Status: Duplicate of [1/N]` stub pointing at the slot that
+fetched it (the `[i/N]` labels stay aligned with the input order) and emits
+no citation. A cache write is fire-and-forget, so without this a duplicate
+would always miss the cache and hit the network.
+
 ## Fetch Cache
 
 Repeated fetches of the **same URL within a short window** are served from

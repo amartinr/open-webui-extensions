@@ -3,10 +3,10 @@ title: Smart Fetch URL
 author: A. Martin
 author_url: https://github.com/amartinr
 git_url: https://github.com/amartinr/open-webui-extensions.git
-description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache.
+description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache, failures are cached briefly, and duplicate URLs in a batch are fetched once.
 required_open_webui_version: 0.9.0
 requirements: curl_cffi>=0.7.0, selectolax~=0.4.13, justext~=3.0.2, trafilatura~=2.2.0, htmldate~=1.10.0, courlan~=1.4.0
-version: 0.11.4
+version: 0.11.5
 licence: MIT
 """
 
@@ -48,6 +48,8 @@ DEFAULT_CACHE_FRESHNESS_SEC = 300
 DEFAULT_CACHE_RETENTION_SEC = 3600
 DEFAULT_CACHE_MAX_ENTRIES = 100
 DEFAULT_DEBUG_LOGGING = False
+# Negative cache (4xx/5xx) — short TTL, see CACHE.md §D9.
+DEFAULT_NEGATIVE_CACHE_SEC = 60
 
 # ── Citation sources (Open WebUI native fetch parity) ──────────
 # Core's get_citation_source_from_tool_result() truncates the native
@@ -72,6 +74,10 @@ _DESC_CACHE_FRESHNESS = f"How long cached content is trusted before refetching, 
 _DESC_CACHE_RETENTION = f"Delete cache entries unused for this many seconds (default: {DEFAULT_CACHE_RETENTION_SEC})."
 _DESC_CACHE_MAX_ENTRIES = f"Maximum cache entries on disk; least-recently-used entries are evicted beyond this (default: {DEFAULT_CACHE_MAX_ENTRIES})."
 _DESC_DEBUG_LOGGING = "Log detailed fetch-cache decisions (hit / stale / miss) at info level."
+_DESC_NEGATIVE_CACHE = (
+    "Cache failed responses (4xx/5xx) for this many seconds so the agent's "
+    f"immediate retries do not hammer the origin (default: {DEFAULT_NEGATIVE_CACHE_SEC}). 0 = disabled."
+)
 MAX_BATCH_CHARS = 65_535
 _DESC_BATCH_CHARS = f"Maximum total characters for the entire batch output (default: {MAX_BATCH_CHARS})"
 MAX_BATCH_LENGTH = 10
@@ -124,6 +130,11 @@ class _CacheConfig(NamedTuple):
     # Gates the per-decision info logs (admin valve debug_logging): off by
     # default — the cache itself only logs at warning and above (CACHE.md §7).
     debug: bool = False
+    # How long a *negative* entry (4xx/5xx, ``negative: true``) is trusted.
+    # Deliberately much shorter than ``freshness_seconds``: it exists to
+    # absorb the agent's immediate retry loop, not to remember a failure
+    # (CACHE.md §D9). ``<= 0`` disables negative caching entirely.
+    negative_freshness_seconds: float = 0.0
 
 
 class _RateLimiter:
@@ -231,6 +242,11 @@ class Tools:
         debug_logging: bool = Field(
             DEFAULT_DEBUG_LOGGING,
             description=_DESC_DEBUG_LOGGING,
+        )
+        negative_cache_seconds: int = Field(
+            DEFAULT_NEGATIVE_CACHE_SEC,
+            description=_DESC_NEGATIVE_CACHE,
+            ge=0,
         )
 
     class UserValves(BaseModel):
@@ -465,6 +481,7 @@ class Tools:
                 freshness_seconds=float(self.valves.cache_freshness_seconds),
                 root=_cache_root(__id__),
                 debug=bool(self.valves.debug_logging),
+                negative_freshness_seconds=float(self.valves.negative_cache_seconds),
             )
         # The periodic sweep runs regardless of the enabled state so leftovers
         # from a previously-enabled configuration are reaped (CACHE.md §D8).
@@ -544,7 +561,49 @@ class Tools:
             semaphore = asyncio.Semaphore(concurrency)
             rate_limiter = _RateLimiter(requests_per_second)
 
-            async def fetch_one(index: int, single_url: str) -> str:
+            # Dedupe identical URLs inside one batch: each distinct URL is
+            # fetched once and every later occurrence becomes a stub that
+            # points at the first one. Without this, ``[a, a, a]`` is three
+            # upstream requests — the cache write is fire-and-forget, so the
+            # second copy always misses (CACHE.md §D9).
+            first_occurrence: dict[str, int] = {}
+            for _i, _u in enumerate(urls):
+                first_occurrence.setdefault(_normalize_url(_u), _i)
+
+            async def fetch_one(index: int, single_url: str) -> tuple[str, bool]:
+                """Fetch one batch slot → ``(formatted block, citeable)``.
+
+                ``citeable`` is False for stubs (duplicate URLs, blocked
+                domains, errors) so the caller does not emit a citation
+                chip for content that was never fetched.
+                """
+                first = first_occurrence[_normalize_url(single_url)]
+                if first != index:
+                    await self._emit_status(
+                        __event_emitter__,
+                        f"[{index + 1}/{len(urls)}] ⏭️ {single_url} (duplicate of #{first + 1})",
+                        done=False,
+                    )
+                    stub_status = (
+                        f"Duplicate of [{first + 1}/{len(urls)}] "
+                        "(same URL in this batch) — not fetched again"
+                    )
+                    if format == "json":
+                        stub = json.dumps(
+                            {"Status": stub_status, "URL": single_url},
+                            indent=2,
+                            ensure_ascii=False,
+                        )
+                    else:
+                        stub = self._build_metadata_block({
+                            "Status": stub_status,
+                            "URL": single_url,
+                        }).rstrip()
+                    return (
+                        f"## [{index + 1}/{len(urls)}] {single_url}\n\n{stub}\n\n---\n",
+                        False,
+                    )
+
                 # Check blocked domains before acquiring semaphore
                 if blocked_patterns:
                     from urllib.parse import urlparse
@@ -556,7 +615,7 @@ class Tools:
                             format=format, status_code=0,
                             error={"error_type": "forbidden", "message": f"Domain blocked by policy: {hostname}"},
                         )
-                        return f"## [{index + 1}/{len(urls)}] {single_url}\n\n{err_result}\n\n---\n"
+                        return f"## [{index + 1}/{len(urls)}] {single_url}\n\n{err_result}\n\n---\n", False
                 async with semaphore:
                     await rate_limiter.acquire()
                     try:
@@ -578,7 +637,7 @@ class Tools:
                             timeout=GLOBAL_OPERATION_TIMEOUT_SEC,
                         )
                         await self._emit_status(__event_emitter__, f"[{index + 1}/{len(urls)}] ✅ {single_url}", done=False)
-                        return f"## [{index + 1}/{len(urls)}] {single_url}\n\n{result}\n\n---\n"
+                        return f"## [{index + 1}/{len(urls)}] {single_url}\n\n{result}\n\n---\n", True
                     except asyncio.CancelledError:
                         await self._emit_status(__event_emitter__, f"[{index + 1}/{len(urls)}] ❌ {single_url}", done=True)
                         err_result = self._format_output(
@@ -587,7 +646,7 @@ class Tools:
                             format=format, status_code=0,
                             error={"error_type": "cancelled", "message": "Operation cancelled by user"},
                         )
-                        return f"## [{index + 1}/{len(urls)}] {single_url}\n\n{err_result}\n\n---\n"
+                        return f"## [{index + 1}/{len(urls)}] {single_url}\n\n{err_result}\n\n---\n", False
                     except asyncio.TimeoutError:
                         await self._emit_status(__event_emitter__, f"[{index + 1}/{len(urls)}] ❌ {single_url}", done=False)
                         err_result = self._format_output(
@@ -596,7 +655,7 @@ class Tools:
                             format=format, status_code=0,
                             error={"error_type": "timeout", "message": "The operation timed out"},
                         )
-                        return f"## [{index + 1}/{len(urls)}] {single_url}\n\n{err_result}\n\n---\n"
+                        return f"## [{index + 1}/{len(urls)}] {single_url}\n\n{err_result}\n\n---\n", False
                     except Exception as e:
                         await self._emit_status(__event_emitter__, f"[{index + 1}/{len(urls)}] ❌ {single_url}", done=False)
                         error_data = self._format_error(e, single_url)
@@ -606,7 +665,7 @@ class Tools:
                             format=format, status_code=0,
                             error=error_data,
                         )
-                        return f"## [{index + 1}/{len(urls)}] {single_url}\n\n{err_result}\n\n---\n"
+                        return f"## [{index + 1}/{len(urls)}] {single_url}\n\n{err_result}\n\n---\n", False
 
             await self._emit_status(__event_emitter__, f"[0/{len(urls)}] Fetching {len(urls)} URLs…", done=False)
 
@@ -633,7 +692,7 @@ class Tools:
             citation_items: list[tuple[str, str]] = []  # (url, content) kept & citeable
             total = 0
             dropped = 0
-            for i, r in enumerate(results):
+            for i, (r, citeable) in enumerate(results):
                 # Each result starts with "## [N/M] url\n\n" — extract header
                 header_end = r.find("\n\n")
                 if header_end == -1:
@@ -649,9 +708,10 @@ class Tools:
                 else:
                     total += len(body)
                     joined_parts.append(r)
-                    content = self._batch_result_content(body)
-                    if content:
-                        citation_items.append((urls[i], content))
+                    if citeable:
+                        content = self._batch_result_content(body)
+                        if content:
+                            citation_items.append((urls[i], content))
 
             if dropped:
                 trunc_msg = f"> Warning: {dropped} result(s) omitted — total batch output exceeded {max_batch_chars:,} characters.\n\n"
@@ -1005,11 +1065,19 @@ class Tools:
         if cache_cfg is not None:
             key = _cache_key(url, resolved_browser, format)
             entry, existed = await _cache_lookup(
-                key, cache_cfg.root, cache_cfg.freshness_seconds
+                key,
+                cache_cfg.root,
+                cache_cfg.freshness_seconds,
+                cache_cfg.negative_freshness_seconds,
             )
             if entry is not None:
                 await _cache_touch(key, cache_cfg.root)
-                _cache_log(cache_cfg, "hit %s", _cache_safe_url(url))
+                _cache_log(
+                    cache_cfg,
+                    "%s %s",
+                    "hit-negative" if entry.get("negative") else "hit",
+                    _cache_safe_url(url),
+                )
                 return FetchResult(
                     raw_html=entry.get("raw_html", ""),
                     final_url=entry.get("final_url", url),
@@ -1046,7 +1114,8 @@ class Tools:
             )
 
         # ── Fetch cache: persist the fresh result in the background when the
-        #    write rule passes (2xx, text body, size cap — CACHE.md §D6).   ──
+        #    write rule passes (2xx with a text body, or 4xx/5xx as a
+        #    short-TTL negative entry; size cap — CACHE.md §D6/§D9).       ──
         if cache_cfg is not None:
             _cache_store_result(cache_cfg, url, resolved_browser, format, result)
         return result
@@ -1219,6 +1288,21 @@ class Tools:
                 type(raw_html).__name__, repr(raw_html),
             )
             raw_html = ""  # don't str() a list — produces garbage
+
+        # Nothing to extract (a 4xx with an empty body, or a negative cache
+        # hit reproducing one — CACHE.md §D9). Both selectolax/lxml and
+        # trafilatura log ERROR lines on an empty document, and the result is
+        # empty either way, so short-circuit before the parsers.
+        if not raw_html.strip():
+            return {
+                "content": "",
+                "title": "",
+                "author": "",
+                "site": urlparse(url).hostname or "",
+                "language": "",
+                "published": "",
+                "word_count": 0,
+            }
 
         # ── Detect content type for routing ─────────────────
         content_category, content_tree = await self._detect_content_type(raw_html)
@@ -2922,7 +3006,10 @@ def _cache_log(cfg: Optional[_CacheConfig], msg: str, *args) -> None:
 
 
 async def _cache_lookup(
-    key: str, root: Path, freshness: float
+    key: str,
+    root: Path,
+    freshness: float,
+    negative_freshness: float = 0.0,
 ) -> tuple:
     """Read an entry and classify it.
 
@@ -2930,12 +3017,18 @@ async def _cache_lookup(
     - fresh entry → ``(entry, True)``;
     - stale entry → ``(None, True)`` (caller refetches and overwrites);
     - missing or corrupt → ``(None, False)``.
+
+    Positive entries live for ``freshness`` seconds; negative ones
+    (``negative: true`` — CACHE.md §D9) for ``negative_freshness``.
+    ``negative_freshness=0`` therefore means "never serve a cached failure"
+    (negative entries are always stale, so the caller refetches).
     """
     path = _entry_path(root, key)
     entry = await asyncio.to_thread(_read_entry, path)
     if entry is None:
         return None, False
-    if not _entry_is_fresh(entry, freshness, _cache_now()):
+    ttl = negative_freshness if entry.get("negative") else freshness
+    if not _entry_is_fresh(entry, ttl, _cache_now()):
         return None, True
     return entry, True
 
@@ -2954,19 +3047,37 @@ def _cache_store_result(
 ) -> None:
     """Fire-and-forget persist when the write rule passes (CACHE.md §D6).
 
-    Only successful text responses are stored: status 200–299 (curl_cffi
-    does not raise on 4xx/5xx), a decoded text body (``raw_html`` non-empty
-    — binary/document responses never reach here with text), and within the
-    per-entry size cap.
+    **Positive** responses (2xx) are stored with their full text body and
+    live for ``freshness_seconds``.
+
+    **Negative** responses (4xx/5xx) are stored too — the *negative cache*
+    (CACHE.md §D9): the agent's reflex "it came back short/empty, ask
+    again" must not turn a 403/429 into a request storm. Negative entries
+    live for ``negative_freshness_seconds`` only (default 60 s, ``0``
+    disables), reusing the same file/key so a later successful fetch simply
+    overwrites them.
+
+    Never written: 3xx (redirects are followed; a surviving 3xx says
+    nothing about the resource), extractable documents on the negative path
+    (their error page would be parsed as a PDF/DOCX on a cache hit, where
+    ``raw_bytes`` is unavailable), and anything over the size cap.
     """
     safe = _cache_safe_url(url)
-    if not (200 <= result.status_code <= 299):
-        _cache_log(
-            cache_cfg, "write-skip reason=http_%s %s", result.status_code, safe
-        )
+    status = result.status_code
+    negative = not (200 <= status <= 299)
+
+    if negative and not (400 <= status < 600):
+        _cache_log(cache_cfg, "write-skip reason=http_%s %s", status, safe)
         return
+    if negative and cache_cfg.negative_freshness_seconds <= 0:
+        _cache_log(cache_cfg, "write-skip reason=negative-disabled %s", safe)
+        return
+    if negative and Tools._is_extractable_document(result.content_type):
+        _cache_log(cache_cfg, "write-skip reason=negative-document %s", safe)
+        return
+
     raw = result.raw_html
-    if not raw:
+    if not negative and not raw:
         _cache_log(cache_cfg, "write-skip reason=empty-body %s", safe)
         return
     if len(raw) > CACHE_MAX_RAW_HTML_BYTES:
@@ -2980,6 +3091,12 @@ def _cache_store_result(
         "content_type": result.content_type,
         "resp_headers": dict(result.resp_headers),
     }
+    if negative:
+        # Selects the short TTL at read time (``_cache_lookup``). Kept as a
+        # flag rather than a baked-in expiry so an admin valve change takes
+        # effect on existing entries too.
+        entry["negative"] = True
+        _cache_log(cache_cfg, "write-negative http_%s %s", status, safe)
     _spawn_cache_write(_cache_key(url, browser, format), cache_cfg.root, entry)
 
 
