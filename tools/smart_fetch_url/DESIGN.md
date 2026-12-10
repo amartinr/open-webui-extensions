@@ -38,9 +38,16 @@ order.
 | `batch_concurrency` | `8` | Concurrent fetches in a batch |
 | `requests_per_second` | `10` | Batch rate limit |
 | `blocked_domains` | `""` | Domain blocklist (admin + user, additive) |
+| `cache_enabled` | `true` | Fetch-cache master switch |
+| `cache_freshness_seconds` | `300` | How long cached content is trusted (0 = cache off) |
+| `cache_retention_seconds` | `3600` | Delete entries unused for this long |
+| `cache_max_entries` | `100` | LRU cap on cache entries |
+| `negative_cache_seconds` | `60` | How long a 4xx/5xx is served from disk (negative cache, `CACHE.md` §D9; 0 = off) |
+| `debug_logging` | `false` | Log one line per cache decision at info level |
 
 `UserValves` mirror a subset (`default_browser`, `timeout_ms`, `max_chars`,
-`batch_concurrency`, `blocked_domains`, `verbose`) for per-user overrides.
+`batch_concurrency`, `blocked_domains`, `verbose`, `cache_enabled`) for
+per-user overrides.
 
 ---
 
@@ -62,7 +69,8 @@ smart_fetch_url(urls, ...)
   │                └─ unknown     → trafilatura fallback
   │      thin-content fallback → _try_alternate_fallback (<link rel=alternate>)
   │      _format_output / _build_raw_response  (+ metadata header)
-  └─ batch (n>1)  → semaphore(concurrency) + _RateLimiter(requests_per_second)
+  └─ batch (n>1)  → dedupe identical URLs (_normalize_url) → stub blocks
+                    → semaphore(concurrency) + _RateLimiter(requests_per_second)
                     → asyncio.gather of per-URL fetch_one() → truncation note
 ```
 
@@ -172,6 +180,14 @@ memory low. Under CPython reference counting these are immediate frees.
   returns a "Batch cancelled" note.
 - Errors are returned as formatted output (with `status_code=0` and an
   `error` field), not raised, so the LLM sees a uniform shape.
+- **HTTP error responses are cached negatively** (`4xx/5xx`, 60 s by
+  default — `CACHE.md` §D9), so an agent retrying after a 403/429 does not
+  re-hit the origin; the retry reproduces the original output (status and
+  body). Duplicate URLs inside one batch are collapsed before the fan-out.
+- **Truncation is invisible** in the output: `Size` reports the length
+  *after* `max_chars`, so a truncated result looks like a genuinely short
+  page and the agent cannot tell whether a larger `max_chars` would help
+  (`ISSUES.md` #3).
 
 ---
 

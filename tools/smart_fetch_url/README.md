@@ -14,6 +14,7 @@ A Python port of [pi-smart-fetch](https://pi.dev/packages/pi-smart-fetch) by [Th
 - **Single + batch** — one interface: pass a list with one URL or many; batch uses bounded concurrency
 - **Multiple output formats** - markdown, html, text, json, raw, skimmd
 - **Fetch cache** - repeated fetches of the same URL are served from an ephemeral on-disk cache (see README "Fetch Cache" and CACHE.md)
+- **Negative cache + batch dedupe** - failed responses are remembered for a short window and identical URLs in a batch are fetched once, so the agent's retry loop cannot turn into a request storm
 - **UserValves** - per-user overrides for all config settings (max_chars, timeout, browser, concurrency) from the chat session, plus the `cache_enabled` fetch-cache toggle
 
 ## Requirements
@@ -72,8 +73,8 @@ hammering the upstream site.
 
 - **What is cached:** the fetched text body (`raw_html`), at the raw level —
   every format, metadata and re-truncation are regenerated from it per
-  request. Binary responses (PDF/DOCX/images/…) and errors (non-2xx) are
-  never cached.
+  request. Binary responses (PDF/DOCX/images/…) are never cached. Errors
+  (non-2xx) are cached **only** as short-lived negative entries (see below).
 - **Location:** auto-calculated from Open WebUI's own paths —
   `<DATA_DIR>/cache/tools/<tool_id>/fetch_cache` (nothing hardcoded, no env
   override).
@@ -85,9 +86,17 @@ hammering the upstream site.
 - **Per-user on/off:** the `cache_enabled` user valve turns the cache off
   for your own requests; the admin `cache_enabled` master switch turns it
   off for everyone.
+- **Negative cache (failures):** a `4xx/5xx` response is written as a
+  *negative* entry and served from disk for `negative_cache_seconds`
+  (default 60 s; `0` disables it). This absorbs the agent's reflex retry —
+  "it came back empty/short, ask again" — so a 403/429 challenge is not
+  confirmed (and extended) by a burst of retries. The retry gets the same
+  status and body as the original response; a later success overwrites the
+  entry. Not cached: 3xx, timeouts, and error responses whose body is a
+  PDF/DOCX (a hit cannot reproduce the binary parse).
 - **Logging:** silent below warning by default; the admin `debug_logging`
-  valve logs one line per cache decision (hit / stale-refetch / miss /
-  write-skip, URL-safe).
+  valve logs one line per cache decision (hit / hit-negative /
+  stale-refetch / miss / write-skip / write-negative, URL-safe).
 
 Full design and implementation plan: [CACHE.md](./CACHE.md). Known issues:
 [ISSUES.md](./ISSUES.md).

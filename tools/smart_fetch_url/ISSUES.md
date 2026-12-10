@@ -6,6 +6,7 @@ Known bugs and open problems, tracked per component (monorepo convention).
 |---|-----------|----------|--------|--------|
 | 1 | `tools/smart_fetch_url` | Medium | Closed (v0.11.1) | 2026-09-02 |
 | 2 | `tools/smart_fetch_url` | Medium | Closed (v0.11.2) | 2026-09-03 |
+| 3 | `tools/smart_fetch_url` | Medium | Open | 2026-09-10 |
 
 ---
 
@@ -132,3 +133,49 @@ the core's native `fetch_url`).
 
 Fill `document` with the fetched content (first ~500 chars, `...` suffix)
 and skip emitting sources when there is nothing readable to cite.
+
+---
+
+## Issue 3 — Truncation is invisible: `Size` reports the post-`max_chars` length
+
+**Component:** `tools/smart_fetch_url` (all versions up to `v0.11.5`)
+**Severity:** Medium — wasted agent turns; the retry loop the fetch cache was
+built for is partly self-inflicted
+**Status:** Open
+
+### Symptom
+
+The agent fetches a page, sees a small `Size`, and re-requests the same URL
+with a larger `max_chars`. Often the second call returns exactly the same
+content, because the page was genuinely short (paywall stub, JS-only shell)
+and the cap was never the limit. The reverse also happens: a result truncated
+at the cap looks identical to a short page, so the agent does not know that
+asking for more would help.
+
+### Root cause
+
+`_format_output` computes the header from `content` **after** `_execute_fetch`
+truncated it (`Content = extracted["content"][:max_chars]`, then
+`fields["Size"] = str(len(content))`). The pre-truncation length is never
+carried into the output, and nothing in the metadata block says
+"truncated".
+
+### Suggested fix
+
+Report both lengths when they differ, e.g.
+
+```
+> Size: 16384 of 212053 (truncated — raise max_chars to see more)
+```
+
+Implementation: pass the pre-truncation length through `_format_output`
+(a `total_chars: Optional[int] = None` parameter, or a field in the
+extraction dict) and add the marker only when `total_chars > len(content)`.
+Same treatment for the batch path (`max_batch_chars` drops whole results
+today, which the agent also cannot see).
+
+### Why it was not fixed in v0.11.5
+
+v0.11.5 attacked the *upstream* amplification (negative cache + batch
+dedupe), which needs no output-format change. This one changes the
+model-facing contract, so it ships separately.
