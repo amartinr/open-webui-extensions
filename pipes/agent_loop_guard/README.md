@@ -66,7 +66,7 @@ User message → Open WebUI → Agent Loop Guard pipe()
 
 | State | Condition | Action |
 |:-----:|:---------:|--------|
-| **Loop** | Consecutive identical tool calls (same name **and** same arguments) reach `MAX_CONSECUTIVE_TOOL_CALLS` | Tool result replaced with loop-specific message naming the tool |
+| **Loop** | Consecutive identical tool calls seen by the pipe (same name **and** same arguments) reach `MAX_CONSECUTIVE_TOOL_CALLS`. On 0.13.5, identical **failed** retries are stopped earlier by Open WebUI (see [Failed-retry cap](#failed-retry-cap-open-webui-0135)) | Tool result replaced with loop-specific message naming the tool |
 | **Runaway** | Total tool calls in the turn **exceed** `MAX_TOOL_CALLS_PER_TURN` (the limit itself is allowed — only if no loop detected) | Result of the first call **beyond** the limit replaced with runaway message |
 
 - There is **no escalation ladder** — the guard fires at the configured
@@ -93,7 +93,7 @@ User message → Open WebUI → Agent Loop Guard pipe()
 | `GATEWAY_AUTH_VALUE` | `""` | API key/credential (password field) |
 | `GATEWAY_CUSTOM_HEADERS` | `""` | JSON object of extra headers. Supports `{{USER_NAME}}`, `{{USER_ID}}`, `{{USER_EMAIL}}`, `{{USER_ROLE}}`, `{{CHAT_ID}}`, `{{MESSAGE_ID}}` |
 | `MAX_TOOL_CALLS_PER_TURN` | `15` | Max tool calls allowed per turn before the runaway guard fires on the next call (the call beyond the limit is blocked). `0` = disabled |
-| `MAX_CONSECUTIVE_TOOL_CALLS` | `4` | Consecutive identical calls before loop guard fires (min 3) |
+| `MAX_CONSECUTIVE_TOOL_CALLS` | `4` | Consecutive identical calls seen by the pipe before the loop guard fires (min 3). On Open WebUI 0.13.5, identical **failed** retries are stopped by Open WebUI before the pipe runs; successful repeats are still governed by this valve (see [Failed-retry cap](#failed-retry-cap-open-webui-0135)) |
 | `TOOL_BLOCKLIST` | `""` | Comma/newline-separated tool names to remove from the agent's tool list. Example: `"delete_file, terminal_execute"` |
 | `ATTACHED_FILES_CLEANUP` | `True` | Collapse and deduplicate `<attached_files>` blocks within each user message (see [Attached-Files Cleanup](#attached-files-cleanup)). `False` = forward payloads unchanged |
 | `DEBUG_LOG` | `False` | Per-request diagnostics: `R0`/`R{n}` flags in the messages summary, last assistant's reasoning_content, and the full outbound request. For debugging reasoning behavior only |
@@ -102,6 +102,22 @@ User message → Open WebUI → Agent Loop Guard pipe()
 > **Validation**: `MAX_TOOL_CALLS_PER_TURN` must be **greater than**
 > `MAX_CONSECUTIVE_TOOL_CALLS` when both are enabled. Open WebUI rejects
 > the configuration otherwise.
+
+### Failed-retry cap (Open WebUI 0.13.5)
+
+Open WebUI 0.13.5 stops the 3rd identical call after two consecutive
+**failed** results (`tool_repetition_error()`), *before* the pipe is
+invoked, and then appends a final-answer user prompt
+(`final_answer_payload()`). The pipe's `_analyse()` stops at that trailing
+user message, so the loop guard does not fire and its notification/status
+pill is not shown for this case. The model receives Open WebUI's own
+"the same tool call failed twice" result and finishes with the collected
+results.
+
+`MAX_CONSECUTIVE_TOOL_CALLS` therefore governs the calls the pipe actually
+sees — notably **successful** repeats and the per-turn budget — not failed
+retries. This is accepted behaviour (OWUI owns failed-retry policy); see
+[`RISKS.md`](./RISKS.md) → ALG-R03.
 
 ### User valves (Pipe.UserValves)
 

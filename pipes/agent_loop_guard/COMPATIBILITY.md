@@ -84,8 +84,8 @@ too.
 
 ### 2. Open WebUI now has its own repetition stop (0.13.x)
 
-`tool_repetition_error()` (`utils/tool_calling.py:299`) stops after **two
-consecutive identical failed calls**; on stop, `final_answer_payload()`
+`tool_repetition_error()` (`utils/tool_calling.py:299`) blocks the **third**
+identical call after two consecutive failures; on stop, `final_answer_payload()`
 appends a user message and sets `tool_choice="none"`
 (`utils/tool_calling.py:335`). Consequences:
 
@@ -97,6 +97,11 @@ appends a user message and sets `tool_choice="none"`
   not needed there — tools are disabled).
 
 Successful repeated calls are unaffected and still hit the pipe.
+
+**Accepted (ALG-R03).** Open WebUI owns the failed-retry policy; the pipe
+covers successful repeats and the per-turn budget. The effective scope of
+`MAX_CONSECUTIVE_TOOL_CALLS` is documented in the component README. No pipe
+code change. See [`RISKS.md`](./RISKS.md) → ALG-R03.
 
 ### 3. The `request` hook now runs on tool-call continuations (inlets do not)
 

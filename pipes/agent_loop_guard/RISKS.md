@@ -23,15 +23,16 @@ section so it can be decided, fixed, and closed independently.
 |---|---|---|---|---|---|
 | ALG-R01 | `TOOL_BLOCKLIST` can be bypassed via `search_tools`/`call_tool` | `ENABLE_TOOL_SEARCH=true` | High (conditional) | Open | Pending |
 | ALG-R02 | A guarded `call_tool` batch loses all batch results; call budget undercounts sub-calls | `ENABLE_TOOL_SEARCH=true` | Medium (conditional) | Open | Pending |
-| ALG-R03 | Open WebUI's built-in repeated-failure stop preempts the pipe's loop guard | Native tool calling (default) | Medium | Open | Pending |
+| ALG-R03 | Open WebUI's built-in repeated-failure stop preempts the pipe's loop guard | Native tool calling (default) | Medium | Accepted | Accept: OWUI owns failed retries; pipe covers successful repeats and budget |
 | ALG-R04 | `request` hook runs on every continuation (inlets do not) | Filters defining `request` | Low | Accepted | No action for shipped filters; document |
 | ALG-R05 | Replay-effectiveness watchdog false positives | `REPLAY_REASONING_TEXT=true` (default) | Low | Open | Pending |
 | ALG-R06 | Hard iteration cap raised from 256 to 1024 | Pipe disabled / `MAX_TOOL_CALLS_PER_TURN=0` | Medium | Open | Pending |
 | ALG-R07 | Pipes gated by `ENABLE_FUNCTIONS` instead of `ENABLE_PLUGINS` | Explicit `ENABLE_FUNCTIONS=false` | Low | Accepted | No action; document |
 | ALG-R08 | Assistant message shape changes in `convert_output_to_messages` | Always | Info | Accepted | No action; monitor |
 
-Suggested order: **R01 + R02 together** (same OWUI subsystem), then **R03**,
-then **R06**, **R05**, **R04**.
+Suggested order for the remaining open risks: **R01 + R02 together** (same
+OWUI subsystem), then **R06**, then **R05**. R03, R04, R07 and R08 are
+accepted.
 
 ## Prefix-cache impact
 
@@ -202,7 +203,7 @@ valve suggests (e.g. 15 `call_tool` calls × 10 sub-calls each).
 
 ## ALG-R03 — Built-in repeated-failure stop preempts the pipe's loop guard
 
-**Status:** Open · **Priority:** Medium · **Decision:** Pending
+**Status:** Accepted · **Priority:** Medium · **Decision:** Accept: OWUI owns failed retries; pipe covers successful repeats and budget
 
 ### What changed in 0.13.5
 
@@ -242,6 +243,11 @@ for that request.
 3. **Remove the pipe's failed-call counting.** Avoids implying a threshold
    the pipe cannot enforce. Not necessary unless R03 becomes confusing.
 
+**Chosen:** option 1. Open WebUI owns the failed-retry policy; the pipe's
+loop guard remains the safety net for successful repeats and the per-turn
+budget. README updated to describe the effective scope of
+`MAX_CONSECUTIVE_TOOL_CALLS`.
+
 ### Acceptance criteria / tests
 
 - Live staging test with a tool that always fails: confirm the 3rd call is
@@ -251,6 +257,12 @@ for that request.
 ### Decision log
 
 - 2026-12-10 — Risk identified. Decision pending.
+- 2026-12-10 — Accepted (option 1). No pipe code change; documented in the
+  component README. Failed identical retries are Open WebUI's policy; the
+  pipe covers successful repeats and the per-turn budget.
+- Follow-up (non-blocking): the admin UI `Field` description in
+  `agent_loop_guard.py` still carries the old wording; update it with the
+  next pipe release (no behavior change).
 
 ---
 
