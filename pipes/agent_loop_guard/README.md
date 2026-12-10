@@ -10,9 +10,10 @@ LLM agents with tool access can repeat tool calls:
 
 - calling the same tool with the same arguments repeatedly;
 - chaining expensive tools until Open WebUI's hard iteration limit
-  (default **256**) stops them.
+  (default **1024** in Open WebUI 0.13.5; **256** in ≤0.11.x) stops them.
 
-Open WebUI's built-in `CHAT_RESPONSE_MAX_TOOL_CALL_ITERATIONS` (256) is a
+Open WebUI's built-in `CHAT_RESPONSE_MAX_TOOL_CALL_ITERATIONS` (1024 in
+0.13.5, 256 in ≤0.11.x) is a
 brute-force ceiling: it lets the agent exhaust all iterations before
 stopping. The Agent Loop Guard stops earlier, on a more specific signal
 (repeated calls), not on a raw iteration count.
@@ -384,11 +385,24 @@ not validated with this pipe):
   `reasoning_content` (blank reasoning chain) — the pipe's forcing step
   exists for exactly that.
 
+### Open WebUI 0.13.5
+
+Source-level audit against Open WebUI **0.13.5** (`926f826`): no hard
+interface break in the main path — pipe dispatch, user valves, model dicts,
+`get_reasoning_format` (the replay patch), `Config`/`Files` APIs, event
+emitter, and SSE framing are unchanged. See
+[`COMPATIBILITY.md`](./COMPATIBILITY.md) for the full audit and the
+behavioral caveats introduced in 0.13.x (built-in tool-repetition stop,
+inlet filters on continuations, tool-search/`call_tool` bypassing
+`TOOL_BLOCKLIST`, and the replay-watchdog false positive). A live staging
+smoke test is still recommended before rollout.
+
 ## File Layout
 
 ```
 pipes/agent_loop_guard/
 ├── README.md              ← This file
+├── COMPATIBILITY.md       # Open WebUI 0.13.5 compatibility audit
 ├── DESIGN.md              # Full design document (reference)
 ├── EXAMPLE.md             # Before/after walkthrough
 ├── agent_loop_guard.py    # Single-file pipe
