@@ -21,8 +21,8 @@ section so it can be decided, fixed, and closed independently.
 
 | ID | Risk | Trigger | Priority | Status | Decision |
 |---|---|---|---|---|---|
-| ALG-R01 | `TOOL_BLOCKLIST` can be bypassed via `search_tools`/`call_tool` | `ENABLE_TOOL_SEARCH=true` | High (conditional) | Open | Pending |
-| ALG-R02 | A guarded `call_tool` batch loses all batch results; call budget undercounts sub-calls | `ENABLE_TOOL_SEARCH=true` | Medium (conditional) | Open | Pending |
+| ALG-R01 | `TOOL_BLOCKLIST` can be bypassed via `search_tools`/`call_tool` | `ENABLE_TOOL_SEARCH=true` | High (conditional) | Accepted | Accept: keep `ENABLE_TOOL_SEARCH=false`; blocklist is not a security boundary |
+| ALG-R02 | A guarded `call_tool` batch loses all batch results; call budget undercounts sub-calls | `ENABLE_TOOL_SEARCH=true` | Medium (conditional) | Accepted | Accept: keep `ENABLE_TOOL_SEARCH=false`; budget counts provider calls |
 | ALG-R03 | Open WebUI's built-in repeated-failure stop preempts the pipe's loop guard | Native tool calling (default) | Medium | Accepted | Accept: OWUI owns failed retries; pipe covers successful repeats and budget |
 | ALG-R04 | `request` hook runs on every continuation (inlets do not) | Filters defining `request` | Low | Accepted | No action for shipped filters; document |
 | ALG-R05 | Replay-effectiveness watchdog false positives | `REPLAY_REASONING_TEXT=true` (default) | Low | Open | Pending |
@@ -30,9 +30,8 @@ section so it can be decided, fixed, and closed independently.
 | ALG-R07 | Pipes gated by `ENABLE_FUNCTIONS` instead of `ENABLE_PLUGINS` | Explicit `ENABLE_FUNCTIONS=false` | Low | Accepted | No action; document |
 | ALG-R08 | Assistant message shape changes in `convert_output_to_messages` | Always | Info | Accepted | No action; monitor |
 
-Suggested order for the remaining open risks: **R01 + R02 together** (same
-OWUI subsystem), then **R06**, then **R05**. R03, R04, R07 and R08 are
-accepted.
+Suggested order for the remaining open risks: **R06**, then **R05**.
+R01, R02, R03, R04, R07 and R08 are accepted.
 
 ## Prefix-cache impact
 
@@ -66,8 +65,8 @@ iteration replays the real tool result (pre-existing behaviour).
 
 ## ALG-R01 — `TOOL_BLOCKLIST` can be bypassed via `search_tools`/`call_tool`
 
-**Status:** Open · **Priority:** High when tool search is enabled, none
-otherwise · **Decision:** Pending
+**Status:** Accepted · **Priority:** High when tool search is enabled, none
+otherwise · **Decision:** Accept: keep `ENABLE_TOOL_SEARCH=false`; blocklist is not a security boundary
 
 ### What changed in 0.13.5
 
@@ -132,6 +131,16 @@ knows the names in `body["tools"]`.
 3. **Disable tool search for pipe models.** Operational workaround, no code
    change.
 
+**Chosen:** option 1, conditional on the feature remaining disabled. This
+deployment does not enable `ENABLE_TOOL_SEARCH`, so behaviour is unchanged.
+If the feature is ever enabled, this decision is void: re-open the risk and
+harden the blocklist (or keep tool search off for pipe models).
+
+**Justification:** the risk only exists when tool search is on; keeping the
+feature off avoids it entirely. `TOOL_BLOCKLIST` is used as a model-surface
+hint, not as an access-control boundary, and enabling tool search would
+require hardening the pipe against `metadata["tools"]` first.
+
 ### Acceptance criteria / tests
 
 - A test proves whether mutating `__metadata__["tools"]` in the pipe is
@@ -143,13 +152,16 @@ knows the names in `body["tools"]`.
 ### Decision log
 
 - 2026-12-10 — Risk identified. Decision pending.
+- 2026-12-10 — Accepted (option 1). Tool search stays off; `TOOL_BLOCKLIST`
+  is documented as a model-surface hint, not an enforcement boundary.
+  Re-open before enabling `ENABLE_TOOL_SEARCH`.
 
 ---
 
 ## ALG-R02 — `call_tool` batches: whole-batch replacement and budget undercount
 
-**Status:** Open · **Priority:** Medium when tool search is enabled ·
-**Decision:** Pending
+**Status:** Accepted · **Priority:** Medium when tool search is enabled ·
+**Decision:** Accept: keep `ENABLE_TOOL_SEARCH=false`; budget counts provider calls
 
 ### What changed in 0.13.5
 
@@ -188,6 +200,16 @@ valve suggests (e.g. 15 `call_tool` calls × 10 sub-calls each).
    faithful, but tightly coupled to Open WebUI's private format.
 4. **Disable tool search for pipe models.** Operational workaround.
 
+**Chosen:** option 1, conditional on the feature remaining disabled. With
+tool search off, one provider call is one execution and the guard keeps the
+full results. The provider-call budget unit is documented for any future
+enablement; counting sub-calls or partial rewriting is deferred until then.
+
+**Justification:** batch semantics do not exist while tool search is off;
+the natural budget unit is therefore the provider call. Counting sub-calls
+or rewriting Open WebUI's private `{"results": [...]}` format would add
+complexity and coupling for a feature this deployment does not use.
+
 ### Acceptance criteria / tests
 
 - Unit test: a history with a merged `call_tool` batch triggers the guard
@@ -198,6 +220,9 @@ valve suggests (e.g. 15 `call_tool` calls × 10 sub-calls each).
 ### Decision log
 
 - 2026-12-10 — Risk identified. Decision pending.
+- 2026-12-10 — Accepted (option 1). Tool search stays off; the guard keeps
+  one-call/one-result semantics. Budget is documented in provider calls.
+  Re-open before enabling `ENABLE_TOOL_SEARCH`.
 
 ---
 

@@ -82,6 +82,13 @@ shallow-copies metadata, but the nested `tools` dict is shared with the
 middleware, so an in-place removal affects execution and tool discovery
 too.
 
+**Accepted (ALG-R01/R02).** This deployment keeps
+`ENABLE_TOOL_SEARCH=false`, so the dispatcher path is not active.
+`TOOL_BLOCKLIST` is documented as a model-surface hint, not an enforcement
+boundary, and `MAX_TOOL_CALLS_PER_TURN` counts provider calls (a `call_tool`
+batch would be one unit). Both decisions are conditional on keeping the
+feature off; re-open the risks before enabling it.
+
 ### 2. Open WebUI now has its own repetition stop (0.13.x)
 
 `tool_repetition_error()` (`utils/tool_calling.py:299`) blocks the **third**

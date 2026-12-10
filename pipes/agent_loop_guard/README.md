@@ -92,9 +92,9 @@ User message → Open WebUI → Agent Loop Guard pipe()
 | `GATEWAY_AUTH_HEADER` | `"Authorization"` | HTTP header name for the API key |
 | `GATEWAY_AUTH_VALUE` | `""` | API key/credential (password field) |
 | `GATEWAY_CUSTOM_HEADERS` | `""` | JSON object of extra headers. Supports `{{USER_NAME}}`, `{{USER_ID}}`, `{{USER_EMAIL}}`, `{{USER_ROLE}}`, `{{CHAT_ID}}`, `{{MESSAGE_ID}}` |
-| `MAX_TOOL_CALLS_PER_TURN` | `15` | Max tool calls allowed per turn before the runaway guard fires on the next call (the call beyond the limit is blocked). `0` = disabled |
+| `MAX_TOOL_CALLS_PER_TURN` | `15` | Max tool calls allowed per turn before the runaway guard fires on the next call (the call beyond the limit is blocked). Counts provider calls: if Open WebUI tool search is enabled, one `call_tool` batch is one unit. `0` = disabled |
 | `MAX_CONSECUTIVE_TOOL_CALLS` | `4` | Consecutive identical calls seen by the pipe before the loop guard fires (min 3). On Open WebUI 0.13.5, identical **failed** retries are stopped by Open WebUI before the pipe runs; successful repeats are still governed by this valve (see [Failed-retry cap](#failed-retry-cap-open-webui-0135)) |
-| `TOOL_BLOCKLIST` | `""` | Comma/newline-separated tool names to remove from the agent's tool list. Example: `"delete_file, terminal_execute"` |
+| `TOOL_BLOCKLIST` | `""` | Comma/newline-separated tool names to remove from the agent's tool list. Example: `"delete_file, terminal_execute"`. This is a model-surface hint, not a security boundary: with Open WebUI tool search enabled, `call_tool` can still reach a blocked tool through `metadata["tools"]` (see [Tool search](#tool-search-open-webui-0135)) |
 | `ATTACHED_FILES_CLEANUP` | `True` | Collapse and deduplicate `<attached_files>` blocks within each user message (see [Attached-Files Cleanup](#attached-files-cleanup)). `False` = forward payloads unchanged |
 | `DEBUG_LOG` | `False` | Per-request diagnostics: `R0`/`R{n}` flags in the messages summary, last assistant's reasoning_content, and the full outbound request. For debugging reasoning behavior only |
 | `REPLAY_REASONING_TEXT` | `True` | Replay the REAL reasoning text on tool-call continuations by monkey-patching Open WebUI's `get_reasoning_format` for pipe models. Off = placeholder forcing only (safe); on = richer continuation reasoning (~19% more per A/B probe) but depends on Open WebUI internals (fails open). **On by default** |
@@ -118,6 +118,21 @@ results.
 sees — notably **successful** repeats and the per-turn budget — not failed
 retries. This is accepted behaviour (OWUI owns failed-retry policy); see
 [`RISKS.md`](./RISKS.md) → ALG-R03.
+
+### Tool search (Open WebUI 0.13.5)
+
+`ENABLE_TOOL_SEARCH` remains **disabled** (the Open WebUI default, and the
+deployment decision). If it is ever enabled, two pipe semantics change:
+
+- `TOOL_BLOCKLIST` is only a model-surface hint. `call_tool` resolves the
+  target against `metadata["tools"]`, so a blocked tool can still be
+  invoked (accepted as ALG-R01, conditional on the feature staying off).
+- `MAX_TOOL_CALLS_PER_TURN` counts provider calls. A `call_tool` batch with
+  N sub-calls is one unit, and when the guard fires it replaces the merged
+  batch result (accepted as ALG-R02, same condition).
+
+Re-open both risks before turning tool search on; see
+[`RISKS.md`](./RISKS.md) → ALG-R01/R02.
 
 ### User valves (Pipe.UserValves)
 
