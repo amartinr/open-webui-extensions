@@ -33,6 +33,34 @@ section so it can be decided, fixed, and closed independently.
 Suggested order: **R01 + R02 together** (same OWUI subsystem), then **R03**,
 then **R06**, **R05**, **R04**.
 
+## Prefix-cache impact
+
+Provider prefix caching requires the messages **before the new suffix** to
+be byte-identical between requests. Assessed per risk:
+
+| ID | Ongoing prefix-cache impact? | Why |
+|---|---|---|
+| ALG-R01 | One-time, deterministic | Enabling tool search changes the system prompt (`<available_tools>`) and the tool array once. The deferred set is sorted/deterministic and the blocklist filtering is deterministic, so there is no per-iteration churn. |
+| ALG-R02 | Edge case | Batch replay is deterministic while `provider_function` / `provider_batch` survive in the stored `output` (they do). A partial batch or approval pause can drop members differently between requests, changing the assistant tool-call boundary. |
+| ALG-R03 | No | `final_answer_payload()` appends a user message at the **end**; the earlier prefix is unchanged. The blocked-call error is a new tool result, not a rewrite of history. |
+| ALG-R04 | Yes, conditional | Request inlets now run on every continuation. Idempotent filters keep the prefix stable; non-deterministic filters (RAG, web search, timestamps) can change it on every iteration. `image_filter` is designed to be idempotent. |
+| ALG-R05 | No | Logging only. |
+| ALG-R06 | No | Iteration limit only; no payload change. |
+| ALG-R07 | No | Feature gate only; no payload change. |
+| ALG-R08 | One-time | `content=None` (vs `""`) and the new message fields change the serialized history once at the upgrade boundary; stable afterwards. |
+
+Adjacent observation, not in the register: the replay patch is installed on
+the first `pipe()` call. On the **first request after a process start**,
+`process_chat_payload` may rebuild history without the patch; later requests
+replay the real reasoning. That can cause a one-time prefix difference per
+process restart. It is pre-existing (also 0.11.1), not a 0.13.5 change.
+
+The pipe's own transforms are deterministic per valve state:
+attached-files cleanup, budget-token substitution, and the single-space
+`reasoning_content` placeholder. The guard's result replacement intentionally
+changes one outbound request when it fires and is not persisted; a following
+iteration replays the real tool result (pre-existing behaviour).
+
 ---
 
 ## ALG-R01 — `TOOL_BLOCKLIST` can be bypassed via `search_tools`/`call_tool`
@@ -239,19 +267,27 @@ filter_type="request", ...)` inside the loop (`middleware.py:6326` and
 
 ### Why it matters to the pipe
 
-- The `image_filter` inlet re-announces the current turn's
-  `<attached_files>` block on every iteration. The pipe's cleanup is
-  idempotent, but only when `ATTACHED_FILES_CLEANUP=True` (default).
-- Any inlet that mutates messages or tools changes what `_analyse()` and
-  `_apply_tool_blocklist()` see.
+- The current `image_filter` is designed to be idempotent on continuations:
+  it only announces images when `image_url` parts are present, strips them,
+  and does not re-announce already-filtered history. The expected effect on
+  iterations after the first is a no-op.
+- The generic risk is any inlet that injects non-deterministic content on
+  every iteration (RAG results, web search, timestamps) or mutates history:
+  that changes the prefix between iterations and invalidates the provider
+  prefix cache from the first changed message onwards.
+- Any inlet that mutates messages or tools also changes what `_analyse()`
+  and `_apply_tool_blocklist()` see.
 - Filters add per-iteration latency and may touch expensive resources.
 
 ### Impact if unchanged
 
-With defaults (`ATTACHED_FILES_CLEANUP=True`): no functional break; the
-pipe still runs last and dedupes. With cleanup disabled: duplicate
-`<attached_files>` blocks can reach the gateway on continuations. Filter
-side effects on tools/messages are possible in both cases.
+With defaults (`ATTACHED_FILES_CLEANUP=True`) and idempotent filters such as
+`image_filter`, no functional break and no ongoing cache churn. With a
+non-idempotent filter, the conversation prefix can change on every tool-call
+iteration (cache miss from the injection point onwards). With cleanup
+disabled, duplicate `<attached_files>` blocks can reach the gateway on
+continuations even with an idempotent filter, because the pipe's
+re-canonicalisation is what collapses them.
 
 ### Options
 

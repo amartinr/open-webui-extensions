@@ -105,8 +105,11 @@ runs **request inlets** on every continuation
 (`middleware.py:6326` and `6538`). The pipe's README statement that inlets
 do not run on continuations is outdated. This does not break the pipe (it
 still runs last, after the filters), and the attached-files cleanup is
-idempotent; it does mean the image filter will re-announce the current
-turn on each iteration.
+idempotent. The current `image_filter` is also designed to be idempotent on
+continuations: it only announces when `image_url` parts are present and
+strips them, so the expected effect is a no-op after the first request.
+The generic cache risk is any filter that injects non-deterministic
+content on every iteration (RAG results, web search, timestamps).
 
 ### 4. `convert_output_to_messages()` changes (real v0.13.5 code)
 
