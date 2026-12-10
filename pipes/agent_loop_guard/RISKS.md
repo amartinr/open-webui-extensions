@@ -1,0 +1,407 @@
+# Agent Loop Guard — Open WebUI 0.13.5 risk register
+
+Working document for the risks identified in the
+[0.13.5 compatibility audit](./COMPATIBILITY.md). Each risk has its own
+section so it can be decided, fixed, and closed independently.
+
+**Baseline:** the pipe was last validated against Open WebUI **0.11.1**.
+**Target:** Open WebUI **0.13.5** (`926f826`).
+
+## How to use this file
+
+- Work one risk at a time; update **Status**, **Decision**, and the
+  **Decision log** in its section.
+- Keep the code references short (`file:line` is against the vendored
+  `open-webui/` clone at v0.13.5).
+- A risk is **Closed** only when its acceptance criteria are met (test
+  added, doc updated, or explicit "accepted, no action" recorded).
+- Status values: `Open`, `In progress`, `Mitigated`, `Accepted`, `Closed`.
+
+## Summary
+
+| ID | Risk | Trigger | Priority | Status | Decision |
+|---|---|---|---|---|---|
+| ALG-R01 | `TOOL_BLOCKLIST` can be bypassed via `search_tools`/`call_tool` | `ENABLE_TOOL_SEARCH=true` | High (conditional) | Open | Pending |
+| ALG-R02 | A guarded `call_tool` batch loses all batch results; call budget undercounts sub-calls | `ENABLE_TOOL_SEARCH=true` | Medium (conditional) | Open | Pending |
+| ALG-R03 | Open WebUI's built-in repeated-failure stop preempts the pipe's loop guard | Native tool calling (default) | Medium | Open | Pending |
+| ALG-R04 | Request inlets run on every continuation; image filter re-announces attachments | Any request filters | Low | Open | Pending |
+| ALG-R05 | Replay-effectiveness watchdog false positives | `REPLAY_REASONING_TEXT=true` (default) | Low | Open | Pending |
+| ALG-R06 | Hard iteration cap raised from 256 to 1024 | Pipe disabled / `MAX_TOOL_CALLS_PER_TURN=0` | Medium | Open | Pending |
+| ALG-R07 | Pipes gated by `ENABLE_FUNCTIONS` instead of `ENABLE_PLUGINS` | Explicit `ENABLE_FUNCTIONS=false` | Low | Accepted | No action; document |
+| ALG-R08 | Assistant message shape changes in `convert_output_to_messages` | Always | Info | Accepted | No action; monitor |
+
+Suggested order: **R01 + R02 together** (same OWUI subsystem), then **R03**,
+then **R06**, **R05**, **R04**.
+
+---
+
+## ALG-R01 — `TOOL_BLOCKLIST` can be bypassed via `search_tools`/`call_tool`
+
+**Status:** Open · **Priority:** High when tool search is enabled, none
+otherwise · **Decision:** Pending
+
+### What changed in 0.13.5
+
+Tool search is a new, opt-in subsystem (`ENABLE_TOOL_SEARCH`, default
+`false`, `config.py:2284`). When enabled:
+
+- large tool schemas are **deferred**: removed from the provider
+  `body["tools"]` array and listed in an `<available_tools>` system message
+  (`utils/tool_search.py:85-168`);
+- two hidden builtins are added to the authoritative tool map
+  `metadata["tools"]`: `search_tools` and `call_tool`
+  (`utils/tool_search.py:122-167`);
+- `call_tool` arguments name a target tool and its params; middleware
+  unwraps and resolves it against `metadata["tools"]`
+  (`utils/tool_search.py:209-235`, `middleware.py:3221`);
+- `metadata["tools"]` — not `body["tools"]` — is what
+  `resolve_tool_call()` / `execute_tool_call()` consult.
+
+### Why it matters to the pipe
+
+`_apply_tool_blocklist()` (`agent_loop_guard.py:975`) only removes names
+from `body["tools"]`. In 0.11.1 the model could not see a blocked tool, so
+the blocklist was effectively advisory but not reachable in normal use. In
+0.13.5 with tool search on, the model can discover the blocked tool through
+`search_tools` and invoke it through `call_tool`; execution will find it in
+`metadata["tools"]`.
+
+### Impact if unchanged
+
+Only when `ENABLE_TOOL_SEARCH=true`. `TOOL_BLOCKLIST` becomes a UI-surface
+filter, not an enforcement boundary: a model (or a prompt injection) can
+still call a blocked tool. With tool search off (default), behavior matches
+0.11.1.
+
+### Options
+
+1. **Accept and document.** Treat the blocklist as "hide from the model",
+   not as a security control. Lowest effort; requires a doc warning.
+2. **Harden against the dispatcher.** Remove blocked names from the nested
+   `__metadata__["tools"]` dict in place. `dispatch_chat_completion()`
+   shallow-copies metadata, but the nested `tools` dict is shared with
+   middleware, so popping a key affects execution and discovery.
+   Also consider `metadata["deferred_tools"]` and the generated
+   `<available_tools>` message.
+3. **Disable tool search for pipe models.** Operational workaround, no code
+   change.
+
+### Acceptance criteria / tests
+
+- A test proves whether mutating `__metadata__["tools"]` in the pipe is
+  visible to middleware (live staging or a focused integration test).
+- With the chosen option, `call_tool` targeting a blocked name returns
+  "Tool ... is not available" (or the limitation is documented).
+- `search_tools` does not return blocked definitions (if hardening).
+
+### Decision log
+
+- 2026-12-10 — Risk identified. Decision pending.
+
+---
+
+## ALG-R02 — `call_tool` batches: whole-batch replacement and budget undercount
+
+**Status:** Open · **Priority:** Medium when tool search is enabled ·
+**Decision:** Pending
+
+### What changed in 0.13.5
+
+`split_tool_call_batches()` expands one provider `call_tool` into N staged
+calls tagged with `provider_batch` (`utils/tool_search.py:171-206`). On
+replay, `merge_tool_call_batches()` collapses them back into **one**
+assistant tool call and **one** `function_call_output` containing
+`{"results": [...]}` (`utils/misc.py:394-456`).
+
+### Why it matters to the pipe
+
+- `_analyse()` counts the merged `call_tool` as **one** call, so
+  `MAX_TOOL_CALLS_PER_TURN` measures provider calls, not executed sub-calls.
+- When the guard fires, `pipe()` replaces the last `role="tool"` message
+  (`agent_loop_guard.py:1319-1335`). With a merged batch that message holds
+  **all** sub-results, so replacing it discards the entire batch's work.
+
+### Impact if unchanged
+
+Only with tool search on. The guard keeps its safety effect (the model is
+told to stop), but the "preserve already-collected results" design promise
+is broken for batches, and the per-turn budget can be much higher than the
+valve suggests (e.g. 15 `call_tool` calls × 10 sub-calls each).
+
+### Options
+
+1. **Accept and document.** State that budget units are provider calls.
+2. **Count sub-calls.** Parse `call_tool` arguments / `provider_batch`
+   metadata in `_analyse()` and count each sub-call toward the budget. More
+   faithful, more code, coupled to the dispatcher format.
+3. **Partial result rewrite.** When replacing a merged batch result, keep
+   the JSON `{"results":[...]}` shape and replace only the last entry. Most
+   faithful, but tightly coupled to Open WebUI's private format.
+4. **Disable tool search for pipe models.** Operational workaround.
+
+### Acceptance criteria / tests
+
+- Unit test: a history with a merged `call_tool` batch triggers the guard
+  at the intended budget and does not silently drop unrelated results
+  (according to the chosen option).
+- Doc states the budget unit (provider calls vs sub-calls).
+
+### Decision log
+
+- 2026-12-10 — Risk identified. Decision pending.
+
+---
+
+## ALG-R03 — Built-in repeated-failure stop preempts the pipe's loop guard
+
+**Status:** Open · **Priority:** Medium · **Decision:** Pending
+
+### What changed in 0.13.5
+
+`utils/tool_calling.py` is new. `tool_repetition_error()`
+(`utils/tool_calling.py:299`) blocks the **third** identical call after two
+consecutive failures. When a round is blocked, `stop_reason` is set and
+`final_answer_payload()` (`utils/tool_calling.py:335`) appends a user
+message and sets `tool_choice="none"` before the next call.
+
+### Why it matters to the pipe
+
+`_analyse()` (`agent_loop_guard.py:1079`) scans backwards from the end of
+`messages` and stops at the first `role="user"`. On the forced final-answer
+request the appended user message is the last message, so the pipe sees no
+tool history and does not block. Open WebUI's own error message reaches the
+model instead of the pipe's loop message, and the status pill is not shown
+for that request.
+
+### Impact if unchanged
+
+- Repeated **successful** calls: unchanged; the pipe fires at
+  `MAX_CONSECUTIVE_TOOL_CALLS`.
+- Repeated **failing** calls: Open WebUI stops at the 3rd attempt
+  regardless of the pipe valve. Raising `MAX_CONSECUTIVE_TOOL_CALLS` above 3
+  has no effect for failures; lowering it below 3 can still fire earlier
+  only if the pipe sees the history before the forced final request (it
+  usually will not).
+- The user-facing diagnosis is Open WebUI's generic
+  "the same tool call failed twice" instead of the pipe's guard message.
+
+### Options
+
+1. **Accept and document.** The guard remains a safety net for successful
+   loops; Open WebUI owns failed-retry policy. Update the valve description.
+2. **Align the valve semantics.** Rename/document `MAX_CONSECUTIVE...` as
+   applying to successful calls; keep the hard cap at 3 for failures.
+3. **Remove the pipe's failed-call counting.** Avoids implying a threshold
+   the pipe cannot enforce. Not necessary unless R03 becomes confusing.
+
+### Acceptance criteria / tests
+
+- Live staging test with a tool that always fails: confirm the 3rd call is
+  blocked by Open WebUI and identify the exact user/model-visible messages.
+- README/valve description explains the failure cap.
+
+### Decision log
+
+- 2026-12-10 — Risk identified. Decision pending.
+
+---
+
+## ALG-R04 — Request inlets now run on every tool-call continuation
+
+**Status:** Open · **Priority:** Low · **Decision:** Pending
+
+### What changed in 0.13.5
+
+In 0.11.1 the tool loop only ran `filter_type="stream"` filters on
+continuation chunks. v0.13.5 runs `process_filter_functions(...,
+filter_type="request", ...)` inside the loop (`middleware.py:6326` and
+`6538`) before the pipe is called.
+
+### Why it matters to the pipe
+
+- The `image_filter` inlet re-announces the current turn's
+  `<attached_files>` block on every iteration. The pipe's cleanup is
+  idempotent, but only when `ATTACHED_FILES_CLEANUP=True` (default).
+- Any inlet that mutates messages or tools changes what `_analyse()` and
+  `_apply_tool_blocklist()` see.
+- Filters add per-iteration latency and may touch expensive resources.
+
+### Impact if unchanged
+
+With defaults (`ATTACHED_FILES_CLEANUP=True`): no functional break; the
+pipe still runs last and dedupes. With cleanup disabled: duplicate
+`<attached_files>` blocks can reach the gateway on continuations. Filter
+side effects on tools/messages are possible in both cases.
+
+### Options
+
+1. **Accept and document.** Require `ATTACHED_FILES_CLEANUP=True` for
+   deployments with filters; note the extra latency.
+2. **Warn.** Emit a one-time log warning when filters are detected *and*
+   cleanup is off. Detection is not trivial from the pipe.
+3. **Make cleanup mandatory.** Remove the valve or ignore `False`. Breaking
+   change; not recommended.
+
+### Acceptance criteria / tests
+
+- Staging test: image turn with a tool call, cleanup on → one canonical
+  block; cleanup off → document the observed duplication.
+- Doc notes that inlets run on continuations.
+
+### Decision log
+
+- 2026-12-10 — Risk identified. Decision pending.
+
+---
+
+## ALG-R05 — Replay-effectiveness watchdog false positives
+
+**Status:** Open · **Priority:** Low · **Decision:** Pending
+
+### What changed in 0.13.5
+
+`convert_output_to_messages()` now emits `reasoning_content=""` on a
+tool-call assistant message when `reasoning_format ==
+"reasoning_content"` and no reasoning was stored (`utils/misc.py:513-515`).
+
+### Why it matters to the pipe
+
+`_force_reasoning_content_on_assistant()` treats `""` as missing and
+replaces it with `" "`, incrementing `forced`. The watchdog
+(`agent_loop_guard.py:1469`) warns when `forced > 0` on a tool-call history
+and concludes the monkey patch is ineffective. But `forced` also counts:
+
+- tool-call turns where the model legitimately produced no reasoning
+  (`thinking: disabled`, non-reasoning models);
+- plain assistant messages in the history that never had reasoning.
+
+The warning is rate-limited (once per 5 minutes per slot) and does not
+affect behavior, but it can mask a real patch breakage.
+
+### Impact if unchanged
+
+Log noise only. The replay patch may be working correctly while the warning
+claims it is not.
+
+### Options
+
+1. **Accept.** Keep as a coarse signal; document the false-positive cases.
+2. **Refine the signal.** Track whether at least one assistant message
+   actually replayed non-empty reasoning (or whether the patch is
+   installed). Warn only when *no* real reasoning was replayed on a
+   tool-call continuation.
+3. **Downgrade to debug.** Log at `debug` when `forced` comes only from
+   messages that OWUI explicitly set to `""`.
+
+### Acceptance criteria / tests
+
+- Unit test: tool-call history with no reasoning → chosen behavior
+  (warning suppressed or reworded).
+- Unit test: patch absent / ineffective → warning still emitted.
+
+### Decision log
+
+- 2026-12-10 — Risk identified. Decision pending.
+
+---
+
+## ALG-R06 — Hard iteration cap raised from 256 to 1024
+
+**Status:** Open · **Priority:** Medium · **Decision:** Pending
+
+### What changed in 0.13.5
+
+`CHAT_RESPONSE_MAX_TOOL_CALL_ITERATIONS` default is now **1024**
+(`env.py:1086`), up from **256** in 0.11.1.
+
+### Why it matters to the pipe
+
+The pipe is the early stop. If it is disabled, fails open, or is configured
+with `MAX_TOOL_CALLS_PER_TURN=0`, Open WebUI is the only ceiling — and that
+ceiling is now 4× higher.
+
+### Impact if unchanged
+
+No impact while the guard is active. In a misconfiguration or failure
+scenario, a runaway can burn ~4× more tokens/time before Open WebUI stops
+it.
+
+### Options
+
+1. **Accept and document.** Recommend an explicit
+   `CHAT_RESPONSE_MAX_TOOL_CALL_ITERATIONS` (e.g. 64) as defense-in-depth.
+2. **Add a startup hint.** The pipe cannot read the env var reliably from
+   the function sandbox; logging it is not guaranteed. Not recommended.
+3. **Keep a non-zero default budget.** Already the case
+   (`MAX_TOOL_CALLS_PER_TURN=15`).
+
+### Acceptance criteria / tests
+
+- README states the 1024 default and the defense-in-depth recommendation.
+- Ops runbook documents the env var.
+
+### Decision log
+
+- 2026-12-10 — Risk identified. Decision pending.
+
+---
+
+## ALG-R07 — Pipes gated by `ENABLE_FUNCTIONS`
+
+**Status:** Accepted · **Priority:** Low · **Decision:** No action; document
+
+In 0.13.5 the pipe registry is gated by `ENABLE_FUNCTIONS`
+(`env.py:1186`), derived as `ENABLE_PLUGINS and ENABLE_FUNCTIONS` (default
+`True`). Deployments that only set `ENABLE_PLUGINS` are unaffected; an
+explicit `ENABLE_FUNCTIONS=false` disables all pipes. No code change
+needed; mention it in deployment docs.
+
+---
+
+## ALG-R08 — Assistant message shape changes in `convert_output_to_messages`
+
+**Status:** Accepted · **Priority:** Info · **Decision:** No action; monitor
+
+Tracked because the pipe forwards messages verbatim. v0.13.5 changes:
+
+- `content=None` on tool-call assistant messages (pipe ignores content);
+- `reasoning_content=""` on reasoning-format tool-call turns (pipe
+  normalizes to `" "`);
+- optional `reasoning_items` / `reasoning_details` (only with encrypted
+  reasoning; Chat Completions gateways targeted by the pipe do not emit
+  `encrypted_content`);
+- `reconcile_tool_pairs()` / `merge_tool_call_batches()` (guarded results
+  remain paired).
+
+No functional impact found. Re-open if a gateway rejects an unknown
+message field or if a live trace shows `reasoning_items` in a pipe payload.
+
+---
+
+## Pre-existing caveats (not 0.13.5 regressions)
+
+Listed to avoid misattributing them to the upgrade. No action planned here.
+
+- **Stateful Responses API.** `ENABLE_RESPONSES_API_STATEFUL` already
+  existed in 0.11.1 and is incompatible with a Chat Completions pipe:
+  continuations use `previous_response_id` and only the current output
+  messages (`middleware.py:6186-6190`). Keep it off for pipe models.
+- **File content-hash backstop.** `FileModel.hash` and
+  `update_file_hash_by_id()` already existed in 0.11.1. Uploads write
+  `meta["file_hash"]`; knowledge/retrieval rehash writes the `hash` column,
+  so those files fall back to UUID-only dedup. Fail-open and limited to the
+  content-hash backstop for images.
+
+---
+
+## Verified while auditing (no follow-up needed)
+
+- Pipe dispatch, `__user__["valves"]`, `__metadata__`,
+  `__event_emitter__`, `__request__` — unchanged.
+- `get_reasoning_format` signature and `None` default for OpenAI-compatible
+  models — unchanged; the replay patch still applies to pipe models.
+- `Config.get("webui.url")`, `Files.get_file_by_id`, event
+  `notification`/`status`, SSE passthrough — unchanged.
+- Budget tokens survive Open WebUI prompt resolution — unchanged.
+- Unit suite against v0.13.5: **97 passed** (8 replay tests exercise the
+  real `convert_output_to_messages`).

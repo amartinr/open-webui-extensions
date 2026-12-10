@@ -25,6 +25,8 @@ the 8 replay tests exercise the **real** v0.13.5
 
 There are **behavioral changes and edge cases** that should be known before
 declaring the deployment fully validated (live smoke test still recommended).
+Per-risk decisions and follow-up work are tracked in
+[`RISKS.md`](./RISKS.md).
 
 ## Interfaces verified
 
@@ -55,6 +57,9 @@ vllm                -> reasoning
 ```
 
 ## Behavioral changes / risks
+
+Each item below has a tracked entry in [`RISKS.md`](./RISKS.md) with status,
+options, acceptance criteria, and a decision log.
 
 ### 1. `TOOL_BLOCKLIST` is bypassable when tool search is enabled (new in 0.13.x)
 

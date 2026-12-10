@@ -403,6 +403,7 @@ smoke test is still recommended before rollout.
 pipes/agent_loop_guard/
 ├── README.md              ← This file
 ├── COMPATIBILITY.md       # Open WebUI 0.13.5 compatibility audit
+├── RISKS.md               # 0.13.5 risk register (per-risk decisions)
 ├── DESIGN.md              # Full design document (reference)
 ├── EXAMPLE.md             # Before/after walkthrough
 ├── agent_loop_guard.py    # Single-file pipe
