@@ -6,7 +6,7 @@ Known bugs and open problems, tracked per component (monorepo convention).
 |---|-----------|----------|--------|--------|
 | 1 | `tools/smart_fetch_url` | Medium | Closed (v0.11.1) | 2026-09-02 |
 | 2 | `tools/smart_fetch_url` | Medium | Closed (v0.11.2) | 2026-09-03 |
-| 3 | `tools/smart_fetch_url` | Medium | Open | 2026-09-10 |
+| 3 | `tools/smart_fetch_url` | Medium | Closed (v0.11.6) | 2026-09-10 |
 
 ---
 
@@ -141,7 +141,7 @@ and skip emitting sources when there is nothing readable to cite.
 **Component:** `tools/smart_fetch_url` (all versions up to `v0.11.5`)
 **Severity:** Medium — wasted agent turns; the retry loop the fetch cache was
 built for is partly self-inflicted
-**Status:** Open
+**Status:** Closed — fixed in v0.11.6
 
 ### Symptom
 
@@ -174,8 +174,22 @@ extraction dict) and add the marker only when `total_chars > len(content)`.
 Same treatment for the batch path (`max_batch_chars` drops whole results
 today, which the agent also cannot see).
 
-### Why it was not fixed in v0.11.5
+### Resolution (v0.11.6)
 
-v0.11.5 attacked the *upstream* amplification (negative cache + batch
-dedupe), which needs no output-format change. This one changes the
-model-facing contract, so it ships separately.
+- `total_chars` is threaded from the three truncation sites in
+  `_execute_fetch` (documents / `skimmd` / text) through the new
+  `_prepare_content()` helper into `_format_output(total_chars=...)`.
+- `_prepare_content()` **strips `data:` URIs before measuring and before
+  cutting**, so the total and the returned length are both measured on text
+  the model can actually use — otherwise a page with inline base64 would
+  report a "total" the model can never receive.
+- `Size` is now always computed after the strip (it previously counted
+  base64 bytes on pages with inline images).
+- The marker is `Size: <returned> of <total> (truncated — re-call with
+  max_chars=<total> for the full text)`; absent when nothing was cut, so
+  its absence is a positive signal too.
+- Batch: the `max_batch_chars` warning now **names the omitted URLs** instead
+  of only counting them, and each kept result carries its own per-result
+  marker.
+- `raw` is never truncated; no marker there.
+- Tests: `test/test_truncation.py` (12).

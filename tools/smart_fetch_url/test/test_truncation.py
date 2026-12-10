@@ -1,0 +1,197 @@
+"""Truncation marker — does the output tell the agent that content was cut?
+
+ISSUES.md #3: ``Size`` used to report the length *after* ``max_chars``, so a
+truncated result was indistinguishable from a genuinely short page. The agent
+either retried for nothing (page was complete) or gave up on content that a
+larger ``max_chars`` would have returned. The marker adds the pre-cut total:
+
+    > Size: 16384 of 212053 (truncated — re-call with max_chars=212053 for the full text)
+
+Covered here: the marker itself (text/JSON), its absence when nothing was
+cut, the measurement order (base64 stripped *before* measuring, so data URIs
+never inflate ``Size`` or fake a truncation), the three truncation sites in
+``_execute_fetch`` (documents / skimmd / text) and the batch cap that drops
+whole results.
+"""
+
+import asyncio
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import smart_fetch_url as sf
+from smart_fetch_url import FetchResult, Tools
+
+_LONG_TEXT = "lorem ipsum dolor sit amet consectetur adipiscing elit " * 40
+
+
+def _out(**overrides) -> str:
+    """Call ``_format_output`` with the test defaults, overridable."""
+    kwargs = dict(
+        url="https://example.com/x",
+        final_url="https://example.com/x",
+        title="",
+        author="",
+        site="",
+        language="",
+        published="",
+        content="",
+        format="markdown",
+        status_code=200,
+    )
+    kwargs.update(overrides)
+    return Tools()._format_output(**kwargs)
+
+
+# ── the marker itself ─────────────────────────────────────────────────
+
+
+def test_marker_reports_returned_and_total():
+    out = _out(content="x" * 100, total_chars=5000)
+    assert "> Size: 100 of 5000 (truncated" in out
+    assert "max_chars=5000" in out
+
+
+def test_no_marker_when_nothing_was_cut():
+    assert "truncated" not in _out(content="x" * 100, total_chars=100)
+    assert "> Size: 100" in _out(content="x" * 100, total_chars=100)
+    # A caller that does not report a total keeps the old shape.
+    assert "> Size: 100" in _out(content="x" * 100)
+
+
+def test_no_size_on_error():
+    out = _out(
+        content="",
+        status_code=0,
+        error={"error_type": "timeout", "message": "The operation timed out"},
+    )
+    assert "Size:" not in out
+
+
+def test_json_format_carries_the_marker():
+    payload = json.loads(_out(content="x" * 100, format="json", total_chars=900))
+    assert payload["Size"].startswith("100 of 900")
+    assert "truncated" in payload["Size"]
+    assert payload["content"] == "x" * 100
+
+
+# ── measurement order: strip base64, then measure, then truncate ──────
+
+
+def test_prepare_content_strips_before_measuring():
+    data_uri = "![i](data:image/png;base64," + "A" * 500 + ")"
+    content = "head " + data_uri + " tail"
+    returned, total = Tools._prepare_content(content, 10_000)
+    assert len(content) > len(returned), "base64 was stripped"
+    assert total == len(returned), "total is measured after the strip"
+    assert "data:image" not in returned
+
+
+def test_prepare_content_truncates_last():
+    returned, total = Tools._prepare_content(_LONG_TEXT, 100)
+    assert returned == _LONG_TEXT[:100]
+    assert total == len(_LONG_TEXT)
+
+
+def test_base64_bytes_never_fake_a_truncation():
+    content = "head ![i](data:image/png;base64," + "A" * 500 + ") tail"
+    returned, total = Tools._prepare_content(content, 10_000)
+    out = _out(content=returned, total_chars=total)
+    assert "truncated" not in out
+    assert f"> Size: {len(returned)}" in out
+
+
+# ── the three truncation sites in _execute_fetch ──────────────────────
+
+
+class _RecordingTools(Tools):
+    """Fetches a canned response; nothing leaves the process."""
+
+    def __init__(self, *, html=_LONG_TEXT, content_type="text/html; charset=utf-8",
+                 status_code=200, raw_bytes=None):
+        super().__init__()
+        self._html = html
+        self._content_type = content_type
+        self._status_code = status_code
+        self._raw_bytes = raw_bytes
+        self._doc_content = None
+
+    async def _fetch_with_fingerprint(self, **kwargs):
+        return FetchResult(
+            raw_html=self._html,
+            final_url=kwargs["url"],
+            status_code=self._status_code,
+            content_type=self._content_type,
+            resp_headers={},
+            raw_bytes=self._raw_bytes,
+        )
+
+    async def _extract_document_content(self, url, content_type, raw_bytes):
+        return {
+            "content": self._doc_content or _LONG_TEXT,
+            "title": "doc",
+            "author": "",
+            "language": "",
+            "published": "",
+            "word_count": 500,
+        }
+
+
+def _call(urls, fmt="markdown", max_chars=None, tools=None):
+    async def scenario():
+        t = tools or _RecordingTools()
+        real_root = sf._cache_root
+        sf._cache_root = lambda tool_id=None: Path(tempfile.mkdtemp()) / "cache"
+        try:
+            out = await t.smart_fetch_url(urls, format=fmt, max_chars=max_chars)
+            await sf._drain_pending_writes()
+            return out
+        finally:
+            sf._cache_root = real_root
+            await t._aclose()
+            await sf._cache_sweep_stop()
+
+    return asyncio.run(scenario())
+
+
+def test_text_path_marks_truncation():
+    out = _call(["https://example.com/a"], max_chars=200)
+    assert "> Size: 200 of " in out
+    assert "(truncated" in out, out[:400]
+
+
+def test_skimmd_path_marks_truncation():
+    out = _call(["https://example.com/a"], fmt="skimmd", max_chars=120)
+    assert "> Size: 120 of " in out
+    assert "(truncated" in out
+
+
+def test_document_path_marks_truncation():
+    tools = _RecordingTools(
+        html="", content_type="application/pdf", raw_bytes=b"%PDF-1.4"
+    )
+    tools._doc_content = "p" * 4000
+    out = _call(["https://example.com/doc.pdf"], max_chars=100, tools=tools)
+    assert "> Size: 100 of 4000 (truncated" in out
+
+
+def test_no_marker_when_max_chars_is_generous():
+    out = _call(["https://example.com/a"], max_chars=10_000_000)
+    assert "(truncated" not in out
+
+
+def test_batch_truncation_names_the_omitted_urls():
+    """The whole-result cap must say *which* results were dropped."""
+    tools = _RecordingTools()
+    tools.valves.max_batch_chars = 3000  # fits one ~2.2k result, not two
+    out = _call(
+        ["https://example.com/one", "https://example.com/two"], tools=tools
+    )
+    notice, _, results = out.partition("## [")
+    assert "1 result(s) omitted" in notice
+    assert "https://example.com/two" in notice, "the dropped URL is named"
+    assert "https://example.com/one" not in notice
+    assert "## [1/2] https://example.com/one" in "## [" + results, "kept"

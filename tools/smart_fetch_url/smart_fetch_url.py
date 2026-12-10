@@ -6,7 +6,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache, failures are cached briefly, and duplicate URLs in a batch are fetched once.
 required_open_webui_version: 0.9.0
 requirements: curl_cffi>=0.7.0, selectolax~=0.4.13, justext~=3.0.2, trafilatura~=2.2.0, htmldate~=1.10.0, courlan~=1.4.0
-version: 0.11.5
+version: 0.11.6
 licence: MIT
 """
 
@@ -690,6 +690,7 @@ class Tools:
             # Truncate batch output by dropping entire results beyond limit
             joined_parts: list[str] = []
             citation_items: list[tuple[str, str]] = []  # (url, content) kept & citeable
+            dropped_urls: list[str] = []
             total = 0
             dropped = 0
             for i, (r, citeable) in enumerate(results):
@@ -704,6 +705,7 @@ class Tools:
 
                 if total + len(body) > max_batch_chars:
                     dropped += 1
+                    dropped_urls.append(urls[i])
                     # Don't append anything — result is fully omitted
                 else:
                     total += len(body)
@@ -714,7 +716,15 @@ class Tools:
                             citation_items.append((urls[i], content))
 
             if dropped:
-                trunc_msg = f"> Warning: {dropped} result(s) omitted — total batch output exceeded {max_batch_chars:,} characters.\n\n"
+                # Name the omitted URLs: "3 results omitted" without saying
+                # which forces the agent to re-ask for everything to find out
+                # (ISSUES.md #3, batch side).
+                trunc_msg = (
+                    f"> Warning: {dropped} result(s) omitted — total batch output "
+                    f"exceeded {max_batch_chars:,} characters. Omitted: "
+                    f"{', '.join(dropped_urls)}. Re-call for those URLs alone "
+                    f"(or with a lower max_chars) to see them.\n\n"
+                )
                 _truncation_note = _truncation_note + trunc_msg if _truncation_note else trunc_msg
             joined = "".join(joined_parts)
 
@@ -847,9 +857,9 @@ class Tools:
             del raw_bytes  # free immediately — large docs (50MB+ PDF) must
             # not persist through formatting and event emission.
 
-            content = extracted.get("content", "")
-            if max_chars and len(content) > max_chars:
-                content = content[:max_chars]
+            content, total_chars = self._prepare_content(
+                extracted.get("content", ""), max_chars
+            )
             word_count = extracted.get("word_count", 0)
 
             result = self._format_output(
@@ -862,8 +872,9 @@ class Tools:
                 published=extracted.get("published", ""),
                 content=content,
                 format=format,
-                                status_code=status_code,
+                status_code=status_code,
                 note=fallback_note,
+                total_chars=total_chars,
             )
             _elapsed = time.monotonic() - _start_time
             _desc = f"✅ {url}" if not verbose else f"✅ {url} ({_elapsed:.1f}s)"
@@ -889,7 +900,7 @@ class Tools:
                 published="",
                 content=non_text_note,
                 format=format,
-                                status_code=status_code,
+                status_code=status_code,
                 note=fallback_note,
             )
             _elapsed = time.monotonic() - _start_time
@@ -924,8 +935,7 @@ class Tools:
                 strip_external=True,
             )
             word_count = len(content.split()) if content else 0
-            if max_chars and len(content) > max_chars:
-                content = content[:max_chars]
+            content, total_chars = self._prepare_content(content, max_chars)
 
             result = self._format_output(
                 url=url,
@@ -941,8 +951,9 @@ class Tools:
                 ),
                 content=content,
                 format=format,
-                                status_code=status_code,
+                status_code=status_code,
                 note=fallback_note,
+                total_chars=total_chars,
             )
             del raw_html  # E: free raw HTML after skimmd parse + metadata extraction
             _elapsed = time.monotonic() - _start_time
@@ -985,10 +996,11 @@ class Tools:
         # E: raw_html no longer needed after extraction + fallback
         del raw_html
 
-        # Step 6: Truncate
-        content = extracted.get("content", "")
-        if max_chars and len(content) > max_chars:
-            content = content[:max_chars]
+        # Step 6: Strip data URIs, then truncate. ``total_chars`` is the
+        # length before the cut — the truncation marker (ISSUES.md #3).
+        content, total_chars = self._prepare_content(
+            extracted.get("content", ""), max_chars
+        )
 
         # Step 7: Build result
         result = self._format_output(
@@ -1001,8 +1013,9 @@ class Tools:
             published=extracted.get("published", ""),
             content=content,
             format=format,
-                        status_code=status_code,
+            status_code=status_code,
             note=fallback_note,
+            total_chars=total_chars,
         )
 
         # Step 8: Emit source events for Open WebUI's Citations component (bottom of message)
@@ -1990,6 +2003,24 @@ class Tools:
         except ValueError:
             return f"HTTP {status_code}"
 
+    @staticmethod
+    def _prepare_content(content: str, max_chars: int) -> tuple[str, int]:
+        """Strip data URIs, then cut to ``max_chars``.
+
+        Returns ``(returned_content, total_chars)`` where ``total_chars`` is
+        the length **after** base64 stripping and **before** the cut — the
+        number the output's truncation marker reports (ISSUES.md #3).
+
+        Stripping first is what keeps ``Size: X of Y`` honest: ``data:``
+        URIs are removed from both sides of the comparison, so
+        "raise max_chars" never promises base64 bytes the model cannot use.
+        """
+        cleaned = _strip_base64(content or "")
+        total = len(cleaned)
+        if max_chars and total > max_chars:
+            return cleaned[:max_chars], total
+        return cleaned, total
+
     def _format_output(
         self,
         url: str,
@@ -2004,11 +2035,18 @@ class Tools:
         status_code: int,
         note: Optional[str] = None,
         error: Optional[dict[str, str]] = None,
+        total_chars: Optional[int] = None,
     ) -> str:
         """Build the final output string.
 
         ``Status`` is a single line summarising the outcome:
         ``"HTTP 200 OK"`` on success, or the error message on failure.
+
+        ``total_chars`` is the length of the content *before* ``max_chars``
+        truncated it. When it exceeds what is being returned, ``Size``
+        carries the total and a ``truncated`` marker so the agent knows that
+        asking for more is worthwhile — and, by its absence, that it is not
+        (ISSUES.md #3).
         """
         status = self._status_line(error, status_code)
 
@@ -2027,16 +2065,25 @@ class Tools:
             fields["Language"] = language
         if published:
             fields["Published"] = published
-        if content and not error:
-            fields["Size"] = str(len(content))
-        if note:
-            fields["Note"] = note
 
         # ── Strip base64 from content (always) ─────────────────────────
         # Base64-encoded images/videos are pure token waste — the LLM
         # cannot render them. Replace with empty-image Markdown.
+        # Then measure: ``Size`` is what the model actually receives, so it
+        # must be computed after the strip (it used to overstate pages with
+        # inline data URIs).
         if content and not error:
             content = _strip_base64(content)
+            returned = len(content)
+            if total_chars is not None and total_chars > returned:
+                fields["Size"] = (
+                    f"{returned} of {total_chars} (truncated — re-call with "
+                    f"max_chars={total_chars} for the full text)"
+                )
+            else:
+                fields["Size"] = str(returned)
+        if note:
+            fields["Note"] = note
 
         # ── JSON ───────────────────────────────────────────────────────
         if format == "json":

@@ -184,16 +184,17 @@ memory low. Under CPython reference counting these are immediate frees.
   default — `CACHE.md` §D9), so an agent retrying after a 403/429 does not
   re-hit the origin; the retry reproduces the original output (status and
   body). Duplicate URLs inside one batch are collapsed before the fan-out.
-- **Truncation is invisible** in the output: `Size` reports the length
-  *after* `max_chars`, so a truncated result looks like a genuinely short
-  page and the agent cannot tell whether a larger `max_chars` would help
-  (`ISSUES.md` #3).
+- **Truncation is reported**, not silent: when `max_chars` cuts the content,
+  the `Size` header carries the pre-cut total
+  (`Size: 16384 of 212053 (truncated — …)`, `ISSUES.md` #3). Its absence
+  means the page really was that short. Batch results dropped by
+  `max_batch_chars` are named in the warning that precedes the blocks.
 
 ---
 
 ## 5. Testing
 
-Tracked suite in `test/` (99 tests, `pytest test/`):
+Tracked suite in `test/` (114 tests, `pytest test/`):
 
 - `test_detect_content_type.py`, `test_extract_content.py` — content-type
   routing and extraction behavior (21 tests).
@@ -211,6 +212,9 @@ Tracked suite in `test/` (99 tests, `pytest test/`):
   "agent retry hits the cache" case.
 - `test_batch_dedup.py` — duplicate URLs in one batch: single fetch, stub
   blocks, no duplicate citation, `[i/N]` labels preserved.
+- `test_truncation.py` — the `Size` marker in text/JSON output, its absence
+  when nothing was cut, the strip-then-measure-then-cut order, all three
+  truncation sites and the named omissions of the batch cap.
 
 Run them with the repo virtualenv (`.venv/bin/python -m pytest
 <tool>/test`). Tests that drive `async def` functions directly need

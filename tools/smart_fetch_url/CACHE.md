@@ -25,7 +25,9 @@ to `timeout_ms` (default 15 s) per URL.
 requests the *same* URL again shortly after, for two reasons:
 
 1. **Content truncated by length** — the result was cut off by `max_chars`
-   and the agent re-requests the same URL with a larger limit.
+   and the agent re-requests the same URL with a larger limit. (Since
+   v0.11.6 the output says so: `Size: <returned> of <total> (truncated — …)`,
+   so this retry is informed rather than blind — `ISSUES.md` #3.)
 2. **Inadequate format** — the agent sees the returned format does not suit
    it and requests another.
 

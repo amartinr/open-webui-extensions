@@ -15,6 +15,7 @@ A Python port of [pi-smart-fetch](https://pi.dev/packages/pi-smart-fetch) by [Th
 - **Multiple output formats** - markdown, html, text, json, raw, skimmd
 - **Fetch cache** - repeated fetches of the same URL are served from an ephemeral on-disk cache (see README "Fetch Cache" and CACHE.md)
 - **Negative cache + batch dedupe** - failed responses are remembered for a short window and identical URLs in a batch are fetched once, so the agent's retry loop cannot turn into a request storm
+- **Truncation marker** - when `max_chars` cuts the content, the header reports the full length so the agent knows whether asking for more is worth it
 - **UserValves** - per-user overrides for all config settings (max_chars, timeout, browser, concurrency) from the chat session, plus the `cache_enabled` fetch-cache toggle
 
 ## Requirements
@@ -111,6 +112,24 @@ Full design and implementation plan: [CACHE.md](./CACHE.md). Known issues:
 | `txt` | Plain text, no formatting | Minimal token usage |
 | `json` | Structured output with metadata | Programmatic consumption |
 | `raw` | Full unprocessed server response | Debugging, passthrough |
+
+### Truncation marker (`Size`)
+
+Every text result opens with a metadata block. `Size` is the number of
+characters the model actually receives (measured **after** `data:` URIs are
+stripped). When `max_chars` cut the content, the total is reported too:
+
+```
+> Status: HTTP 200 OK
+> URL: https://example.com/article
+> Size: 16384 of 212053 (truncated — re-call with max_chars=212053 for the full text)
+```
+
+No marker means nothing was cut: the page really is that short and a larger
+`max_chars` will return the same content. This keeps the agent's retry loop
+informed instead of blind. In batch output the marker is per result, and
+results dropped by `max_batch_chars` are named in the warning that precedes
+them.
 
 ### `skimmd` — Skimmed Markdown
 
