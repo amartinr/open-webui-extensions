@@ -55,6 +55,12 @@ when a tool-call continuation replays an assistant without it. A/B probes
 live in `probes/litellm/` (placeholder vs real reasoning replay, thinking
 `disabled` behavior, and the reasoning-replay verdict).
 
+The [DeepSeek reasoning filters](filters/deepseek_reasoning/) were audited
+separately against Open WebUI **0.13.5** and behave identically to 0.11.1 on
+the filter path. See
+[`filters/deepseek_reasoning/COMPATIBILITY.md`](filters/deepseek_reasoning/COMPATIBILITY.md);
+the reproducible probe is in [`probes/owui_filters/`](probes/owui_filters/).
+
 ## Development
 
 ```bash

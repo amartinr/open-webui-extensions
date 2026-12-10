@@ -200,6 +200,25 @@ v0.11.1 and are listed only so they are not mistaken for upgrade damage:
   messages (`middleware.py:6186-6190`), which the pipe forwards to
   `/chat/completions`. Default is `False`; leave it off for pipe models.
 
+### 9. The `openwebui-29052-middleware.patch` hot patch is obsolete
+
+The deployment used to apply `openwebui-29052-middleware.patch` at
+container start. It removed the empty assistant message item appended
+after every tool round (upstream PR #29052 / issue #29040), which made the
+frontend hold one item more than the backend and streamed the next
+round's thinking as normal text.
+
+v0.13.5 no longer contains that block at all. The stream handler now
+creates a message item only when actual content arrives
+(`middleware.py:3643-3660`), and the Chat Completions tool loop calls
+`emit_output()` and rebuilds `new_form_data` without a placeholder
+(`middleware.py:6169-6180`). The hunk's unique comment and the
+`tc.get('function')` context are absent, so `patch -N` would fail (or
+leave a `.rej`) rather than silently skip. Remove the patch file and the
+`patch.sh` step from the container start; it is not the same as the
+pipe's `_install_reasoning_replay_patch` monkey patch, which is still
+validated for v0.13.5.
+
 ## Impact of leaving the pipe behavior unchanged
 
 | Situation | Without pipe changes |
