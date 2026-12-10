@@ -25,13 +25,13 @@ section so it can be decided, fixed, and closed independently.
 | ALG-R02 | A guarded `call_tool` batch loses all batch results; call budget undercounts sub-calls | `ENABLE_TOOL_SEARCH=true` | Medium (conditional) | Accepted | Accept: keep `ENABLE_TOOL_SEARCH=false`; budget counts provider calls |
 | ALG-R03 | Open WebUI's built-in repeated-failure stop preempts the pipe's loop guard | Native tool calling (default) | Medium | Accepted | Accept: OWUI owns failed retries; pipe covers successful repeats and budget |
 | ALG-R04 | `request` hook runs on every continuation (inlets do not) | Filters defining `request` | Low | Accepted | No action for shipped filters; document |
-| ALG-R05 | Replay-effectiveness watchdog false positives | `REPLAY_REASONING_TEXT=true` (default) | Low | Mitigated | Evidence-based watchdog (v2.17.10) |
+| ALG-R05 | Replay-effectiveness watchdog false positives | `REPLAY_REASONING_TEXT=true` (default) | Low | Closed | Evidence-based watchdog validated live (v2.17.10) |
 | ALG-R06 | Hard iteration cap raised from 256 to 1024 | Pipe disabled / `MAX_TOOL_CALLS_PER_TURN=0` | Medium | Accepted | Not applicable: every model call goes through the pipe |
 | ALG-R07 | Pipes gated by `ENABLE_FUNCTIONS` instead of `ENABLE_PLUGINS` | Explicit `ENABLE_FUNCTIONS=false` | Low | Accepted | No action; document |
 | ALG-R08 | Assistant message shape changes in `convert_output_to_messages` | Always | Info | Accepted | No action; monitor |
 
 No risks remain open. R01, R02, R03, R04, R06, R07 and R08 are accepted;
-R05 is mitigated in v2.17.10 and awaiting live confirmation.
+R05 was mitigated in v2.17.10 and validated live on 2026-12-10.
 
 ## Prefix-cache impact
 
@@ -368,7 +368,7 @@ from mistakenly assuming inlets rerun on continuations.
 
 ## ALG-R05 — Replay-effectiveness watchdog false positives
 
-**Status:** Mitigated · **Priority:** Low · **Decision:** Evidence-based watchdog (v2.17.10)
+**Status:** Closed · **Priority:** Low · **Decision:** Evidence-based watchdog validated live (v2.17.10)
 
 ### What changed in 0.13.5
 
@@ -425,12 +425,21 @@ disabled, newly installed, patch inactive, no forced messages, no tool-call
 history, valve off, and the warning/no-warning matrix. Full suite:
 **109 passed**.
 
-### Residual / validation
+### Live validation after redeploy (2026-12-10)
 
-Live confirmation after redeploying v2.17.10: the warning should no longer
-appear on the second request above, while a genuine patch failure (no
-assistant carries the field) still warns. Re-open if the warning persists
-with no real reasoning replayed.
+v2.17.10 deployed; same two-turn flow with `deepseek-v4-flash`:
+
+- first tool continuation: `forced=3`, **no** watchdog warning (patch
+  installed by the request / newly installed path);
+- second turn: `forced=4`, **no** warning (the tool-call assistants already
+  carried the explicit `""` field; the old watchdog would have warned);
+- real `smart_fetch_url` continuation: `forced=0`, last assistant
+  `reasoning_content` real text (`len=12`, `"Simple call."`);
+- no `replay_effectiveness_watchdog` line in the whole window.
+
+A genuine failure (no assistant carries the field and the patch is active,
+not newly installed, thinking enabled) still warns; covered by unit tests.
+Re-open if a future Open WebUI release changes the field shape.
 
 ### Decision log
 
@@ -439,6 +448,8 @@ with no real reasoning replayed.
   replayed on continuations (`forced=0`, len=42).
 - 2026-12-10 — Mitigated in v2.17.10 with an evidence-based watchdog and
   unit tests.
+- 2026-12-10 — Closed after live validation: no false-positive warnings on
+  the first continuation, second turn, or real tool continuation.
 
 ---
 

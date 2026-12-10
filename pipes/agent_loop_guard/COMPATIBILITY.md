@@ -157,13 +157,14 @@ request after the patch is installed. v0.13.5 makes the empty field
 explicit on every tool-call turn, so the warning could appear while the
 patch was working.
 
-**Mitigated (ALG-R05, v2.17.10).** The watchdog is now evidence-based: it
-snapshots the assistants before forcing and warns only when the patch is
-active, was not installed by this request, `thinking` is not disabled, and
-**no** assistant carried a `reasoning_content` field (including `""`)
-before forcing. Unit tests cover the warning/no-warning matrix. Live logs
-(2026-12-10) confirmed the old false positive and showed real reasoning
-replayed on a `smart_fetch_url` continuation (`forced=0`, 42 chars).
+**Mitigated and validated live (ALG-R05, v2.17.10).** The watchdog is now
+evidence-based: it snapshots the assistants before forcing and warns only
+when the patch is active, was not installed by this request, `thinking` is
+not disabled, and **no** assistant carried a `reasoning_content` field
+(including `""`) before forcing. Unit tests cover the warning/no-warning
+matrix. Live logs on v2.17.10 (2026-12-10) show no false-positive warnings
+on the first continuation (`forced=3`), the second turn (`forced=4`), or
+the real `smart_fetch_url` continuation (`forced=0`, real reasoning).
 
 ### 6. `MAX_TOOL_CALL_ITERATIONS` default changed
 
