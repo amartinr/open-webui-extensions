@@ -24,7 +24,7 @@ section so it can be decided, fixed, and closed independently.
 | ALG-R01 | `TOOL_BLOCKLIST` can be bypassed via `search_tools`/`call_tool` | `ENABLE_TOOL_SEARCH=true` | High (conditional) | Open | Pending |
 | ALG-R02 | A guarded `call_tool` batch loses all batch results; call budget undercounts sub-calls | `ENABLE_TOOL_SEARCH=true` | Medium (conditional) | Open | Pending |
 | ALG-R03 | Open WebUI's built-in repeated-failure stop preempts the pipe's loop guard | Native tool calling (default) | Medium | Open | Pending |
-| ALG-R04 | Request inlets run on every continuation; image filter re-announces attachments | Any request filters | Low | Open | Pending |
+| ALG-R04 | `request` hook runs on every continuation (inlets do not) | Filters defining `request` | Low | Accepted | No action for shipped filters; document |
 | ALG-R05 | Replay-effectiveness watchdog false positives | `REPLAY_REASONING_TEXT=true` (default) | Low | Open | Pending |
 | ALG-R06 | Hard iteration cap raised from 256 to 1024 | Pipe disabled / `MAX_TOOL_CALLS_PER_TURN=0` | Medium | Open | Pending |
 | ALG-R07 | Pipes gated by `ENABLE_FUNCTIONS` instead of `ENABLE_PLUGINS` | Explicit `ENABLE_FUNCTIONS=false` | Low | Accepted | No action; document |
@@ -43,7 +43,7 @@ be byte-identical between requests. Assessed per risk:
 | ALG-R01 | One-time, deterministic | Enabling tool search changes the system prompt (`<available_tools>`) and the tool array once. The deferred set is sorted/deterministic and the blocklist filtering is deterministic, so there is no per-iteration churn. |
 | ALG-R02 | Edge case | Batch replay is deterministic while `provider_function` / `provider_batch` survive in the stored `output` (they do). A partial batch or approval pause can drop members differently between requests, changing the assistant tool-call boundary. |
 | ALG-R03 | No | `final_answer_payload()` appends a user message at the **end**; the earlier prefix is unchanged. The blocked-call error is a new tool result, not a rewrite of history. |
-| ALG-R04 | Yes, conditional | Request inlets now run on every continuation. Idempotent filters keep the prefix stable; non-deterministic filters (RAG, web search, timestamps) can change it on every iteration. `image_filter` is designed to be idempotent. |
+| ALG-R04 | Conditional, not current filters | OWUI now calls the `request` hook on every continuation. The filters shipped here only define `inlet`, so they are unaffected. A third-party `request` hook that injects non-deterministic content can change the prefix per iteration. |
 | ALG-R05 | No | Logging only. |
 | ALG-R06 | No | Iteration limit only; no payload change. |
 | ALG-R07 | No | Feature gate only; no payload change. |
@@ -254,59 +254,78 @@ for that request.
 
 ---
 
-## ALG-R04 — Request inlets now run on every tool-call continuation
+## ALG-R04 — `request` hook runs on every tool-call continuation (inlets do not)
 
-**Status:** Open · **Priority:** Low · **Decision:** Pending
+**Status:** Accepted · **Priority:** Low · **Decision:** No action for shipped filters; document
 
 ### What changed in 0.13.5
 
 In 0.11.1 the tool loop only ran `filter_type="stream"` filters on
-continuation chunks. v0.13.5 runs `process_filter_functions(...,
-filter_type="request", ...)` inside the loop (`middleware.py:6326` and
-`6538`) before the pipe is called.
+continuation chunks; there was no `request` hook call in the loop. v0.13.5
+adds `process_filter_functions(..., filter_type="request", ...)` at:
+
+- `middleware.py:3024` — initial request, after tools/files/RAG and before
+  the pipe;
+- `middleware.py:3327` — approval/resume path;
+- `middleware.py:6326` and `6538` — every tool-call continuation, before
+  the pipe.
+
+`process_filter_function()` dispatches by hook name:
+`handler = getattr(function_module, filter_type, None)`
+(`utils/filter.py:161-169`). With `filter_type="request"` it calls the
+filter's **`request`** method, **not** `inlet`. The initial `inlet` still
+runs once per user request (`middleware.py:2426`). Therefore a filter only
+participates in tool-call continuations if it defines a `request` method.
 
 ### Why it matters to the pipe
 
-- The current `image_filter` is designed to be idempotent on continuations:
-  it only announces images when `image_url` parts are present, strips them,
-  and does not re-announce already-filtered history. The expected effect on
-  iterations after the first is a no-op.
-- The generic risk is any inlet that injects non-deterministic content on
-  every iteration (RAG results, web search, timestamps) or mutates history:
-  that changes the prefix between iterations and invalidates the provider
-  prefix cache from the first changed message onwards.
-- Any inlet that mutates messages or tools also changes what `_analyse()`
-  and `_apply_tool_blocklist()` see.
-- Filters add per-iteration latency and may touch expensive resources.
+- The filters in this repository (`image_filter`, `rag_default_off`,
+  `rag_enable`, both DeepSeek filters) implement only `inlet`. They are
+  **not** called on continuations; the pipe README's statement that
+  "filter inlets do not run on tool-call continuations" is still correct.
+- `payload_inspector` defines `request`. It runs on every continuation, but
+  it is a passthrough (logs and a status preview only, no payload
+  mutation), so it has no cache or guard impact.
+- The generic risk is a third-party filter whose `request` hook injects
+  non-deterministic content or mutates history. That changes the prefix on
+  every iteration and changes what `_analyse()` / `_apply_tool_blocklist()`
+  see.
 
 ### Impact if unchanged
 
-With defaults (`ATTACHED_FILES_CLEANUP=True`) and idempotent filters such as
-`image_filter`, no functional break and no ongoing cache churn. With a
-non-idempotent filter, the conversation prefix can change on every tool-call
-iteration (cache miss from the injection point onwards). With cleanup
-disabled, duplicate `<attached_files>` blocks can reach the gateway on
-continuations even with an idempotent filter, because the pipe's
-re-canonicalisation is what collapses them.
+For the filters shipped in this repository: **none**. For third-party
+filters with a `request` hook: depends on whether that hook is
+deterministic. This risk does **not** require changing
+`ATTACHED_FILES_CLEANUP`; the earlier duplicate-attachments concern came
+from mistakenly assuming inlets rerun on continuations.
 
 ### Options
 
-1. **Accept and document.** Require `ATTACHED_FILES_CLEANUP=True` for
-   deployments with filters; note the extra latency.
-2. **Warn.** Emit a one-time log warning when filters are detected *and*
-   cleanup is off. Detection is not trivial from the pipe.
-3. **Make cleanup mandatory.** Remove the valve or ignore `False`. Breaking
-   change; not recommended.
+1. **Accept and document.** Clarify that `request` is the continuation
+   hook and `inlet` is once-per-request. Audit third-party filters that
+   define `request`.
+2. **Fix the offending filter**, not the pipe, if a `request` hook injects
+   non-deterministic content.
+3. **Optional diagnostic.** `payload_inspector` with
+   `tap_point="request"` already dumps the payload on every continuation,
+   which is useful to verify what a `request` filter changed.
 
 ### Acceptance criteria / tests
 
-- Staging test: image turn with a tool call, cleanup on → one canonical
-  block; cleanup off → document the observed duplication.
-- Doc notes that inlets run on continuations.
+- Confirm by log/instrumentation that an `inlet`-only filter is not called
+  on a continuation.
+- Confirm `payload_inspector(request)` logs on each continuation and returns
+  the body unchanged.
+- Documentation states the hook distinction.
 
 ### Decision log
 
-- 2026-12-10 — Risk identified. Decision pending.
+- 2026-12-10 — Risk identified as "request inlets run on continuations".
+- 2026-12-10 — Corrected after tracing `filter_type="request"`: OWUI calls
+  the `request` hook, not `inlet`. Current filters are unaffected.
+- 2026-12-10 — Accepted: the only shipped filter with `request` is
+  `payload_inspector` (passthrough, no payload change). No pipe change;
+  residual risk is limited to third-party `request` hooks.
 
 ---
 

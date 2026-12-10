@@ -98,18 +98,24 @@ appends a user message and sets `tool_choice="none"`
 
 Successful repeated calls are unaffected and still hit the pipe.
 
-### 3. Inlet filters now run on tool-call continuations
+### 3. The `request` hook now runs on tool-call continuations (inlets do not)
 
-v0.11.1 only ran `filter_type="stream"` on continuation chunks. v0.13.5
-runs **request inlets** on every continuation
-(`middleware.py:6326` and `6538`). The pipe's README statement that inlets
-do not run on continuations is outdated. This does not break the pipe (it
-still runs last, after the filters), and the attached-files cleanup is
-idempotent. The current `image_filter` is also designed to be idempotent on
-continuations: it only announces when `image_url` parts are present and
-strips them, so the expected effect is a no-op after the first request.
-The generic cache risk is any filter that injects non-deterministic
-content on every iteration (RAG results, web search, timestamps).
+v0.11.1 only ran `filter_type="stream"` on continuation chunks; it had no
+`request` hook call in the tool loop. v0.13.5 calls
+`process_filter_functions(..., filter_type="request", ...)` at
+`middleware.py:3024` (initial request), `3327` (approval/resume), and
+`6326`/`6538` (every tool-call continuation). `process_filter_function()`
+dispatches by hook name, so this runs the filter's **`request`** method,
+not `inlet` (`utils/filter.py:161-169`). The initial `inlet` still runs
+once per user request (`middleware.py:2426`).
+
+The pipe's README statement that filter inlets do not run on continuations
+remains correct. The filters shipped here (`image_filter`, `rag_default_off`,
+`rag_enable`, both DeepSeek filters) only define `inlet`, so they are not
+called on continuations. `payload_inspector` defines `request`; it runs on
+every continuation but is a passthrough (logs/status only, no payload
+change). A third-party `request` hook that injects non-deterministic
+content or mutates history is the generic cache/behavior risk.
 
 ### 4. `convert_output_to_messages()` changes (real v0.13.5 code)
 

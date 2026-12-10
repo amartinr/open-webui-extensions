@@ -287,7 +287,9 @@ tool-calling history. When Open WebUI executes a tool call, it rebuilds the
 assistant `tool_calls` message from stored output items and omits
 `reasoning_content` (OpenAI-compatible providers — LiteLLM included — replay
 the reasoning without that field), and the request goes straight back to the
-pipe — filter inlets do **not** run on tool-call continuations.
+pipe — filter inlets do **not** run on tool-call continuations. (Open WebUI
+0.13.5 does run filters' `request` hook there; the filters shipped here
+implement only `inlet`, so this pipe is still the last hop.)
 
 This is the **DeepSeek API contract**, not a gateway quirk: LiteLLM itself
 warns about it (`transformation.py`, "DeepSeek thinking mode"):
