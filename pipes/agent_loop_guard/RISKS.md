@@ -26,12 +26,12 @@ section so it can be decided, fixed, and closed independently.
 | ALG-R03 | Open WebUI's built-in repeated-failure stop preempts the pipe's loop guard | Native tool calling (default) | Medium | Accepted | Accept: OWUI owns failed retries; pipe covers successful repeats and budget |
 | ALG-R04 | `request` hook runs on every continuation (inlets do not) | Filters defining `request` | Low | Accepted | No action for shipped filters; document |
 | ALG-R05 | Replay-effectiveness watchdog false positives | `REPLAY_REASONING_TEXT=true` (default) | Low | Open | Pending |
-| ALG-R06 | Hard iteration cap raised from 256 to 1024 | Pipe disabled / `MAX_TOOL_CALLS_PER_TURN=0` | Medium | Open | Pending |
+| ALG-R06 | Hard iteration cap raised from 256 to 1024 | Pipe disabled / `MAX_TOOL_CALLS_PER_TURN=0` | Medium | Accepted | Not applicable: every model call goes through the pipe |
 | ALG-R07 | Pipes gated by `ENABLE_FUNCTIONS` instead of `ENABLE_PLUGINS` | Explicit `ENABLE_FUNCTIONS=false` | Low | Accepted | No action; document |
 | ALG-R08 | Assistant message shape changes in `convert_output_to_messages` | Always | Info | Accepted | No action; monitor |
 
-Suggested order for the remaining open risks: **R06**, then **R05**.
-R01, R02, R03, R04, R07 and R08 are accepted.
+Remaining open risk: **R05**. R01, R02, R03, R04, R06, R07 and R08 are
+accepted.
 
 ## Prefix-cache impact
 
@@ -419,7 +419,7 @@ claims it is not.
 
 ## ALG-R06 — Hard iteration cap raised from 256 to 1024
 
-**Status:** Open · **Priority:** Medium · **Decision:** Pending
+**Status:** Accepted · **Priority:** Medium · **Decision:** Not applicable: every model call goes through the pipe
 
 ### What changed in 0.13.5
 
@@ -447,6 +447,11 @@ it.
 3. **Keep a non-zero default budget.** Already the case
    (`MAX_TOOL_CALLS_PER_TURN=15`).
 
+**Chosen:** accept as not applicable. Every model call goes through the
+pipe, so `MAX_TOOL_CALLS_PER_TURN` (default 15) is always in front of the
+1024-iteration ceiling. The risk only returns if the pipe is bypassed or
+disabled.
+
 ### Acceptance criteria / tests
 
 - README states the 1024 default and the defense-in-depth recommendation.
@@ -455,6 +460,9 @@ it.
 ### Decision log
 
 - 2026-12-10 — Risk identified. Decision pending.
+- 2026-12-10 — Accepted as not applicable: all model calls go through the
+  pipe, so the pipe's per-turn budget is always in front of Open WebUI's
+  1024-iteration ceiling. Re-open if the pipe is bypassed or disabled.
 
 ---
 

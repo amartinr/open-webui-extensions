@@ -161,9 +161,12 @@ continuation carried real reasoning.
 ### 6. `MAX_TOOL_CALL_ITERATIONS` default changed
 
 `CHAT_RESPONSE_MAX_TOOL_CALL_ITERATIONS` default is now **1024**
-(`env.py:1086`), up from **256** in v0.11.1. The pipe README still says
-256. This does not affect the pipe, but it makes the guard more valuable
-as a first-line stop.
+(`env.py:1086`), up from **256** in v0.11.1. This does not affect the pipe,
+but it makes the guard more valuable as a first-line stop.
+
+**Accepted (ALG-R06).** Not applicable in this deployment: every model call
+goes through the pipe, so `MAX_TOOL_CALLS_PER_TURN` is always in front of
+the 1024-iteration ceiling. Re-open if the pipe is bypassed or disabled.
 
 ### 7. `ENABLE_PLUGINS` → `ENABLE_FUNCTIONS`
 
