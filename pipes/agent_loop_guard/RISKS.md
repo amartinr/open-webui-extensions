@@ -45,14 +45,22 @@ otherwise · **Decision:** Pending
 Tool search is a new, opt-in subsystem (`ENABLE_TOOL_SEARCH`, default
 `false`, `config.py:2284`). When enabled:
 
-- large tool schemas are **deferred**: removed from the provider
-  `body["tools"]` array and listed in an `<available_tools>` system message
-  (`utils/tool_search.py:85-168`);
+- `apply_tool_search()` runs **before** the pipe. It computes `deferred`
+  from the full `tools_dict` (spec JSON larger than
+  `chat.tool_search.defer_threshold`, default 400 bytes, unless matched by
+  `always_loaded`) (`utils/tool_search.py:42-70`);
+- deferred tools are removed from the provider `body["tools"]` array and
+  listed in an `<available_tools>` system message when
+  `chat.tool_search.list_tools` is true (default) (`utils/tool_search.py:107-121`);
 - two hidden builtins are added to the authoritative tool map
   `metadata["tools"]`: `search_tools` and `call_tool`
   (`utils/tool_search.py:122-167`);
+- `search_tools` searches **only** `metadata["deferred_tools"]` and returns
+  full definitions (`tools/builtin.py:4211-4247`); an exact tool name wins
+  outright;
 - `call_tool` arguments name a target tool and its params; middleware
-  unwraps and resolves it against `metadata["tools"]`
+  unwraps it and resolves the target against `metadata["tools"]` — it does
+  **not** check `body["tools"]` or whether the target was deferred
   (`utils/tool_search.py:209-235`, `middleware.py:3221`);
 - `metadata["tools"]` — not `body["tools"]` — is what
   `resolve_tool_call()` / `execute_tool_call()` consult.
@@ -69,9 +77,18 @@ the blocklist was effectively advisory but not reachable in normal use. In
 ### Impact if unchanged
 
 Only when `ENABLE_TOOL_SEARCH=true`. `TOOL_BLOCKLIST` becomes a UI-surface
-filter, not an enforcement boundary: a model (or a prompt injection) can
-still call a blocked tool. With tool search off (default), behavior matches
-0.11.1.
+filter, not an enforcement boundary:
+
+- a blocked tool that was **deferred** is listed in `<available_tools>`
+  (default `list_tools=true`) and searchable via `search_tools`, so the
+  model can name it directly in `call_tool`;
+- a blocked tool that was **not** deferred is not listed anywhere, but
+  `call_tool` still accepts its name if the model knows it (history,
+  prompt, prior turns);
+- a model or a prompt injection can therefore still execute a blocked tool.
+
+With tool search off (default), behavior matches 0.11.1: the model only
+knows the names in `body["tools"]`.
 
 ### Options
 
@@ -108,10 +125,13 @@ still call a blocked tool. With tool search off (default), behavior matches
 ### What changed in 0.13.5
 
 `split_tool_call_batches()` expands one provider `call_tool` into N staged
-calls tagged with `provider_batch` (`utils/tool_search.py:171-206`). On
-replay, `merge_tool_call_batches()` collapses them back into **one**
-assistant tool call and **one** `function_call_output` containing
-`{"results": [...]}` (`utils/misc.py:394-456`).
+calls tagged with `provider_batch` (`utils/tool_search.py:171-206`). Each
+staged call is then unwrapped by `resolve_tool_call()` and validated against
+its **target** schema, and `tool_repetition_error()` is evaluated per
+resolved sub-call. On replay, `merge_tool_call_batches()` collapses the N
+results back into **one** assistant tool call and **one**
+`function_call_output` containing `{"results": [...]}`
+(`utils/misc.py:394-456`).
 
 ### Why it matters to the pipe
 
