@@ -27,7 +27,10 @@ requests the *same* URL again shortly after, for two reasons:
 1. **Content truncated by length** — the result was cut off by `max_chars`
    and the agent re-requests the same URL with a larger limit. (Since
    v0.11.6 the output says so: `Size: <returned> of <total> (truncated — …)`,
-   so this retry is informed rather than blind — `ISSUES.md` #3.)
+   so this retry is informed rather than blind — `ISSUES.md` #3. Since
+   v0.11.7 the per-result ceiling is hard-capped at 65,535 chars, so a
+   retry cannot pull an arbitrarily large page into the context window —
+   `ISSUES.md` #4.)
 2. **Inadequate format** — the agent sees the returned format does not suit
    it and requests another.
 

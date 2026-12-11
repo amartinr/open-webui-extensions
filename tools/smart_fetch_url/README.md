@@ -15,7 +15,7 @@ A Python port of [pi-smart-fetch](https://pi.dev/packages/pi-smart-fetch) by [Th
 - **Multiple output formats** - markdown, html, text, json, raw, skimmd
 - **Fetch cache** - repeated fetches of the same URL are served from an ephemeral on-disk cache (see README "Fetch Cache" and CACHE.md)
 - **Negative cache + batch dedupe** - failed responses are remembered for a short window and identical URLs in a batch are fetched once, so the agent's retry loop cannot turn into a request storm
-- **Truncation marker** - when `max_chars` cuts the content, the header reports the full length so the agent knows whether asking for more is worth it
+- **Truncation marker + hard ceiling** - when `max_chars` cuts the content, the header reports the full length (up to the hard 65,535-char limit) so the agent knows whether asking for more is worth it; no call can return more than that
 - **UserValves** - per-user overrides for all config settings (max_chars, timeout, browser, concurrency) from the chat session, plus the `cache_enabled` fetch-cache toggle
 
 ## Requirements
@@ -41,7 +41,8 @@ smart_fetch_url(urls, format="skimmd", max_chars=None, include_replies=False)
 - ``format`` — ``skimmd`` (default), ``markdown``, ``html``, ``txt``,
   ``json`` or ``raw``.
 - ``max_chars`` — per-result output cap; falls back to the ``max_chars``
-  valve when omitted.
+  valve when omitted. It can lower the hard output ceiling (65,535
+  characters) but never raise it.
 - ``include_replies`` — include comments/replies when the extractor
   supports them.
 - ``__event_emitter__`` / ``__user__`` / ``__id__`` — injected by the
@@ -111,7 +112,7 @@ Full design and implementation plan: [CACHE.md](./CACHE.md). Known issues:
 | `html` | Lightly cleaned HTML | When structure matters |
 | `txt` | Plain text, no formatting | Minimal token usage |
 | `json` | Structured output with metadata | Programmatic consumption |
-| `raw` | Full unprocessed server response | Debugging, passthrough |
+| `raw` | Full unprocessed server response (still bounded by `max_chars`) | Debugging, passthrough |
 
 ### Truncation marker (`Size`)
 
@@ -122,14 +123,28 @@ stripped). When `max_chars` cut the content, the total is reported too:
 ```
 > Status: HTTP 200 OK
 > URL: https://example.com/article
-> Size: 16384 of 212053 (truncated — re-call with max_chars=212053 for the full text)
+> Size: 16384 of 212053 (truncated — re-call with max_chars=65535 for up to 65,535 chars)
 ```
 
 No marker means nothing was cut: the page really is that short and a larger
 `max_chars` will return the same content. This keeps the agent's retry loop
-informed instead of blind. In batch output the marker is per result, and
-results dropped by `max_batch_chars` are named in the warning that precedes
-them.
+informed instead of blind.
+
+There is an absolute ceiling of **65,535 characters** per result
+(`MAX_OUTPUT_CHARS`). The method argument, UserValve and Valve can lower it
+but never raise it — this is what stops a huge page (or the model following
+the retry hint) from flooding the context window. `raw` obeys the same cap,
+so it is unprocessed but not unbounded. Page-derived metadata fields
+(title/author/site/…) are clipped to 500 characters. In batch output the
+marker is per result, and results dropped by `max_batch_chars` are named in
+the warning that precedes them.
+
+In Open WebUI the admin `max_chars` / `max_batch_chars` valves and the user
+`max_chars` valve render as a **range + number control bounded at 65,535**
+(Pydantic `ge`/`le` plus the schema's `input.type = "range"`). A before-
+validator clamps out-of-range stored/API values to the same bound (so a
+pre-existing 1 MB configuration cannot make the tool unloadable), and the
+runtime clamp remains as the final safety net.
 
 ### `skimmd` — Skimmed Markdown
 
@@ -164,7 +179,7 @@ reply). They follow the same convention as the core's native `fetch_url` tool
 
 | Field | Type | Description |
 |---|---|---|
-| `max_chars` | `int` | Maximum characters to return |
+| `max_chars` | `int` | Maximum characters to return (hard-capped at 65,535) |
 | `timeout_ms` | `int` | Request timeout in milliseconds |
 | `default_browser` | `str` | Browser fingerprint profile |
 | `batch_concurrency` | `int` | Concurrency for batch fetches |

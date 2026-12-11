@@ -33,8 +33,8 @@ order.
 | `default_browser` | `firefox` | TLS fingerprint profile |
 | `proxy` | `None` | HTTP/SOCKS proxy for all fetches |
 | `timeout_ms` | `15000` | Per-request network timeout |
-| `max_chars` | `16384` | Per-result output cap |
-| `max_batch_chars` | `65535` | Total batch output cap |
+| `max_chars` | `16384` | Per-result output cap (hard-capped at `MAX_OUTPUT_CHARS = 65535`) |
+| `max_batch_chars` | `65535` | Total batch output cap (same hard ceiling) |
 | `batch_concurrency` | `8` | Concurrent fetches in a batch |
 | `requests_per_second` | `10` | Batch rate limit |
 | `blocked_domains` | `""` | Domain blocklist (admin + user, additive) |
@@ -189,12 +189,16 @@ memory low. Under CPython reference counting these are immediate frees.
   (`Size: 16384 of 212053 (truncated — …)`, `ISSUES.md` #3). Its absence
   means the page really was that short. Batch results dropped by
   `max_batch_chars` are named in the warning that precedes the blocks.
+- **The output is hard-capped** (`MAX_OUTPUT_CHARS = 65535`) independently
+  of what the caller/valve asks for; the marker never recommends a retry
+  above that ceiling. `raw` and page-derived metadata obey the same
+  protections (`ISSUES.md` #4).
 
 ---
 
 ## 5. Testing
 
-Tracked suite in `test/` (114 tests, `pytest test/`):
+Tracked suite in `test/` (122 tests, `pytest test/`):
 
 - `test_detect_content_type.py`, `test_extract_content.py` — content-type
   routing and extraction behavior (21 tests).

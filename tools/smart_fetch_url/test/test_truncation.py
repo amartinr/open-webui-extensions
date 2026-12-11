@@ -96,6 +96,54 @@ def test_prepare_content_truncates_last():
     assert total == len(_LONG_TEXT)
 
 
+def test_prepare_content_enforces_hard_ceiling():
+    """A huge requested cap (model argument or valve) cannot exceed the limit."""
+    content = "x" * (sf.MAX_OUTPUT_CHARS + 5_000)
+    returned, total = Tools._prepare_content(content, 10_000_000)
+    assert len(returned) == sf.MAX_OUTPUT_CHARS
+    assert total == len(content)
+
+
+def test_metadata_fields_are_bounded():
+    """Page-derived <title>/<meta> values cannot flood the header."""
+    out = _out(title="T" * (sf.MAX_METADATA_FIELD_CHARS + 100))
+    assert "T" * (sf.MAX_METADATA_FIELD_CHARS + 100) not in out
+    assert "…" in out
+
+
+def test_valve_controls_are_bounded_in_the_ui_schema():
+    """The admin/user valves expose a range control capped at the hard limit."""
+    admin = Tools.Valves.model_json_schema()["properties"]
+    user = Tools.UserValves.model_json_schema()["properties"]
+
+    for spec in (admin["max_chars"], admin["max_batch_chars"], user["max_chars"]):
+        assert spec["input"]["type"] == "range"
+        assert spec["minimum"] == 1
+        assert spec["maximum"] == sf.MAX_OUTPUT_CHARS
+
+    assert user["max_chars"]["default"] == sf.DEFAULT_MAX_CHARS
+
+
+def test_valve_models_clamp_values_above_the_hard_ceiling():
+    """Stored/API values above the ceiling are clamped, not accepted raw.
+
+    Clamping (rather than rejecting) keeps an existing tool loadable when a
+    pre-v0.11.7 valve already held e.g. 1,000,000 chars.
+    """
+    assert Tools.Valves(max_chars=sf.MAX_OUTPUT_CHARS + 1).max_chars == sf.MAX_OUTPUT_CHARS
+    assert (
+        Tools.Valves(max_batch_chars=sf.MAX_OUTPUT_CHARS + 1).max_batch_chars
+        == sf.MAX_OUTPUT_CHARS
+    )
+    assert (
+        Tools.UserValves(max_chars=sf.MAX_OUTPUT_CHARS + 1).max_chars
+        == sf.MAX_OUTPUT_CHARS
+    )
+
+    assert Tools.UserValves(max_chars=None).max_chars is None
+    assert Tools.UserValves(max_chars=sf.MAX_OUTPUT_CHARS).max_chars == sf.MAX_OUTPUT_CHARS
+
+
 def test_base64_bytes_never_fake_a_truncation():
     content = "head ![i](data:image/png;base64," + "A" * 500 + ") tail"
     returned, total = Tools._prepare_content(content, 10_000)
@@ -181,6 +229,43 @@ def test_document_path_marks_truncation():
 def test_no_marker_when_max_chars_is_generous():
     out = _call(["https://example.com/a"], max_chars=10_000_000)
     assert "(truncated" not in out
+
+
+def test_raw_path_is_bounded_by_max_chars():
+    """``raw`` used to bypass max_chars and return the whole body."""
+    out = _call(["https://example.com/a"], fmt="raw", max_chars=200)
+    assert "> Size: 200 of " in out
+    assert "(truncated" in out
+    assert len(out) < 1_000
+
+
+def test_model_cannot_raise_the_hard_output_ceiling():
+    """Asking for a million chars must still be capped."""
+    tools = _RecordingTools(html=_LONG_TEXT * 100)
+    out = _call(["https://example.com/a"], max_chars=1_000_000, tools=tools)
+    assert len(out) <= sf.MAX_OUTPUT_CHARS + 1_000
+    assert f"hard limit {sf.MAX_OUTPUT_CHARS:,} chars" in out
+
+
+def test_format_output_is_a_final_safety_net():
+    """Even a caller that forgets ``_prepare_content`` cannot exceed the cap.
+
+    The agent only ever sees the string returned by ``_format_output``, so
+    this is the boundary that matters — not how large the internal request or
+    the extracted document was.
+    """
+    content = "x" * (sf.MAX_OUTPUT_CHARS + 10_000)
+    out = _out(content=content)
+    assert len(out) <= sf.MAX_OUTPUT_CHARS + 1_000
+    assert "(truncated" in out
+    assert f"hard limit {sf.MAX_OUTPUT_CHARS:,} chars" in out
+
+
+def test_marker_never_recommends_more_than_the_hard_ceiling():
+    out = _out(content="x" * 100, total_chars=sf.MAX_OUTPUT_CHARS + 1)
+    assert f"max_chars={sf.MAX_OUTPUT_CHARS}" in out
+    assert f"max_chars={sf.MAX_OUTPUT_CHARS + 1}" not in out
+    assert "for the full text" not in out
 
 
 def test_batch_truncation_names_the_omitted_urls():

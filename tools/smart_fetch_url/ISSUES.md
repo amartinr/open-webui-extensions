@@ -7,6 +7,7 @@ Known bugs and open problems, tracked per component (monorepo convention).
 | 1 | `tools/smart_fetch_url` | Medium | Closed (v0.11.1) | 2026-09-02 |
 | 2 | `tools/smart_fetch_url` | Medium | Closed (v0.11.2) | 2026-09-03 |
 | 3 | `tools/smart_fetch_url` | Medium | Closed (v0.11.6) | 2026-09-10 |
+| 4 | `tools/smart_fetch_url` | High | Closed (v0.11.7) | 2026-12-10 |
 
 ---
 
@@ -191,5 +192,70 @@ today, which the agent also cannot see).
 - Batch: the `max_batch_chars` warning now **names the omitted URLs** instead
   of only counting them, and each kept result carries its own per-result
   marker.
-- `raw` is never truncated; no marker there.
+- `raw` is never truncated; no marker there. (Superseded by Issue 4 —
+  `raw` now obeys the same hard output cap.)
 - Tests: `test/test_truncation.py` (12).
+
+---
+
+## Issue 4 — A large page can flood the model context window
+
+**Component:** `tools/smart_fetch_url` (all versions up to and including
+`v0.11.6`)
+**Severity:** High — unexpected token usage/cost; can exceed the model's
+context limit and make the conversation unusable
+**Status:** Closed — fixed in v0.11.7
+
+### Symptom
+
+Occasionally a single fetch returns hundreds of thousands of characters
+instead of the expected ~16 KB. This is most visible on the trafilatura
+path (`format="markdown"`, `html` or `txt`), which can extract a very large
+article/comment tree from a single page, but it is not limited to it.
+
+### Root cause
+
+Three unbounded paths existed around the otherwise correct truncation:
+
+1. **`max_chars` had no upper bound.** It is a method argument, so the
+   model can pass any value. It is also present in `UserValves`/`Valves`,
+   so a large configured value had the same effect. The extraction was
+   truncated to *whatever the caller asked for*, not to a hard ceiling.
+2. **The truncation marker recommended the full size.** When the total was
+   `212053`, the header said `re-call with max_chars=212053`; an agent
+   following that hint pulled the entire page into context on the retry.
+3. **`raw` bypassed `max_chars` completely.** It returned the full server
+   response with no cap at all — a debug format that was also a direct
+   context bomb.
+
+Page-derived metadata (`<title>`, `<meta>`, trafilatura `Document` fields)
+was copied verbatim into the header and could be arbitrarily long too.
+
+### Resolution (v0.11.7)
+
+- New hard ceiling `MAX_OUTPUT_CHARS = 65_535`, enforced in
+  `_clamp_max_chars()` and again in `_prepare_content()` / `_format_output()`.
+  The method argument, UserValve and Valve can **lower** it but never raise
+  it. `max_batch_chars` is clamped the same way.
+- The admin `max_chars` / `max_batch_chars` valves and the user `max_chars`
+  valve are declared with Pydantic `ge`/`le` plus
+  `json_schema_extra={"input": {"type": "range", ...}}`, so Open WebUI
+  renders a bounded slider/number control. A `mode="before"` validator
+  clamps stored/API values above the ceiling (keeping a pre-existing 1 MB
+  configuration loadable instead of rejecting it); the runtime clamp stays
+  as the final net.
+- `raw` now honours the same cap and truncation marker as every other
+  format (it remains unprocessed — only its size is bounded).
+- The marker never advertises an impossible retry: if the page exceeds the
+  hard ceiling it says `hard limit 65,535 chars` (or offers at most
+  `max_chars=65535`) instead of `max_chars=<total>`.
+- Title/author/site/language/published are clipped to
+  `MAX_METADATA_FIELD_CHARS = 500`.
+- Tests: `test/test_truncation.py::test_prepare_content_enforces_hard_ceiling`,
+  `test_raw_path_is_bounded_by_max_chars`,
+  `test_model_cannot_raise_the_hard_output_ceiling`,
+  `test_format_output_is_a_final_safety_net`,
+  `test_marker_never_recommends_more_than_the_hard_ceiling`,
+  `test_metadata_fields_are_bounded`,
+  `test_valve_controls_are_bounded_in_the_ui_schema` and
+  `test_valve_models_clamp_values_above_the_hard_ceiling`.

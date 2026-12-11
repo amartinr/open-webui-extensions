@@ -6,7 +6,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache, failures are cached briefly, and duplicate URLs in a batch are fetched once.
 required_open_webui_version: 0.9.0
 requirements: curl_cffi>=0.7.0, selectolax~=0.4.13, justext~=3.0.2, trafilatura~=2.2.0, htmldate~=1.10.0, courlan~=1.4.0
-version: 0.11.6
+version: 0.11.7
 licence: MIT
 """
 
@@ -25,7 +25,7 @@ from urllib.parse import urlparse, urlunsplit
 
 from typing import NamedTuple
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 logger = logging.getLogger(__name__)
 
@@ -58,10 +58,21 @@ DEFAULT_NEGATIVE_CACHE_SEC = 60
 # an empty string (the "sources have ids but no content" failure).
 SOURCE_DOCUMENT_SNIPPET_CHARS = 500
 
+# ── Hard output ceiling (context safety) ───────────────────────
+# The public ``max_chars`` argument / valve can lower this ceiling but never
+# raise it. Without a hard limit the model can follow the truncation marker's
+# ``re-call with max_chars=<total>`` hint and pull a multi-hundred-kilobyte
+# page into the context window. ``raw`` used to bypass ``max_chars`` entirely
+# (and could return the full server response), so it is bounded too.
+MAX_OUTPUT_CHARS = 65_535
+# Metadata comes from the fetched page (``<title>``, ``<meta>``, trafilatura
+# Document fields) and is not worth flooding the header with.
+MAX_METADATA_FIELD_CHARS = 500
+
 # ── Valve descriptions (defined once for consistency) ─────────────────
 _DESC_BROWSER = "Browser fingerprint profile"
 _DESC_PROXY = "Proxy URL (http://user:pass@host:port or socks5://host:port)."
-_DESC_MAX_CHARS = f"Maximum characters to return (default: {DEFAULT_MAX_CHARS})"
+_DESC_MAX_CHARS = f"Maximum characters to return (default: {DEFAULT_MAX_CHARS}; hard-capped at {MAX_OUTPUT_CHARS})"
 _DESC_TIMEOUT = f"Request timeout in milliseconds (default: {DEFAULT_TIMEOUT_MS})"
 _DESC_BATCH_CONCURRENCY = f"Concurrency for batch fetches (default: {DEFAULT_BATCH_CONCURRENCY})"
 _DESC_REQS_PER_SEC = f"Max requests per second in batch fetches (default: {DEFAULT_BATCH_REQUESTS_PER_SEC})"
@@ -78,9 +89,58 @@ _DESC_NEGATIVE_CACHE = (
     "Cache failed responses (4xx/5xx) for this many seconds so the agent's "
     f"immediate retries do not hammer the origin (default: {DEFAULT_NEGATIVE_CACHE_SEC}). 0 = disabled."
 )
-MAX_BATCH_CHARS = 65_535
-_DESC_BATCH_CHARS = f"Maximum total characters for the entire batch output (default: {MAX_BATCH_CHARS})"
+# Rendered by Open WebUI's Valves.svelte as a range + number pair. Pydantic
+# ``ge``/``le`` on the fields enforce the same bounds server-side; the
+# explicit top-level minimum/maximum are needed for Optional[int] (Pydantic
+# nests the constraints under an ``anyOf`` otherwise, which the frontend does
+# not read for the range input).
+_MAX_CHARS_INPUT = {
+    "input": {"type": "range", "step": 1024},
+    "minimum": 1,
+    "maximum": MAX_OUTPUT_CHARS,
+}
+MAX_BATCH_CHARS = MAX_OUTPUT_CHARS
+_DESC_BATCH_CHARS = f"Maximum total characters for the entire batch output (default: {MAX_BATCH_CHARS}; hard-capped at {MAX_OUTPUT_CHARS})"
 MAX_BATCH_LENGTH = 10
+
+
+def _clamp_max_chars(value: Any, default: int = DEFAULT_MAX_CHARS) -> int:
+    """Clamp a requested character cap into ``[1, MAX_OUTPUT_CHARS]``.
+
+    ``None`` / non-numeric / non-positive values fall back to *default*.
+    The upper bound is deliberately enforced here (not only at the public
+    entry point) so internal callers — alternate fallbacks, documents,
+    ``raw`` — cannot bypass the context ceiling.
+    """
+    try:
+        cap = int(value)
+    except (TypeError, ValueError):
+        cap = default
+    if cap <= 0:
+        cap = default
+    return min(cap, MAX_OUTPUT_CHARS)
+
+
+def _clamp_valve_chars(value: Any, field_name: str) -> Any:
+    """Clamp a persisted/API-supplied character valve before validation.
+
+    Rejecting an out-of-range stored value would make an existing tool
+    unloadable after this version is installed (the very configurations that
+    caused the context flood are > ``MAX_OUTPUT_CHARS``). Clamp instead;
+    non-numeric values are returned untouched so Pydantic still reports the
+    type error. The UI exposes the same bounds as a range control.
+    """
+    if value is None:
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return value
+    default = MAX_BATCH_CHARS if field_name == "max_batch_chars" else DEFAULT_MAX_CHARS
+    if number <= 0:
+        return default
+    return min(number, MAX_OUTPUT_CHARS)
+
 
 CPU_COUNT = os.cpu_count() or 2
 THREAD_POOL_WORKERS = max(4, CPU_COUNT * 2)
@@ -199,10 +259,16 @@ class Tools:
         max_chars: int = Field(
             DEFAULT_MAX_CHARS,
             description=_DESC_MAX_CHARS,
+            ge=1,
+            le=MAX_OUTPUT_CHARS,
+            json_schema_extra=_MAX_CHARS_INPUT,
         )
         max_batch_chars: int = Field(
             MAX_BATCH_CHARS,
             description=_DESC_BATCH_CHARS,
+            ge=1,
+            le=MAX_BATCH_CHARS,
+            json_schema_extra=_MAX_CHARS_INPUT,
         )
         batch_concurrency: int = Field(
             DEFAULT_BATCH_CONCURRENCY,
@@ -249,6 +315,16 @@ class Tools:
             ge=0,
         )
 
+        @field_validator("max_chars", mode="before")
+        @classmethod
+        def _clamp_max_chars_valve(cls, value):
+            return _clamp_valve_chars(value, "max_chars")
+
+        @field_validator("max_batch_chars", mode="before")
+        @classmethod
+        def _clamp_max_batch_chars_valve(cls, value):
+            return _clamp_valve_chars(value, "max_batch_chars")
+
     class UserValves(BaseModel):
         """Per-user overrides for fetch settings. Configured from the chat session."""
 
@@ -275,6 +351,9 @@ class Tools:
         max_chars: Optional[int] = Field(
             None,
             description=_DESC_MAX_CHARS,
+            ge=1,
+            le=MAX_OUTPUT_CHARS,
+            json_schema_extra={**_MAX_CHARS_INPUT, "default": DEFAULT_MAX_CHARS},
         )
         batch_concurrency: Optional[int] = Field(
             None,
@@ -292,6 +371,11 @@ class Tools:
             DEFAULT_CACHE_ENABLED,
             description=_DESC_CACHE_ENABLED_USER,
         )
+
+        @field_validator("max_chars", mode="before")
+        @classmethod
+        def _clamp_max_chars_valve(cls, value):
+            return _clamp_valve_chars(value, "max_chars")
 
     def __init__(self):
         self.valves = self.Valves()
@@ -491,7 +575,9 @@ class Tools:
             max_entries=self.valves.cache_max_entries,
         )
 
-        max_chars = max_chars or (uv.max_chars if uv else None) or self.valves.max_chars
+        max_chars = _clamp_max_chars(
+            max_chars or (uv.max_chars if uv else None) or self.valves.max_chars
+        )
         timeout_ms = (uv.timeout_ms if uv else None) or self.valves.timeout_ms
         uv_browser = uv.default_browser if uv else "inherit"
         browser = self.valves.default_browser if uv_browser == "inherit" else uv_browser
@@ -502,7 +588,9 @@ class Tools:
 
         concurrency = (uv.batch_concurrency if uv else None) or self.valves.batch_concurrency
         verbose = uv.verbose if uv else self.valves.verbose
-        max_batch_chars = self.valves.max_batch_chars
+        max_batch_chars = _clamp_max_chars(
+            self.valves.max_batch_chars, default=MAX_BATCH_CHARS
+        )
 
         # Validate
         if format not in VALID_FORMATS:
@@ -920,6 +1008,7 @@ class Tools:
                 raw_html=raw_html,
                 status_code=status_code,
                 content_type=content_type,
+                max_chars=max_chars,
             )
             _elapsed = time.monotonic() - _start_time
             await self._emit_sources(__event_emitter__, [final_url], [raw_html])
@@ -2005,7 +2094,7 @@ class Tools:
 
     @staticmethod
     def _prepare_content(content: str, max_chars: int) -> tuple[str, int]:
-        """Strip data URIs, then cut to ``max_chars``.
+        """Strip data URIs, then cut to ``max_chars`` (hard-capped).
 
         Returns ``(returned_content, total_chars)`` where ``total_chars`` is
         the length **after** base64 stripping and **before** the cut — the
@@ -2014,11 +2103,16 @@ class Tools:
         Stripping first is what keeps ``Size: X of Y`` honest: ``data:``
         URIs are removed from both sides of the comparison, so
         "raise max_chars" never promises base64 bytes the model cannot use.
+
+        ``max_chars`` is always passed through :func:`_clamp_max_chars`, so
+        neither a model-supplied value nor an enlarged valve can push the
+        result above :data:`MAX_OUTPUT_CHARS` (ISSUES.md #4).
         """
+        cap = _clamp_max_chars(max_chars)
         cleaned = _strip_base64(content or "")
         total = len(cleaned)
-        if max_chars and total > max_chars:
-            return cleaned[:max_chars], total
+        if total > cap:
+            return cleaned[:cap], total
         return cleaned, total
 
     def _format_output(
@@ -2056,15 +2150,15 @@ class Tools:
         resolved_url = final_url or url
         fields["URL"] = resolved_url
         if title:
-            fields["Title"] = title
+            fields["Title"] = self._clip_metadata(title)
         if author:
-            fields["Author"] = author
+            fields["Author"] = self._clip_metadata(author)
         if site and site != urlparse(resolved_url).hostname:
-            fields["Site"] = site
+            fields["Site"] = self._clip_metadata(site)
         if language:
-            fields["Language"] = language
+            fields["Language"] = self._clip_metadata(language)
         if published:
-            fields["Published"] = published
+            fields["Published"] = self._clip_metadata(published)
 
         # ── Strip base64 from content (always) ─────────────────────────
         # Base64-encoded images/videos are pure token waste — the LLM
@@ -2072,16 +2166,17 @@ class Tools:
         # Then measure: ``Size`` is what the model actually receives, so it
         # must be computed after the strip (it used to overstate pages with
         # inline data URIs).
+        #
+        # Defensive final ceiling: every ``_execute_fetch`` path already
+        # calls ``_prepare_content``, but ``_format_output`` is also used
+        # by error/blocked paths and tests. A result must never exceed the
+        # hard limit, even if a future caller forgets to prepare it.
         if content and not error:
             content = _strip_base64(content)
-            returned = len(content)
-            if total_chars is not None and total_chars > returned:
-                fields["Size"] = (
-                    f"{returned} of {total_chars} (truncated — re-call with "
-                    f"max_chars={total_chars} for the full text)"
-                )
-            else:
-                fields["Size"] = str(returned)
+            if len(content) > MAX_OUTPUT_CHARS:
+                total_chars = max(total_chars or 0, len(content))
+                content = content[:MAX_OUTPUT_CHARS]
+            fields["Size"] = self._size_field(len(content), total_chars)
         if note:
             fields["Note"] = note
 
@@ -2093,6 +2188,46 @@ class Tools:
 
         # ── Text-based formats ─────────────────────────────────────────
         return self._build_metadata_block(fields, content if content and not error else "")
+
+    @staticmethod
+    def _clip_metadata(value: str, limit: int = MAX_METADATA_FIELD_CHARS) -> str:
+        """Bound a page-derived metadata field (title/author/site/…).
+
+        These strings come from the fetched document and can be arbitrarily
+        long (a giant ``<title>`` or ``<meta>`` value). They are not the
+        article, so they must not become a context-flooding side channel.
+        """
+        value = value or ""
+        if len(value) <= limit:
+            return value
+        return value[:limit].rstrip() + "…"
+
+    @staticmethod
+    def _size_field(returned: int, total_chars: Optional[int]) -> str:
+        """Render the ``Size`` header value, including the truncation hint.
+
+        The hint never invites the agent to request more than
+        :data:`MAX_OUTPUT_CHARS`: past that point a retry cannot return the
+        full text, so saying ``max_chars=<total>`` would be both impossible
+        and a context-window hazard (ISSUES.md #4).
+        """
+        if total_chars is None or total_chars <= returned:
+            return str(returned)
+        if total_chars > MAX_OUTPUT_CHARS:
+            if returned >= MAX_OUTPUT_CHARS:
+                return (
+                    f"{returned} of {total_chars} (truncated — hard limit "
+                    f"{MAX_OUTPUT_CHARS:,} chars)"
+                )
+            return (
+                f"{returned} of {total_chars} (truncated — re-call with "
+                f"max_chars={MAX_OUTPUT_CHARS} for up to "
+                f"{MAX_OUTPUT_CHARS:,} chars)"
+            )
+        return (
+            f"{returned} of {total_chars} (truncated — re-call with "
+            f"max_chars={total_chars} for the full text)"
+        )
 
     @staticmethod
     def _build_metadata_block(fields: dict[str, str], content: str = "") -> str:
@@ -2110,18 +2245,26 @@ class Tools:
         raw_html: str,
         status_code: int,
         content_type: str,
+        max_chars: int,
     ) -> str:
-        """Build raw format response with metadata prefix."""
+        """Build raw format response with metadata prefix.
+
+        ``raw`` still skips extraction, but it honours the same output cap as
+        every other format: returning the unprocessed body unbounded let a
+        single large page put hundreds of kilobytes into the model context
+        (ISSUES.md #4). Base64 data URIs are replaced before measuring.
+        """
         raw_html = _strip_base64_raw(raw_html)
+        content, total_chars = self._prepare_content(raw_html, max_chars)
         status = self._status_line(None, status_code)
 
         fields = {
             "Status": status,
             "URL": final_url,
             "Content-Type": content_type,
-            "Size": str(len(raw_html)),
+            "Size": self._size_field(len(content), total_chars),
         }
-        return self._build_metadata_block(fields, raw_html)
+        return self._build_metadata_block(fields, content)
 
     # ──────────────────────────────────────────────
     #  Internal: HTML metadata helpers
