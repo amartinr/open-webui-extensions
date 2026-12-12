@@ -193,13 +193,12 @@ memory low. Under CPython reference counting these are immediate frees.
   of what the caller/valve asks for; the marker never recommends a retry
   above that ceiling. `raw` and page-derived metadata obey the same
   protections (`ISSUES.md` #4).
-- **`0` means "not specified"**, it is not an "unlimited" switch (there is
-  no such mode). The three layers — argument, UserValve, admin Valve — are
-  consulted in order and a layer only answers when the one above did not ask
-  for a size (`0`, negative, blank or non-numeric: `_requested_max_chars()`).
-  An unset user valve becomes `None` (inherit) rather than a concrete value;
-  unset admin valves fall back to their own default. The ceiling has to be
-  requested explicitly as `max_chars=65535`.
+- **`0` means "do not cut"** and resolves to the ceiling (`MAX_OUTPUT_CHARS`),
+  which is how the pre-v0.11.7 `max_chars = 0` ("return everything") keeps its
+  meaning. There is no way past the ceiling. "Not specified" is a different
+  thing: an omitted/blank/junk value falls through to the next layer — and an
+  unset user valve becomes `None` (inherit) rather than a concrete value,
+  while unset admin valves fall back to their own default.
 
 ---
 

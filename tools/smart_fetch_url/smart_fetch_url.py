@@ -6,7 +6,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache, failures are cached briefly, and duplicate URLs in a batch are fetched once.
 required_open_webui_version: 0.9.0
 requirements: curl_cffi>=0.7.0, selectolax~=0.4.13, justext~=3.0.2, trafilatura~=2.2.0, htmldate~=1.10.0, courlan~=1.4.0
-version: 0.11.9
+version: 0.11.10
 licence: MIT
 """
 
@@ -104,15 +104,22 @@ MAX_BATCH_LENGTH = 10
 
 
 def _requested_max_chars(value: Any) -> Optional[int]:
-    """Normalize a caller-supplied cap: ``0``/negative/blank = "not specified".
+    """Normalize a caller-supplied cap: ``0``/negative = "as much as possible".
 
-    There is no "unlimited" mode — ``MAX_OUTPUT_CHARS`` is a hard ceiling —
-    so a non-positive request is not a magic value that lifts it; it means the
-    caller did not ask for a size and the next layer in the chain decides.
+    A non-positive request keeps the meaning it had before the hard ceiling
+    existed ("do not cut") by resolving to the ceiling itself,
+    ``MAX_OUTPUT_CHARS`` — it is not a magic value that lifts the ceiling,
+    and it is not "use the configured cap" either: asking for no limit and
+    getting 16,384 is the surprise this resolves.
 
-    Non-numeric input is normalized the same way instead of raising: a stray
-    string from the model must not fail the fetch. ``bool`` is rejected too
-    (``True`` would otherwise become a one-character cap).
+    The distinction the layers rely on:
+
+    * ``0`` / negative -> the ceiling (you asked for everything);
+    * ``None`` / blank / non-numeric -> "not specified" -> the next layer
+      in the chain decides (a stray string from the model must not fail the
+      fetch, and must not turn into a 1-character cap either).
+
+    ``bool`` is rejected (``True`` would otherwise become a 1-char cap).
     """
     if value is None or isinstance(value, bool):
         return None
@@ -124,15 +131,16 @@ def _requested_max_chars(value: Any) -> Optional[int]:
         number = int(value)
     except (TypeError, ValueError):
         return None
-    return number if number > 0 else None
+    return MAX_OUTPUT_CHARS if number <= 0 else number
 
 
 def _clamp_max_chars(value: Any, default: int = DEFAULT_MAX_CHARS) -> int:
     """Clamp a requested character cap into ``[1, MAX_OUTPUT_CHARS]``.
 
-    ``None`` / non-numeric / non-positive values fall back to *default*, the
-    value owned by the layer that holds this ``default`` (there is no
-    "unlimited": the ceiling is ``MAX_OUTPUT_CHARS``). The upper bound is
+    ``None`` / non-numeric / non-positive values fall back to *default*.
+    This is the internal safety net: the public chain resolves ``0``/negative
+    to the ceiling first (``_requested_max_chars``), so a non-positive value
+    reaching here means "nothing usable was supplied". The upper bound is
     deliberately enforced here (not only at the public entry point) so
     internal callers — alternate fallbacks, documents, ``raw`` — cannot
     bypass the context ceiling.
@@ -158,8 +166,9 @@ def _clamp_valve_chars(value: Any, field_name: str, *, optional: bool = False) -
     The valve UI is a free-text box, so values arrive as strings. A blank box
     means "unset": ``None`` for an optional user valve (inherit the admin
     value) and the field default for an admin valve. ``0`` and negative
-    values mean the same thing — they are not an "unlimited" switch, because
-    no such mode exists (``MAX_OUTPUT_CHARS`` is the ceiling).
+    values are different: they mean "as much as the tool can return" and
+    resolve to the ceiling (``MAX_OUTPUT_CHARS``), which is also how a
+    pre-v0.11.7 ``max_chars = 0`` ("do not cut") is preserved.
     """
     default = MAX_BATCH_CHARS if field_name == "max_batch_chars" else DEFAULT_MAX_CHARS
     if value is None:
@@ -171,7 +180,7 @@ def _clamp_valve_chars(value: Any, field_name: str, *, optional: bool = False) -
     except (TypeError, ValueError):
         return value
     if number <= 0:
-        return None if optional else default
+        return MAX_BATCH_CHARS if field_name == "max_batch_chars" else MAX_OUTPUT_CHARS
     return min(number, MAX_OUTPUT_CHARS)
 
 
@@ -576,7 +585,7 @@ class Tools:
 
         :param urls: URL(s) to fetch (http/https only). One URL = full pipeline. Multiple = batch with bounded concurrency.
         :param format: "skimmd" (default) Skimmed MD — feeds, listings, Reddit, forums. "markdown" — articles, blogs (trafilatura). "html" — cleaned HTML for structure. "txt" — plain text, min tokens. "json" — structured output. "raw" — full server response.
-        :param max_chars: Max response chars, 1-65535 (defaults to the tool's configured cap, usually 16384). There is no "unlimited" mode: 0, negative or omitted all mean "use the configured cap", and 65535 is the maximum any call can return.
+        :param max_chars: Max response chars, 1-65535 (defaults to the tool's configured cap, usually 16384). 0 or negative means "as much as possible" and returns at most 65535 characters; leaving it out uses the configured cap.
         :param include_replies: Include replies/comments from feed/forum sites
         :param __event_emitter__: Internal — for UI progress updates
         :param __user__: Internal — for user-specific valve overrides
@@ -612,10 +621,10 @@ class Tools:
 
         # ── Character cap: argument > UserValve > admin Valve ─────────
         # Each layer is only consulted when the one above it did **not** ask
-        # for a size: ``0``, negative, blank and non-numeric all mean "not
-        # specified" (``_requested_max_chars``). There is no "unlimited"
-        # mode — the ceiling is ``MAX_OUTPUT_CHARS`` and a caller that wants
-        # the maximum has to ask for 65,535 explicitly.
+        # for a size (``None``/blank/junk). ``0`` and negative are an
+        # explicit request for everything, so they resolve to the ceiling
+        # (``_requested_max_chars``) and stop the chain — there is no cap
+        # above ``MAX_OUTPUT_CHARS`` to reach.
         max_chars = _clamp_max_chars(
             _requested_max_chars(max_chars)
             or _requested_max_chars(uv.max_chars if uv else None)

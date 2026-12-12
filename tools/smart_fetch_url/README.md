@@ -42,10 +42,10 @@ smart_fetch_url(urls, format="skimmd", max_chars=None, include_replies=False)
   ``json`` or ``raw``.
 - ``max_chars`` — per-result output cap; falls back to the ``max_chars``
   valve when omitted. It can lower the hard output ceiling (65,535
-  characters) but never raise it. ``0``, negative and blank mean "not
-  specified" (inherit the configured cap), **not** "unlimited": no call can
-  return more than 65,535 characters, and asking for that maximum requires
-  the explicit number.
+  characters) but never raise it. ``0`` (or a negative value) means "do not
+  cut": it resolves to the ceiling, so the call returns at most 65,535
+  characters — there is no way past that limit, and leaving the argument out
+  is what asks for the configured cap.
 - ``include_replies`` — include comments/replies when the extractor
   supports them.
 - ``__event_emitter__`` / ``__user__`` / ``__id__`` — injected by the
@@ -150,9 +150,10 @@ valves form. The bounds live in the model (Pydantic `ge`/`le`), a
 `mode="before"` validator clamps out-of-range stored/API values to the same
 bound (so a pre-existing 1 MB configuration cannot make the tool unloadable),
 and the runtime clamp remains as the final safety net. A blank box means
-"inherit the admin value" for the user valve, and so do `0` and negative
-values: **there is no "unlimited" mode** — `0` means "not specified", never
-"return everything", and the 65,535 ceiling has to be asked for explicitly.
+"inherit the admin value" for the user valve. `0` (or negative) is a
+separate thing: it means "do not cut" and resolves to the ceiling
+(65,535) — the pre-v0.11.7 `0` behaviour, preserved as far as the hard limit
+allows. There is no "unlimited" mode.
 
 ### `skimmd` — Skimmed Markdown
 

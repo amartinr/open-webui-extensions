@@ -273,17 +273,25 @@ valve bullet above) and that the metadata clip overshot by one character;
 both are fixed in v0.11.8. The valve is now a text box and
 `_clip_metadata()` reserves the ellipsis inside `MAX_METADATA_FIELD_CHARS`.
 
-### Follow-up (v0.11.9) — what `0` means
+### Follow-up (v0.11.9 / v0.11.10) — what `0` means
 
-v0.11.7 silently mapped `0` to the field default, which made a stored
-`UserValves.max_chars = 0` materialize as a concrete 16,384 and **undercut a
-higher admin value** — the one case where asking for "everything" returned
-less than asking for nothing. `0` now means "not specified" at every layer
-(`_requested_max_chars()`, `_clamp_valve_chars()`): argument → next layer,
-user valve → `None` (inherit), admin valve → its own default. There is still
-no "unlimited" mode; the 65,535 ceiling must be requested explicitly. The
-model-facing docstring and the README now say so, since the previous meaning
-("0 = return everything", true up to v0.11.6) is exactly the context-flood
-footgun this issue is about.
-Tests: `test_zero_means_unspecified_not_unlimited`,
-`test_unspecified_argument_inherits_the_next_layer`.
+v0.11.7 silently mapped `0` to the field default, so a stored
+`UserValves.max_chars = 0` became a concrete 16,384 that could **undercut a
+higher admin value**: asking for "no limit" returned less than asking for
+nothing. Two rounds settled it:
+
+- v0.11.9 first made `0` mean "not specified" at every layer (argument ->
+  next layer, user valve -> `None`/inherit, admin valve -> its default).
+- v0.11.10 reverses that half: **`0` and negative mean "do not cut" and
+  resolve to the ceiling** (`MAX_OUTPUT_CHARS`), while `None`/blank/junk mean
+  "not specified" and fall through to the next layer. That keeps
+  `max_chars = 0` meaning what it used to, bounded by the hard limit that did
+  not exist back then; a blank box stays "inherit" on the user valve rather
+  than becoming the ceiling by omission.
+
+  Note the consequence: `0` on the model argument lifts the cap above the
+  configured valve, which is exactly what `max_chars=65535` already did — no
+  new reach, just a shorter spelling of it.
+
+The model-facing docstring and the README state both halves of the rule.
+Tests: `test_zero_means_the_ceiling`, `test_zero_argument_asks_for_the_ceiling`.
