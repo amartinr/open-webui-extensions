@@ -193,12 +193,19 @@ memory low. Under CPython reference counting these are immediate frees.
   of what the caller/valve asks for; the marker never recommends a retry
   above that ceiling. `raw` and page-derived metadata obey the same
   protections (`ISSUES.md` #4).
+- **`0` means "not specified"**, it is not an "unlimited" switch (there is
+  no such mode). The three layers — argument, UserValve, admin Valve — are
+  consulted in order and a layer only answers when the one above did not ask
+  for a size (`0`, negative, blank or non-numeric: `_requested_max_chars()`).
+  An unset user valve becomes `None` (inherit) rather than a concrete value;
+  unset admin valves fall back to their own default. The ceiling has to be
+  requested explicitly as `max_chars=65535`.
 
 ---
 
 ## 5. Testing
 
-Tracked suite in `test/` (123 tests, `pytest test/`):
+Tracked suite in `test/` (125 tests, `pytest test/`):
 
 - `test_detect_content_type.py`, `test_extract_content.py` — content-type
   routing and extraction behavior (21 tests).

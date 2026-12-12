@@ -161,6 +161,49 @@ def test_text_box_values_are_coerced():
     assert Tools.UserValves(max_chars="1000000").max_chars == sf.MAX_OUTPUT_CHARS
 
 
+def test_zero_means_unspecified_not_unlimited():
+    """``0``/negative = "not specified" at every layer; no "unlimited" mode.
+
+    The pre-v0.11.7 meaning ("0 = return everything") is gone: the ceiling is
+    ``MAX_OUTPUT_CHARS`` and it must be asked for explicitly. In particular a
+    stored user valve of 0 must not materialize as a concrete 16,384 that
+    undercuts a higher admin value.
+    """
+    # Admin valves: unset -> the value the field owns (its default).
+    assert Tools.Valves(max_chars=0).max_chars == sf.DEFAULT_MAX_CHARS
+    assert Tools.Valves(max_chars=-5).max_chars == sf.DEFAULT_MAX_CHARS
+    assert Tools.Valves(max_batch_chars=0).max_batch_chars == sf.MAX_BATCH_CHARS
+
+    # User valve: unset -> ``None`` -> inherit the admin value.
+    assert Tools.UserValves(max_chars=0).max_chars is None
+    assert Tools.UserValves(max_chars=-1).max_chars is None
+    assert Tools.UserValves(max_chars="0").max_chars is None
+
+    # Nothing resolves to the ceiling by accident.
+    assert Tools.Valves(max_chars=0).max_chars < sf.MAX_OUTPUT_CHARS
+    assert sf._requested_max_chars(0) is None
+    assert sf._requested_max_chars("0") is None
+    assert sf._requested_max_chars(-100) is None
+    assert sf._requested_max_chars("") is None
+    assert sf._requested_max_chars("nah") is None
+    assert sf._requested_max_chars(True) is None
+    assert sf._requested_max_chars(65_535) == 65_535
+
+
+def test_unspecified_argument_inherits_the_next_layer():
+    """``max_chars=0`` must fall through to the valve, not become 16,384."""
+    tools = _RecordingTools()
+    tools.valves.max_chars = 200  # lower than the 2,240-char canned page
+
+    for asked in (None, 0, -1, "0", ""):
+        out = _call(["https://example.com/a"], max_chars=asked, tools=tools)
+        assert "> Size: 200 of " in out, repr(asked)
+
+    # An explicit number still wins over the valve.
+    out = _call(["https://example.com/a"], max_chars=50, tools=tools)
+    assert "> Size: 50 of " in out
+
+
 def test_valve_models_clamp_values_above_the_hard_ceiling():
     """Stored/API values above the ceiling are clamped, not accepted raw.
 

@@ -272,3 +272,18 @@ Shipping v0.11.7 exposed that the range control itself was unusable (see the
 valve bullet above) and that the metadata clip overshot by one character;
 both are fixed in v0.11.8. The valve is now a text box and
 `_clip_metadata()` reserves the ellipsis inside `MAX_METADATA_FIELD_CHARS`.
+
+### Follow-up (v0.11.9) — what `0` means
+
+v0.11.7 silently mapped `0` to the field default, which made a stored
+`UserValves.max_chars = 0` materialize as a concrete 16,384 and **undercut a
+higher admin value** — the one case where asking for "everything" returned
+less than asking for nothing. `0` now means "not specified" at every layer
+(`_requested_max_chars()`, `_clamp_valve_chars()`): argument → next layer,
+user valve → `None` (inherit), admin valve → its own default. There is still
+no "unlimited" mode; the 65,535 ceiling must be requested explicitly. The
+model-facing docstring and the README now say so, since the previous meaning
+("0 = return everything", true up to v0.11.6) is exactly the context-flood
+footgun this issue is about.
+Tests: `test_zero_means_unspecified_not_unlimited`,
+`test_unspecified_argument_inherits_the_next_layer`.

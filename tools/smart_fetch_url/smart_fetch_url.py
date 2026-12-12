@@ -6,7 +6,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache, failures are cached briefly, and duplicate URLs in a batch are fetched once.
 required_open_webui_version: 0.9.0
 requirements: curl_cffi>=0.7.0, selectolax~=0.4.13, justext~=3.0.2, trafilatura~=2.2.0, htmldate~=1.10.0, courlan~=1.4.0
-version: 0.11.8
+version: 0.11.9
 licence: MIT
 """
 
@@ -103,13 +103,39 @@ _DESC_BATCH_CHARS = f"Maximum total characters for the entire batch output (defa
 MAX_BATCH_LENGTH = 10
 
 
+def _requested_max_chars(value: Any) -> Optional[int]:
+    """Normalize a caller-supplied cap: ``0``/negative/blank = "not specified".
+
+    There is no "unlimited" mode — ``MAX_OUTPUT_CHARS`` is a hard ceiling —
+    so a non-positive request is not a magic value that lifts it; it means the
+    caller did not ask for a size and the next layer in the chain decides.
+
+    Non-numeric input is normalized the same way instead of raising: a stray
+    string from the model must not fail the fetch. ``bool`` is rejected too
+    (``True`` would otherwise become a one-character cap).
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
 def _clamp_max_chars(value: Any, default: int = DEFAULT_MAX_CHARS) -> int:
     """Clamp a requested character cap into ``[1, MAX_OUTPUT_CHARS]``.
 
-    ``None`` / non-numeric / non-positive values fall back to *default*.
-    The upper bound is deliberately enforced here (not only at the public
-    entry point) so internal callers — alternate fallbacks, documents,
-    ``raw`` — cannot bypass the context ceiling.
+    ``None`` / non-numeric / non-positive values fall back to *default*, the
+    value owned by the layer that holds this ``default`` (there is no
+    "unlimited": the ceiling is ``MAX_OUTPUT_CHARS``). The upper bound is
+    deliberately enforced here (not only at the public entry point) so
+    internal callers — alternate fallbacks, documents, ``raw`` — cannot
+    bypass the context ceiling.
     """
     try:
         cap = int(value)
@@ -131,7 +157,9 @@ def _clamp_valve_chars(value: Any, field_name: str, *, optional: bool = False) -
 
     The valve UI is a free-text box, so values arrive as strings. A blank box
     means "unset": ``None`` for an optional user valve (inherit the admin
-    value) and the field default for an admin valve.
+    value) and the field default for an admin valve. ``0`` and negative
+    values mean the same thing — they are not an "unlimited" switch, because
+    no such mode exists (``MAX_OUTPUT_CHARS`` is the ceiling).
     """
     default = MAX_BATCH_CHARS if field_name == "max_batch_chars" else DEFAULT_MAX_CHARS
     if value is None:
@@ -143,7 +171,7 @@ def _clamp_valve_chars(value: Any, field_name: str, *, optional: bool = False) -
     except (TypeError, ValueError):
         return value
     if number <= 0:
-        return default
+        return None if optional else default
     return min(number, MAX_OUTPUT_CHARS)
 
 
@@ -548,7 +576,7 @@ class Tools:
 
         :param urls: URL(s) to fetch (http/https only). One URL = full pipeline. Multiple = batch with bounded concurrency.
         :param format: "skimmd" (default) Skimmed MD — feeds, listings, Reddit, forums. "markdown" — articles, blogs (trafilatura). "html" — cleaned HTML for structure. "txt" — plain text, min tokens. "json" — structured output. "raw" — full server response.
-        :param max_chars: Max response chars
+        :param max_chars: Max response chars, 1-65535 (defaults to the tool's configured cap, usually 16384). There is no "unlimited" mode: 0, negative or omitted all mean "use the configured cap", and 65535 is the maximum any call can return.
         :param include_replies: Include replies/comments from feed/forum sites
         :param __event_emitter__: Internal — for UI progress updates
         :param __user__: Internal — for user-specific valve overrides
@@ -582,8 +610,16 @@ class Tools:
             max_entries=self.valves.cache_max_entries,
         )
 
+        # ── Character cap: argument > UserValve > admin Valve ─────────
+        # Each layer is only consulted when the one above it did **not** ask
+        # for a size: ``0``, negative, blank and non-numeric all mean "not
+        # specified" (``_requested_max_chars``). There is no "unlimited"
+        # mode — the ceiling is ``MAX_OUTPUT_CHARS`` and a caller that wants
+        # the maximum has to ask for 65,535 explicitly.
         max_chars = _clamp_max_chars(
-            max_chars or (uv.max_chars if uv else None) or self.valves.max_chars
+            _requested_max_chars(max_chars)
+            or _requested_max_chars(uv.max_chars if uv else None)
+            or self.valves.max_chars
         )
         timeout_ms = (uv.timeout_ms if uv else None) or self.valves.timeout_ms
         uv_browser = uv.default_browser if uv else "inherit"
