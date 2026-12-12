@@ -6,7 +6,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache, failures are cached briefly, and duplicate URLs in a batch are fetched once.
 required_open_webui_version: 0.9.0
 requirements: curl_cffi>=0.7.0, selectolax~=0.4.13, justext~=3.0.2, trafilatura~=2.2.0, htmldate~=1.10.0, courlan~=1.4.0
-version: 0.11.11
+version: 0.11.12
 licence: MIT
 """
 
@@ -590,17 +590,17 @@ class Tools:
         """
         Fetch one or more URLs with browser-grade TLS fingerprinting and clean content extraction.
 
-        Handles single URLs and batches with the same interface — pass a list
+        Handles single URLs and batches with the same interface: pass a list
         with one element for a single fetch, or multiple URLs for concurrent
         batch fetching.
 
         :param urls: URL(s) to fetch (http/https only). One URL = full pipeline. Multiple = batch with bounded concurrency.
-        :param format: "skimmd" (default) Skimmed MD — feeds, listings, Reddit, forums. "markdown" — articles, blogs (trafilatura). "html" — cleaned HTML for structure. "txt" — plain text, min tokens. "json" — structured output. "raw" — full server response.
+        :param format: "skimmd" (default) Skimmed MD for feeds, listings, Reddit and forums. "markdown" for articles and blogs (trafilatura). "html" for cleaned HTML when structure matters. "txt" for plain text with minimal tokens. "json" for structured output. "raw" for the full server response.
         :param max_chars: Max response chars, 1-65535 (defaults to the tool's configured cap, usually 16384). 0 or negative means "as much as possible" and returns at most 65535 characters; leaving it out uses the configured cap.
         :param include_replies: Include replies/comments from feed/forum sites
-        :param __event_emitter__: Internal — for UI progress updates
-        :param __user__: Internal — for user-specific valve overrides
-        :param __id__: Internal — the Open WebUI tool id (injected when
+        :param __event_emitter__: Internal. For UI progress updates.
+        :param __user__: Internal. For per-user valve overrides.
+        :param __id__: Internal. The Open WebUI tool id (injected when
             declared), used to resolve the per-tool cache directory
         :returns: Extracted content with metadata header (single URL) or labeled results separated by --- lines (batch)
         """
@@ -737,7 +737,7 @@ class Tools:
                     )
                     stub_status = (
                         f"Duplicate of [{first + 1}/{len(urls)}] "
-                        "(same URL in this batch) — not fetched again"
+                        "(same URL in this batch): not fetched again"
                     )
                     if format == "json":
                         stub = json.dumps(
@@ -871,7 +871,7 @@ class Tools:
                 # which forces the agent to re-ask for everything to find out
                 # (ISSUES.md #3, batch side).
                 trunc_msg = (
-                    f"> Warning: {dropped} result(s) omitted — total batch output "
+                    f"> Warning: {dropped} result(s) omitted: total batch output "
                     f"exceeded {max_batch_chars:,} characters. Omitted: "
                     f"{', '.join(dropped_urls)}. Re-call for those URLs alone "
                     f"(or with a lower max_chars) to see them.\n\n"
@@ -2164,8 +2164,8 @@ class Tools:
         number the output's truncation marker reports (ISSUES.md #3).
 
         Stripping first is what keeps ``Size: X of Y`` honest: ``data:``
-        URIs are removed from both sides of the comparison, so
-        "raise max_chars" never promises base64 bytes the model cannot use.
+        URIs are removed from both sides of the comparison, so the delivered
+        count never includes base64 bytes the model cannot use.
 
         ``max_chars`` is always passed through :func:`_clamp_max_chars`, so
         neither a model-supplied value nor an enlarged valve can push the
@@ -2201,8 +2201,8 @@ class Tools:
 
         ``total_chars`` is the length of the content *before* ``max_chars``
         truncated it. When it exceeds what is being returned, ``Size``
-        carries the total and a ``truncated`` marker so the agent knows that
-        asking for more is worthwhile — and, by its absence, that it is not
+        carries the total and a ``truncated`` marker, so the agent knows the
+        response was cut — and, by its absence, that it was not
         (ISSUES.md #3).
 
         The returned string is passed through :meth:`_fit`, so the *rendered*
@@ -2252,12 +2252,10 @@ class Tools:
         if published:
             headers["Published"] = self._clip_metadata(published)
 
-        def render(rendered_body: str, output_limited: bool) -> str:
+        def render(rendered_body: str) -> str:
             fields = dict(headers)
             if rendered_body:
-                fields["Size"] = self._size_field(
-                    len(rendered_body), total_chars, output_limited
-                )
+                fields["Size"] = self._size_field(len(rendered_body), total_chars)
             if note:
                 fields["Note"] = note
             if format == "json":
@@ -2289,8 +2287,8 @@ class Tools:
     def _fit(render: Any, body: str, limit: int = MAX_OUTPUT_CHARS) -> str:
         """Render ``body`` so the returned *string* stays inside ``limit``.
 
-        ``render(body, output_limited) -> str`` renders one candidate. The cap
-        must be enforced here, on the rendered result: JSON escaping turns
+        ``render(body) -> str`` renders one candidate. The cap must be
+        enforced here, on the rendered result: JSON escaping turns
         ``\\t`` into two characters and a control character into six, so a
         content-only cut can still return 50 % (or 6x) more than the ceiling
         — and text formats add the header on top (ISSUES.md #4).
@@ -2303,16 +2301,12 @@ class Tools:
            characters removes at least ``N`` output characters, so this pass
            is guaranteed for both renderers; the loop is bounded anyway.
 
-        ``output_limited=True`` is passed from pass 2 onwards so the marker
-        stops advertising a retry (it cannot help) and so the ``Size`` string
-        cannot change variant between passes.
-
         Cost at the ceiling: ~0,4 ms per render (``json.dumps`` of 65 kB).
         The extra passes run on *smaller* content, so they do not raise the
         memory peak, which is set by pass 1 — the same allocation a
         single-pass cut would make.
         """
-        out = render(body, False)
+        out = render(body)
         for attempt in range(3):
             if len(out) <= limit:
                 break
@@ -2324,52 +2318,22 @@ class Tools:
             # Strictly decreasing: a pass that keeps everything cannot help.
             keep = max(0, min(keep, len(body) - 1))
             body = body[:keep]
-            out = render(body, True)
+            out = render(body)
         return out
 
     @staticmethod
-    def _size_field(
-        returned: int,
-        total_chars: Optional[int],
-        output_limited: bool = False,
-    ) -> str:
-        """Render the ``Size`` header value, including the truncation hint.
+    def _size_field(returned: int, total_chars: Optional[int]) -> str:
+        """Render the ``Size`` header value.
 
-        The hint never invites the agent to request more than
-        :data:`MAX_OUTPUT_CHARS`: past that point a retry cannot return the
-        full text, so saying ``max_chars=<total>`` would be both impossible
-        and a context-window hazard (ISSUES.md #4).
-
-        ``output_limited`` means the *rendering* (escaping + header) cut the
-        body below what ``max_chars`` allowed. Then no retry can return more,
-        so the marker does not name a ``max_chars`` at all — suggesting one
-        would re-create the retry loop ISSUES.md #3 was about.
+        ``Size`` is **informational**: characters delivered, plus the pre-cut
+        total when something was cut, so the absence of ``(truncated)`` means
+        "this is all there is". It deliberately does not suggest a
+        ``max_chars`` to retry with, nor name the ceiling: steering how much
+        context the agent spends is not the marker's job (ISSUES.md #3/#4).
         """
-        if output_limited:
-            hint = (
-                f"truncated — {MAX_OUTPUT_CHARS:,}-char output limit; "
-                f"a larger max_chars cannot return more"
-            )
-            if total_chars and total_chars > returned:
-                return f"{returned} of {total_chars} ({hint})"
-            return f"{returned} ({hint})"
         if total_chars is None or total_chars <= returned:
             return str(returned)
-        if total_chars > MAX_OUTPUT_CHARS:
-            if returned >= MAX_OUTPUT_CHARS:
-                return (
-                    f"{returned} of {total_chars} (truncated — hard limit "
-                    f"{MAX_OUTPUT_CHARS:,} chars)"
-                )
-            return (
-                f"{returned} of {total_chars} (truncated — re-call with "
-                f"max_chars={MAX_OUTPUT_CHARS} for up to "
-                f"{MAX_OUTPUT_CHARS:,} chars)"
-            )
-        return (
-            f"{returned} of {total_chars} (truncated — re-call with "
-            f"max_chars={total_chars} for the full text)"
-        )
+        return f"{returned} of {total_chars} (truncated)"
 
     @staticmethod
     def _build_metadata_block(fields: dict[str, str], content: str = "") -> str:
@@ -2406,10 +2370,10 @@ class Tools:
             "Content-Type": self._clip_metadata(content_type),
         }
 
-        def render(body: str, output_limited: bool) -> str:
+        def render(body: str) -> str:
             fields = dict(headers)
             if body:
-                fields["Size"] = self._size_field(len(body), total_chars, output_limited)
+                fields["Size"] = self._size_field(len(body), total_chars)
             return self._build_metadata_block(fields, body)
 
         return self._fit(render, content)

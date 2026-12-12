@@ -15,7 +15,7 @@ A Python port of [pi-smart-fetch](https://pi.dev/packages/pi-smart-fetch) by [Th
 - **Multiple output formats** - markdown, html, text, json, raw, skimmd
 - **Fetch cache** - repeated fetches of the same URL are served from an ephemeral on-disk cache (see README "Fetch Cache" and CACHE.md)
 - **Negative cache + batch dedupe** - failed responses are remembered for a short window and identical URLs in a batch are fetched once, so the agent's retry loop cannot turn into a request storm
-- **Truncation marker + hard ceiling** - when `max_chars` cuts the content, the header reports the full length (up to the hard 65,535-char limit) so the agent knows whether asking for more is worth it; no call can return more than that
+- **Truncation marker + hard ceiling** - when the content is cut, the header reports how many characters were delivered and how many there were in total, so the agent knows the response was truncated; no call can return more than 65,535 characters
 - **UserValves** - per-user overrides for all config settings (max_chars, timeout, browser, concurrency) from the chat session, plus the `cache_enabled` fetch-cache toggle
 
 ## Requirements
@@ -126,13 +126,17 @@ stripped). When `max_chars` cut the content, the total is reported too:
 ```
 > Status: HTTP 200 OK
 > URL: https://example.com/article
-> Size: 16384 of 212053 (truncated — re-call with max_chars=65535 for up to 65,535 chars)
+> Size: 16384 of 212053 (truncated)
 ```
 
-No marker means nothing was cut: the page really is that short and a larger
-`max_chars` will return the same content. This keeps the agent's retry loop
-informed instead of blind. A third wording covers the other reason for a cut
-— see below.
+No marker means nothing was cut: the page really is that short.
+
+The marker is **informational**. It states that the response was truncated and
+how much of it there was; it does not suggest a `max_chars` to retry with and
+it does not name the ceiling. Which numbers are worth spending is the caller's
+decision, and every hint of that kind we shipped turned out to be either an
+invitation to flood the context (v0.11.6: `re-call with max_chars=<total>`) or
+an impossible retry (v0.11.7: `hard limit 65,535 chars`).
 
 There is an absolute ceiling of **65,535 characters** per result
 (`MAX_OUTPUT_CHARS`). The method argument, UserValve and Valve can lower it
@@ -152,13 +156,11 @@ the result, so a content-only cut could still return 80 kB (or 390 kB) for a
 and trims the body until the *output* fits:
 
 ```
-> Size: 62603 of 374986 (truncated — 65,535-char output limit; a larger max_chars cannot return more)
+> Size: 62603 of 374986 (truncated)
 ```
 
-That third wording names no `max_chars`, because no retry can help: the limit
-is the render, not the request. Suggesting a number there would restart the
-retry loop the marker exists to prevent. In `json` the delivered content can
-therefore be smaller than `max_chars` — escaping is what the context pays for.
+In `json` the delivered content can therefore be smaller than `max_chars`:
+escaping is what the context pays for.
 
 In Open WebUI the admin `max_chars` / `max_batch_chars` valves and the user
 `max_chars` valve render as plain **text boxes**, not sliders: a range

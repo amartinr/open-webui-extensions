@@ -50,9 +50,29 @@ def _out(**overrides) -> str:
 
 
 def test_marker_reports_returned_and_total():
+    """The marker is informational: the counts, and nothing else."""
     out = _out(content="x" * 100, total_chars=5000)
-    assert "> Size: 100 of 5000 (truncated" in out
-    assert "max_chars=5000" in out
+    assert "> Size: 100 of 5000 (truncated)" in out
+
+
+def test_marker_never_names_a_max_chars_or_the_ceiling():
+    """It says *that* the response was cut, not how much may be asked for.
+
+    Naming a `max_chars` (or the 65,535 ceiling) steers how much context the
+    agent spends. Every number we used to print there was either an invitation
+    (v0.11.6: "re-call with max_chars=<total>") or an impossible retry
+    (v0.11.7: "hard limit"). `Size` now reports the counts only.
+    """
+    for out in (
+        _out(content="x" * 100, total_chars=5_000),                        # plain cut
+        _out(content="x" * 100, total_chars=sf.MAX_OUTPUT_CHARS + 1),      # past the ceiling
+        _out(content="\t" * sf.MAX_OUTPUT_CHARS, format="json"),           # render-limited
+        _out(content="x" * sf.MAX_OUTPUT_CHARS),                           # header-limited
+    ):
+        assert "max_chars" not in out, out[:200]
+        assert "re-call" not in out, out[:200]
+        assert "output limit" not in out, out[:200]
+        assert "truncated" in out
 
 
 def test_no_marker_when_nothing_was_cut():
@@ -336,7 +356,7 @@ def test_model_cannot_raise_the_hard_output_ceiling():
     tools = _RecordingTools(html=_LONG_TEXT * 100)
     out = _call(["https://example.com/a"], max_chars=1_000_000, tools=tools)
     assert len(out) <= sf.MAX_OUTPUT_CHARS
-    assert "output limit" in out
+    assert "(truncated)" in out
 
 
 def test_format_output_is_a_final_safety_net():
@@ -349,34 +369,31 @@ def test_format_output_is_a_final_safety_net():
     content = "x" * (sf.MAX_OUTPUT_CHARS + 10_000)
     out = _out(content=content)
     assert len(out) <= sf.MAX_OUTPUT_CHARS
-    assert "(truncated" in out
-    assert "output limit" in out
+    assert "truncated" in out
 
 
 def test_fit_is_bounded_and_exact():
     """``_fit`` converges on any expansion factor within its pass budget."""
-    calls: list[tuple[int, bool]] = []
+    calls: list[int] = []
 
-    def render(body, limited):
-        calls.append((len(body), limited))
+    def render(body):
+        calls.append(len(body))
         return body + "h" * 100  # 1:1 content + fixed header
 
     out = Tools._fit(render, "x" * 70_000)
     assert len(out) <= sf.MAX_OUTPUT_CHARS
     assert len(calls) <= 4, "measure + 3 corrections"
-    assert calls[0][1] is False, "the marker only switches after a cut"
-    assert calls[-1][1] is True
 
-    def render_6x(body, limited):
+    def render_6x(body):
         return body.replace("x", "xxxxxx") + "h" * 100  # like \\x01 -> \\u0001
 
     out = Tools._fit(render_6x, "x" * 65_535)
     assert len(out) <= sf.MAX_OUTPUT_CHARS
 
-    # Nothing to do below the cap: one render, no marker change.
+    # Nothing to do below the cap: exactly one render.
     calls.clear()
     assert Tools._fit(render, "x" * 10) == "x" * 10 + "h" * 100
-    assert len(calls) == 1 and calls[0][1] is False
+    assert len(calls) == 1
 
 
 def test_text_output_never_exceeds_the_cap():
@@ -391,7 +408,7 @@ def test_json_output_never_exceeds_the_cap():
     for content in ("\t" * sf.MAX_OUTPUT_CHARS, "\x01" * sf.MAX_OUTPUT_CHARS):
         out = _out(content=content, format="json", total_chars=sf.MAX_OUTPUT_CHARS)
         assert len(out) <= sf.MAX_OUTPUT_CHARS
-        assert "output limit" in out
+        assert "(truncated)" in out
         # The body really was cut to fit, not just the marker.
         assert len(json.loads(out)["content"]) < sf.MAX_OUTPUT_CHARS
 
@@ -407,8 +424,7 @@ def test_json_escaping_is_caught_below_the_ceiling():
     out = _out(content=content, format="json", total_chars=len(content))
     assert len(out) <= sf.MAX_OUTPUT_CHARS
     size = json.loads(out)["Size"]
-    assert "output limit" in size
-    assert size.startswith(f"{len(json.loads(out)['content'])} of 40000")
+    assert size == f"{len(json.loads(out)['content'])} of 40000 (truncated)"
 
 
 def test_raw_output_never_exceeds_the_cap():
@@ -422,14 +438,7 @@ def test_raw_output_never_exceeds_the_cap():
         max_chars=0,
     )
     assert len(out) <= sf.MAX_OUTPUT_CHARS
-    assert "output limit" in out
-
-
-def test_output_limited_marker_has_no_retry_hint():
-    """When the render was the limit, a retry cannot help — say nothing."""
-    out = _out(content="\t" * sf.MAX_OUTPUT_CHARS, format="json")
-    assert "max_chars=" not in out
-    assert "cannot return more" in out
+    assert "(truncated)" in out
 
 
 def test_long_url_is_clipped():
@@ -483,13 +492,6 @@ def test_header_alone_cannot_break_the_ceiling():
         total_chars=sf.MAX_OUTPUT_CHARS,
     )
     assert len(out) <= sf.MAX_OUTPUT_CHARS
-
-
-def test_marker_never_recommends_more_than_the_hard_ceiling():
-    out = _out(content="x" * 100, total_chars=sf.MAX_OUTPUT_CHARS + 1)
-    assert f"max_chars={sf.MAX_OUTPUT_CHARS}" in out
-    assert f"max_chars={sf.MAX_OUTPUT_CHARS + 1}" not in out
-    assert "for the full text" not in out
 
 
 def test_batch_truncation_names_the_omitted_urls():

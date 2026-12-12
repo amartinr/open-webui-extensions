@@ -312,9 +312,8 @@ accepted and documented:
 
 - in `json`, the delivered content can be smaller than `max_chars` — escaping
   is what the context actually pays for;
-- the marker gains a third wording that names **no** `max_chars`, because no
-  retry can return more:
-  `truncated — 65,535-char output limit; a larger max_chars cannot return more`;
+- the marker gained a third wording that named no `max_chars`, because no
+  retry could return more (v0.11.12 dropped the wording entirely: see below);
 - `URL` is bounded at `MAX_URL_CHARS = 16384` (it was emitted verbatim, so a
   header could reach 70 kB and `_fit` had nothing left to cut — the invariant
   needs a bounded header). The bound only catches garbage: realistic URLs,
@@ -326,6 +325,26 @@ Tests: `test_text_output_never_exceeds_the_cap`,
 `test_json_output_never_exceeds_the_cap`,
 `test_json_escaping_is_caught_below_the_ceiling`,
 `test_raw_output_never_exceeds_the_cap`,
-`test_output_limited_marker_has_no_retry_hint`, `test_long_url_is_clipped`,
+`test_long_url_is_clipped`,
 `test_realistic_signed_url_is_not_clipped`,
 `test_header_alone_cannot_break_the_ceiling`, `test_fit_is_bounded_and_exact`.
+
+### Follow-up (v0.11.12) — the marker is informational only
+
+Every version of the hint carried an opinion about how much context to spend:
+v0.11.6 printed `re-call with max_chars=<total>` (an invitation to pull the
+whole page), v0.11.7 clamped it to `hard limit 65,535 chars`, v0.11.11 printed
+`a larger max_chars cannot return more`. All three are the tool telling the
+agent what it is allowed to ask for, and each was wrong in at least one
+direction.
+
+`Size` now reports two facts and nothing else:
+
+    > Size: 16384 of 212053 (truncated)
+
+The counts say the response was cut and how much was there; deciding whether
+that is worth another call is the caller's business. Tests:
+`test_marker_never_names_a_max_chars_or_the_ceiling`.
+
+Side benefit: the `output_limited` flag threaded through
+`_fit(render, body, ...)` is gone, since it existed only to pick a wording.

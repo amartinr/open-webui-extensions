@@ -184,11 +184,12 @@ memory low. Under CPython reference counting these are immediate frees.
   default — `CACHE.md` §D9), so an agent retrying after a 403/429 does not
   re-hit the origin; the retry reproduces the original output (status and
   body). Duplicate URLs inside one batch are collapsed before the fan-out.
-- **Truncation is reported**, not silent: when `max_chars` cuts the content,
-  the `Size` header carries the pre-cut total
-  (`Size: 16384 of 212053 (truncated — …)`, `ISSUES.md` #3). Its absence
-  means the page really was that short. Batch results dropped by
-  `max_batch_chars` are named in the warning that precedes the blocks.
+- **Truncation is reported**, not silent: when the content is cut, the `Size`
+  header carries the pre-cut total (`Size: 16384 of 212053 (truncated)`,
+  `ISSUES.md` #3). Its absence means the page really was that short. The
+  marker is informational only: it names no `max_chars` and no ceiling, it
+  just states the counts. Batch results dropped by `max_batch_chars` are
+  named in the warning that precedes the blocks.
 - **The output is hard-capped** (`MAX_OUTPUT_CHARS = 65535`) independently
   of what the caller/valve asks for; the marker never recommends a retry
   above that ceiling. `raw` and page-derived metadata obey the same
@@ -198,9 +199,8 @@ memory low. Under CPython reference counting these are immediate frees.
   over the ceiling it trims the body and renders again (bounded: measure →
   proportional cut → exact cut; ≤3 corrections). A content-only cut allowed
   80 kB (tabs) or 390 kB (control characters) through for a
-  65,535-character body. The marker then reads
-  `truncated — 65,535-char output limit; a larger max_chars cannot return
-  more`, naming no `max_chars` because no retry can help. The URL is bounded
+  65,535-character body. The marker stays factual (`(truncated)`), so a
+  result limited by the render is not advertised as retryable. The URL is bounded
   at `MAX_URL_CHARS = 16384`: `_fit` can only cut the body, so a header that
   alone exceeded the ceiling would make the invariant unreachable (a 70 kB
   redirect target returned 70.055 characters). The bound is deliberately far
@@ -218,7 +218,7 @@ memory low. Under CPython reference counting these are immediate frees.
 
 ## 5. Testing
 
-Tracked suite in `test/` (132 tests, `pytest test/`):
+Tracked suite in `test/` (133 tests, `pytest test/`):
 
 - `test_detect_content_type.py`, `test_extract_content.py` — content-type
   routing and extraction behavior (21 tests).
@@ -239,8 +239,8 @@ Tracked suite in `test/` (132 tests, `pytest test/`):
 - `test_truncation.py` — the `Size` marker in text/JSON output, its absence
   when nothing was cut, the strip-then-measure-then-cut order, all three
   truncation sites, the named omissions of the batch cap, the hard ceiling,
-  the rendered-string cap (`_fit` on text/json/raw, the `output limit`
-  wording, the URL clip) and the character valves (text-box schema,
+  the rendered-string cap (`_fit` on text/json/raw, the informational marker
+  with no `max_chars` hint, the URL clip) and the character valves (text-box schema,
   string/blank coercion, what `0` means).
 
 Run them with the repo virtualenv (`.venv/bin/python -m pytest
