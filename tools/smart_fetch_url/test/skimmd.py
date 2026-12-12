@@ -22,6 +22,7 @@ Typical usage::
     'Visit [us](http://redlib.private/page)'
 """
 
+from html import unescape
 from html.parser import HTMLParser
 import re
 from urllib.parse import urljoin, urlparse
@@ -67,28 +68,6 @@ BLOCK_CONTAINERS = frozenset({
 
 # Tags that reset list nesting state.
 LIST_TAGS = frozenset({"ul", "ol"})
-
-
-# ── HTML entity map (common subset) ──────────────────────────────────────────
-
-_HTML_ENTITIES = {
-    "amp": "&",
-    "lt": "<",
-    "gt": ">",
-    "quot": '"',
-    "apos": "'",
-    "nbsp": "\u00a0",
-    "bull": "\u2022",
-    "hellip": "\u2026",
-    "mdash": "\u2014",
-    "ndash": "\u2013",
-    "laquo": "\u00ab",
-    "raquo": "\u00bb",
-    "lsquo": "\u2018",
-    "rsquo": "\u2019",
-    "ldquo": "\u201c",
-    "rdquo": "\u201d",
-}
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -255,17 +234,16 @@ class SkimmdParser(HTMLParser):
             return
         if self._strip_external and self._a_is_external:
             return
-        self._emit(_HTML_ENTITIES.get(name, f"&{name};"))
+        self._emit(unescape(f"&{name};"))
 
     def handle_charref(self, name: str) -> None:
         if self._skip_depth:
             return
         if self._strip_external and self._a_is_external:
             return
-        try:
-            self._emit(chr(int(name)))
-        except (ValueError, OverflowError):
-            self._emit(f"&#{name};")
+        # ``html.unescape`` understands both decimal (``#39``) and hex
+        # (``#x2022``) references; the old int(name) path left hex untouched.
+        self._emit(unescape(f"&#{name};"))
 
     def handle_comment(self, data: str) -> None:
         pass  # Discard comments.

@@ -9,6 +9,7 @@ Known bugs and open problems, tracked per component (monorepo convention).
 | 3 | `tools/smart_fetch_url` | Medium | Closed (v0.11.6) | 2026-09-10 |
 | 4 | `tools/smart_fetch_url` | High | Closed (v0.11.7) | 2026-12-10 |
 | 5 | `tools/smart_fetch_url` | High | Closed (v0.12.1) | 2026-12-12 |
+| 6 | `tools/smart_fetch_url` | Medium | Closed (v0.12.2) | 2026-12-12 |
 
 ---
 
@@ -399,3 +400,45 @@ The same fix is applied to the standalone `test/skimmd.py` copy.
 path-relative, protocol-relative, query-only, absolute and fragment hrefs,
 `img[src]`, and the `strip_external` interaction (a resolved same-host link
 must stay internal).
+
+---
+
+## Issue 6 — HTML entities survive in the body and the header
+
+**Component:** `tools/smart_fetch_url` (`skimmd` body and metadata helpers,
+all versions ≤ `v0.12.1`)
+**Severity:** Medium — cosmetic, but visible in every result (`&#x2022;`
+instead of `•`, `&#39;` instead of `'`, `&amp;` instead of `&`)
+**Status:** Closed — fixed in v0.12.2
+
+### Symptom
+
+Redlib output carried raw references in both places:
+
+    Title: It&#39;s &amp; more &#x2022;
+    ... Bullet &#x2022; and &#39;quoted&#39; and &amp; ...
+
+### Root cause
+
+Two independent gaps, both in `smart_fetch_url.py`:
+
+- `_SkimmdParser.handle_charref()` did `chr(int(name))`. Numeric hex refs
+  arrive as `x2022`, so `int()` raised and the `except` branch re-emitted
+  the reference verbatim. Named refs outside the hand-written
+  `_SKIMMD_ENTITIES` map (`&copy;`) also fell through unchanged, and there
+  was no fallback to the standard table.
+- `_extract_title()`, `_extract_meta()`, `_extract_language()` and
+  `_strip_html()` returned regex captures without unescaping, so the
+  metadata header (and the `txt` fallback body) kept their references even
+  when the body parser decoded them.
+
+### Fix
+
+Both entity handlers now call `html.unescape()` on the reconstructed
+reference, which covers decimal, hex and the full named table (unknown names
+are left as-is, as before). The metadata helpers and `_strip_html()` also
+unescape. `_SKIMMD_ENTITIES` / `_HTML_ENTITIES` are deleted — maintaining a
+partial table next to the stdlib one is what left `&copy;` behind.
+
+Tests: `test/test_skimmd_entities.py` covers hex, decimal, named, unknown
+entities, attribute values, and the title/meta/`_strip_html` helpers.

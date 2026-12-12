@@ -6,7 +6,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache, failures are cached briefly, and duplicate URLs in a batch are fetched once.
 required_open_webui_version: 0.9.0
 requirements: curl_cffi>=0.7.0, selectolax~=0.4.13, justext~=3.0.2, trafilatura~=2.2.0, htmldate~=1.10.0, courlan~=1.4.0
-version: 0.12.1
+version: 0.12.2
 licence: MIT
 """
 
@@ -19,6 +19,7 @@ import os
 import re
 import time
 import weakref
+from html import unescape
 from pathlib import Path
 from typing import Any, Literal, Optional
 from urllib.parse import urljoin, urlparse, urlunsplit
@@ -1840,7 +1841,7 @@ class Tools:
         text = re.sub(r"<nav[^>]*>.*?</nav>", "", text, flags=re.DOTALL | re.IGNORECASE)
         text = re.sub(r"<[^>]+>", " ", text)
         text = re.sub(r"\s+", " ", text).strip()
-        return text
+        return unescape(text)
 
     # ──────────────────────────────────────────────
     #  Internal: Alternate content fallback
@@ -2503,7 +2504,7 @@ class Tools:
         match = re.search(
             r"<title[^>]*>(.*?)</title>", html, re.DOTALL | re.IGNORECASE
         )
-        return match.group(1).strip() if match else ""
+        return unescape(match.group(1).strip()) if match else ""
 
     def _extract_meta(self, html: str, name: str) -> str:
         # property variant (og:, article:)
@@ -2514,18 +2515,18 @@ class Tools:
         for pattern in patterns:
             match = re.search(pattern, html, re.IGNORECASE)
             if match:
-                return match.group(1).strip()
+                return unescape(match.group(1).strip())
         return ""
 
     def _extract_language(self, html: str) -> str:
         match = re.search(
             r'<html[^>]*\slang=["\']([a-zA-Z-]+)["\']', html, re.IGNORECASE
         )
-        return match.group(1).strip() if match else ""
+        return unescape(match.group(1).strip()) if match else ""
 
     def _strip_html(self, html: str) -> str:
         text = re.sub(r"<[^>]+>", " ", html)
-        return re.sub(r"\s+", " ", text).strip()
+        return unescape(re.sub(r"\s+", " ", text).strip())
 
     # ──────────────────────────────────────────────
     #  Internal: UserValves helper
@@ -2858,15 +2859,6 @@ _SKIMMD_BLOCK = frozenset({
 
 _SKIMMD_LIST = frozenset({"ul", "ol"})
 
-_SKIMMD_ENTITIES = {
-    "amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'",
-    "nbsp": "\u00a0", "bull": "\u2022", "hellip": "\u2026",
-    "mdash": "\u2014", "ndash": "\u2013",
-    "laquo": "\u00ab", "raquo": "\u00bb",
-    "lsquo": "\u2018", "rsquo": "\u2019",
-    "ldquo": "\u201c", "rdquo": "\u201d",
-}
-
 
 class _SkimmdParser(HTMLParser):
     """Whitelist-based HTML-to-Markdown converter (inline for Open WebUI)."""
@@ -2974,17 +2966,16 @@ class _SkimmdParser(HTMLParser):
             return
         if self._strip_external and self._a_is_external:
             return
-        self._emit(_SKIMMD_ENTITIES.get(name, f"&{name};"))
+        self._emit(unescape(f"&{name};"))
 
     def handle_charref(self, name: str) -> None:
         if self._skip_depth:
             return
         if self._strip_external and self._a_is_external:
             return
-        try:
-            self._emit(chr(int(name)))
-        except (ValueError, OverflowError):
-            self._emit(f"&#{name};")
+        # ``html.unescape`` understands both decimal (``#39``) and hex
+        # (``#x2022``) references; the old int(name) path left hex untouched.
+        self._emit(unescape(f"&#{name};"))
 
     def handle_comment(self, data: str) -> None:
         pass
