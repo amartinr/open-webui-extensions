@@ -1,9 +1,10 @@
 """Offset pagination — reading a document past the first window.
 
 The offset is an absolute character index into the *extracted* content (after
-base64 stripping), not into the rendered tool string. The cursor (`Next`) is
-computed from the body that actually survives ``_fit``, so it never skips
-characters that the header or JSON escaping pushed out of the window.
+base64 stripping), not into the rendered tool string. The delivered count in
+`Size` is measured after ``_fit``, so continuing with ``Offset + delivered``
+never skips characters the header or JSON escaping pushed out of the window.
+There is deliberately no `Next` cursor in the response.
 
 Supported in v1 for a single URL and for the text-like formats:
 ``skimmd``, ``markdown``, ``txt`` and ``json``. ``html`` and ``raw`` are
@@ -12,7 +13,6 @@ rejected because an arbitrary character cut can split tags/entities.
 
 import asyncio
 import json
-import re
 import sys
 import tempfile
 from pathlib import Path
@@ -74,12 +74,6 @@ def _body(out: str) -> str:
     return out.split(marker, 1)[1]
 
 
-def _next(out: str) -> int:
-    match = re.search(r"^> Next: (\d+)$", out, re.MULTILINE)
-    assert match, out[:400]
-    return int(match.group(1))
-
-
 def _out(**overrides) -> str:
     kwargs = dict(
         url="https://example.com/x",
@@ -137,11 +131,11 @@ def test_prepare_content_offset_zero_is_todays_behavior():
 # ── cursor fields ─────────────────────────────────────────────────────
 
 
-def test_text_offset_carries_offset_size_and_next():
+def test_text_offset_carries_offset_and_size():
     out = _out(content="x" * 100, total_chars=1000, offset=100)
     assert "> Offset: 100" in out
     assert "> Size: 100 of 1000 (truncated)" in out
-    assert "> Next: 200" in out
+    assert "> Next:" not in out
     assert "EOF" not in out
 
 
@@ -183,11 +177,11 @@ def test_json_offset_fields():
         _out(content="x" * 100, total_chars=1000, offset=100, format="json")
     )
     assert payload["Offset"] == "100"
-    assert payload["Next"] == "200"
     assert payload["Size"].startswith("100 of 1000")
+    assert "Next" not in payload
 
 
-def test_json_next_uses_the_unescaped_body_length():
+def test_json_offset_uses_the_unescaped_body_length():
     payload = json.loads(
         _out(
             content="\t" * sf.MAX_OUTPUT_CHARS,
@@ -196,8 +190,9 @@ def test_json_next_uses_the_unescaped_body_length():
             format="json",
         )
     )
-    assert payload["Next"] == str(100 + len(payload["content"]))
+    assert payload["Offset"] == "100"
     assert len(payload["content"]) < sf.MAX_OUTPUT_CHARS
+    assert "Next" not in payload
 
 
 def test_html_does_not_advertise_an_unsupported_cursor():
@@ -215,15 +210,16 @@ def test_no_progress_is_reported_instead_of_looping():
     assert "> Next:" not in out
 
 
-def test_next_uses_the_rendered_body_not_max_chars():
-    """``_fit`` trims the body for the header; Next must follow the body."""
+def test_offset_continues_from_the_rendered_body():
+    """The caller continues with current offset + delivered count."""
     content = "x" * sf.MAX_OUTPUT_CHARS
     out = _out(content=content, total_chars=sf.MAX_OUTPUT_CHARS * 2, offset=100)
     body = _body(out)
-    next_offset = _next(out)
     assert len(body) < sf.MAX_OUTPUT_CHARS
-    assert next_offset == 100 + len(body), (next_offset, len(body))
-    assert next_offset != 100 + sf.MAX_OUTPUT_CHARS
+    assert "> Offset: 100" in out
+    assert f"> Size: {len(body)} of" in out
+    assert "> Next:" not in out
+    assert 100 + len(body) < sf.MAX_OUTPUT_CHARS * 2
 
 
 # ── end-to-end: pages concatenate back to the full text ───────────────
@@ -237,19 +233,15 @@ def _paginate(fmt: str, *, page_size: int = 300) -> list[str]:
         page = _call(
             ["https://example.com/a"], fmt=fmt, max_chars=page_size, offset=offset
         )
-        pages.append(_body(page))
+        body = _body(page)
+        pages.append(body)
         header = page.split("\n\n", 1)[0]
-        if "(truncated)" not in header:
+        if "(truncated)" not in header or "EOF: true" in header:
             return pages
-        if offset == 0:
-            # Pagination is opt-in: the first response has no Next. The
-            # delivered count in Size is the safe starting offset.
-            offset = int(re.search(r"^> Size: (\d+)", page, re.MULTILINE).group(1))
-        else:
-            match = re.search(r"^> Next: (\d+)$", page, re.MULTILINE)
-            if not match:
-                return pages
-            offset = int(match.group(1))
+        new_offset = offset + len(body)
+        if new_offset <= offset:
+            raise AssertionError("pagination made no progress")
+        offset = new_offset
     raise AssertionError("pagination did not reach EOF")
 
 

@@ -3,7 +3,7 @@ title: Smart Fetch URL
 author: A. Martin
 author_url: https://github.com/amartinr
 git_url: https://github.com/amartinr/open-webui-extensions.git
-description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache, failures are cached briefly, and duplicate URLs in a batch are fetched once. Opt-in offset pagination continues a truncated text result.
+description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache, failures are cached briefly, and duplicate URLs in a batch are fetched once. Opt-in offset pagination continues a truncated text result; responses carry no cursor.
 required_open_webui_version: 0.9.0
 requirements: curl_cffi>=0.7.0, selectolax~=0.4.13, justext~=3.0.2, trafilatura~=2.2.0, htmldate~=1.10.0, courlan~=1.4.0
 version: 0.12.0
@@ -621,7 +621,7 @@ class Tools:
         :param format: "skimmd" (default) Skimmed MD for feeds, listings, Reddit and forums. "markdown" for articles and blogs (trafilatura). "html" for cleaned HTML when structure matters. "txt" for plain text with minimal tokens. "json" for structured output. "raw" for the full server response.
         :param max_chars: Max response chars, 1-65535 (defaults to the tool's configured cap, usually 16384). 0 or negative means "as much as possible" and returns at most 65535 characters; leaving it out uses the configured cap.
         :param include_replies: Include replies/comments from feed/forum sites
-        :param offset: Character offset into the extracted content (default 0). Only supported for a single URL and for formats skimmd, markdown, txt and json; not for html or raw. To continue a truncated result, pass the delivered count from `Size` as the offset; once the offset is non-zero, the result reports `Next` (or `EOF`).
+        :param offset: Character offset into the extracted content (default 0). Only supported for a single URL and for formats skimmd, markdown, txt and json; not for html or raw. To continue a truncated result, pass the delivered count from `Size` as the offset; once the offset is non-zero, the result reports `Offset` (and `EOF` at the end).
         :param __event_emitter__: Internal. For UI progress updates.
         :param __user__: Internal. For per-user valve overrides.
         :param __id__: Internal. The Open WebUI tool id (injected when
@@ -2264,15 +2264,16 @@ class Tools:
         (ISSUES.md #3).
 
         ``offset`` is the absolute start of the window in that same content.
-        With ``offset > 0``, the header carries ``Offset`` and, while there is
-        more content, ``Next`` (the exact index to pass as the next
-        ``offset``); an EOF window carries ``EOF: true``. ``Next`` is
-        computed from the *rendered* body, so it stays correct when
-        :meth:`_fit` trims content to make room for the header or JSON
-        escaping. With ``offset == 0`` no cursor is emitted: pagination is
-        opt-in, so a normal truncated result does not invite a follow-up
-        call. ``pagination=False`` (the batch path) suppresses these fields
-        too.
+        With ``offset > 0``, the header carries ``Offset`` and, at the end of
+        the document, ``EOF: true``. There is deliberately no ``Next`` field:
+        a cursor in the response is an invitation to keep fetching, which is
+        exactly what the truncation cap exists to prevent. To continue, the
+        caller adds the delivered count from ``Size`` to the current
+        ``Offset``; the delivered count is the rendered body length after
+        :meth:`_fit`, so it never skips characters the header or JSON
+        escaping displaced. With ``offset == 0`` no pagination fields are
+        emitted at all. ``pagination=False`` (the batch path) suppresses
+        them too.
 
         The returned string is passed through :meth:`_fit`, so the *rendered*
         result — not the content — is what obeys :data:`MAX_OUTPUT_CHARS`
@@ -2422,21 +2423,19 @@ class Tools:
         """Build the pagination header fields for one rendered window.
 
         Pagination is opt-in: ``offset == 0`` emits no fields at all, so a
-        normal truncated result is not an invitation to fetch more. Once the
-        caller supplies a non-zero offset, ``returned`` is the final body
-        length *after* :meth:`_fit`, so ``Next`` never skips characters that
-        the renderer cut to make room for the header (or JSON escaping).
+        normal truncated result is not an invitation to fetch more. With a
+        non-zero offset the only fields are ``Offset`` and, at the end,
+        ``EOF`` (plus ``Total`` when the body is empty). There is no
+        ``Next``: the caller continues by adding ``returned`` to ``offset``.
 
         Returns ``(fields, note)``. ``note`` is set only when the window is
         empty although content remains, which means the requested
-        ``max_chars`` cannot pay for the header: emitting ``Next`` there
-        would make the agent loop on the same offset forever.
+        ``max_chars`` cannot pay for the header.
         """
         if offset <= 0:
             return {}, None
 
-        fields: dict[str, str] = {}
-        fields["Offset"] = str(offset)
+        fields: dict[str, str] = {"Offset": str(offset)}
         if total_chars is None:
             return fields, None
 
@@ -2449,9 +2448,7 @@ class Tools:
                 "content could not be returned at this offset; "
                 "increase max_chars"
             )
-        if next_offset < total_chars:
-            fields["Next"] = str(next_offset)
-        elif offset > 0 or returned > 0:
+        if next_offset >= total_chars:
             fields["EOF"] = "true"
         return fields, None
 

@@ -192,13 +192,14 @@ memory low. Under CPython reference counting these are immediate frees.
   named in the warning that precedes the blocks.
 - **Offset pagination** continues a truncated text result with an absolute
   character offset (`skimmd`, `markdown`, `txt`, `json`; single URL only).
-  It is opt-in: offset 0 emits no cursor, so a normal truncated result does
-  not invite a follow-up call; `Next`/`EOF` appear only once the caller
-  supplies a non-zero offset. The `Next` cursor is computed from the rendered
-  body after `_fit`, not from `max_chars`, so it never skips characters the
+  It is opt-in: offset 0 emits no pagination fields at all. With a non-zero
+  offset the header carries `Offset` (and `EOF` at the end), never `Next`:
+  there is no cursor in the response inviting another fetch. The caller
+  continues by adding the delivered count (`Size`) to the current `Offset`;
+  that count is measured after `_fit`, so it never skips characters the
   header or JSON escaping displaced. `html` and `raw` reject offsets because
-  a character cut can split tags/entities; batches do not advertise a cursor
-  because `offset` is a single-URL feature.
+  a character cut can split tags/entities; batches do not advertise
+  pagination fields because `offset` is a single-URL feature.
 - **The output is hard-capped** (`MAX_OUTPUT_CHARS = 65535`) independently
   of what the caller/valve asks for; the marker never recommends a retry
   above that ceiling. `raw` and page-derived metadata obey the same
@@ -251,9 +252,9 @@ Tracked suite in `test/` (152 tests, `pytest test/`):
   the rendered-string cap (`_fit` on text/json/raw, the informational marker
   with no `max_chars` hint, the URL clip) and the character valves (text-box schema,
   string/blank coercion, what `0` means).
-- `test_offset.py` — offset normalization, absolute windows, `Offset`/`Next`/
-  `EOF` fields, `Next` following the post-`_fit` body, page reconstruction,
-  and the single-URL/text-format restrictions.
+- `test_offset.py` — offset normalization, absolute windows, `Offset`/`EOF`
+  fields, absence of a `Next` cursor, continuation via offset + delivered
+  count, page reconstruction, and the single-URL/text-format restrictions.
 
 Run them with the repo virtualenv (`.venv/bin/python -m pytest
 <tool>/test`). Tests that drive `async def` functions directly need

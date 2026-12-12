@@ -16,7 +16,7 @@ A Python port of [pi-smart-fetch](https://pi.dev/packages/pi-smart-fetch) by [Th
 - **Fetch cache** - repeated fetches of the same URL are served from an ephemeral on-disk cache (see README "Fetch Cache" and CACHE.md)
 - **Negative cache + batch dedupe** - failed responses are remembered for a short window and identical URLs in a batch are fetched once, so the agent's retry loop cannot turn into a request storm
 - **Truncation marker + hard ceiling** - when the content is cut, the header reports how many characters were delivered and how many there were in total, so the agent knows the response was truncated; no call can return more than 65,535 characters
-- **Offset pagination** - an opt-in `offset` continues a truncated text result; a normal truncated result carries no `Next` invitation
+- **Offset pagination** - an opt-in `offset` continues a truncated text result; the response never carries a `Next` cursor
 - **UserValves** - per-user overrides for all config settings (max_chars, timeout, browser, concurrency) from the chat session, plus the `cache_enabled` fetch-cache toggle
 
 ## Requirements
@@ -54,7 +54,7 @@ smart_fetch_url(urls, format="skimmd", max_chars=None, include_replies=False, of
   and ``json``; ``html`` and ``raw`` reject it because an arbitrary
   character cut can split tags/entities. To continue a truncated result,
   pass the delivered count from ``Size`` as the offset; once the offset is
-  non-zero, the result reports ``Next`` (or ``EOF``).
+  non-zero, the result reports ``Offset`` (and ``EOF`` at the end).
 - ``__event_emitter__`` / ``__user__`` / ``__id__`` — injected by the
   Open WebUI harness for progress events, per-user valve overrides and the
   tool id (used to resolve the per-tool cache directory).
@@ -169,7 +169,7 @@ and trims the body until the *output* fits:
 In `json` the delivered content can therefore be smaller than `max_chars`:
 escaping is what the context pays for.
 
-### Offset pagination (`offset` / `Next`)
+### Offset pagination (`offset`)
 
 Pagination is **opt-in**. A normal truncated result does not carry a cursor;
 it only reports the counts, as before:
@@ -181,18 +181,20 @@ it only reports the counts, as before:
 ```
 
 To continue, pass the delivered count from `Size` (the first number) as
-`offset`. Once the offset is non-zero, the result reports `Offset` and either
-`Next` (the absolute index to pass as the next `offset`) or `EOF: true`:
+`offset`. Once the offset is non-zero, the result reports `Offset` and, at
+the end, `EOF: true` — but deliberately **no `Next`**:
 
 ```
 > Offset: 16317
 > Size: 16317 of 212053 (truncated)
-> Next: 32634
 ```
 
-This keeps the first response from inviting a follow-up call: the agent only
-sees a cursor after it has deliberately chosen to paginate. The final window
-adds `EOF: true` (with `Total` when the body is empty):
+To read the following window, add the delivered count to the current offset
+(`16317 + 16317 = 32634`) and pass that as `offset`. This keeps every
+response from inviting a follow-up call: there is no cursor to click or
+follow, only the counts needed to compute one deliberately.
+
+The final window:
 
 ```
 > Offset: 206600
@@ -200,9 +202,9 @@ adds `EOF: true` (with `Total` when the body is empty):
 > EOF: true
 ```
 
-`Next` is computed from the **delivered body**, not from `max_chars`: the
+The delivered count is measured **after** `_fit`, not from `max_chars`: the
 renderer trims the body to pay for the header and (in `json`) escaping, so
-using `max_chars` as the cursor would skip those characters. An offset at
+using `max_chars` to advance would skip those characters. An offset at
 or past the end returns an empty body with `EOF: true`, not an error.
 Pagination reuses the raw fetch cache but re-extracts the document on every
 page; it is useful for medium pages (roughly 80–250 KB), not for reading a
