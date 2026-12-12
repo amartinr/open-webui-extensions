@@ -3,10 +3,10 @@ title: Smart Fetch URL
 author: A. Martin
 author_url: https://github.com/amartinr
 git_url: https://github.com/amartinr/open-webui-extensions.git
-description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache, failures are cached briefly, and duplicate URLs in a batch are fetched once.
+description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache, failures are cached briefly, and duplicate URLs in a batch are fetched once. Offset pagination continues a truncated text result with a Next cursor.
 required_open_webui_version: 0.9.0
 requirements: curl_cffi>=0.7.0, selectolax~=0.4.13, justext~=3.0.2, trafilatura~=2.2.0, htmldate~=1.10.0, courlan~=1.4.0
-version: 0.11.12
+version: 0.12.0
 licence: MIT
 """
 
@@ -146,6 +146,28 @@ def _requested_max_chars(value: Any) -> Optional[int]:
     except (TypeError, ValueError):
         return None
     return MAX_OUTPUT_CHARS if number <= 0 else number
+
+
+def _requested_offset(value: Any) -> int:
+    """Normalize a caller-supplied pagination offset.
+
+    Offsets are absolute character indices into the extracted content. A
+    missing, blank, non-numeric or negative value means "start at the
+    beginning" rather than an error: model-generated arguments are not
+    always well formed, and a bad offset must not fail the fetch. ``bool``
+    is rejected (``True`` would otherwise mean offset 1).
+    """
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, number)
 
 
 def _clamp_max_chars(value: Any, default: int = DEFAULT_MAX_CHARS) -> int:
@@ -583,6 +605,7 @@ class Tools:
         format: Literal["skimmd", "markdown", "html", "txt", "json", "raw"] = "skimmd",
         max_chars: Optional[int] = None,
         include_replies: bool = False,
+        offset: Optional[int] = 0,
         __event_emitter__: Optional[Any] = None,
         __user__: Optional[Any] = None,
         __id__: Optional[Any] = None,
@@ -598,6 +621,7 @@ class Tools:
         :param format: "skimmd" (default) Skimmed MD for feeds, listings, Reddit and forums. "markdown" for articles and blogs (trafilatura). "html" for cleaned HTML when structure matters. "txt" for plain text with minimal tokens. "json" for structured output. "raw" for the full server response.
         :param max_chars: Max response chars, 1-65535 (defaults to the tool's configured cap, usually 16384). 0 or negative means "as much as possible" and returns at most 65535 characters; leaving it out uses the configured cap.
         :param include_replies: Include replies/comments from feed/forum sites
+        :param offset: Character offset into the extracted content (default 0). Only supported for a single URL and for formats skimmd, markdown, txt and json; not for html or raw. Pass the `Next` value from a truncated result to continue reading the same document.
         :param __event_emitter__: Internal. For UI progress updates.
         :param __user__: Internal. For per-user valve overrides.
         :param __id__: Internal. The Open WebUI tool id (injected when
@@ -641,6 +665,7 @@ class Tools:
             or _requested_max_chars(uv.max_chars if uv else None)
             or self.valves.max_chars
         )
+        offset = _requested_offset(offset)
         timeout_ms = (uv.timeout_ms if uv else None) or self.valves.timeout_ms
         uv_browser = uv.default_browser if uv else "inherit"
         browser = self.valves.default_browser if uv_browser == "inherit" else uv_browser
@@ -658,6 +683,11 @@ class Tools:
         # Validate
         if format not in VALID_FORMATS:
             return f"Error: Invalid format '{format}'. Must be one of: {', '.join(sorted(VALID_FORMATS))}."
+        if offset and format in ("html", "raw"):
+            return (
+                f"Error: offset pagination is not supported for format '{format}'. "
+                "Use skimmd, markdown, txt or json."
+            )
         if not urls or not isinstance(urls, list):
             return "Error: A list of URLs is required."
 
@@ -679,6 +709,9 @@ class Tools:
             _truncation_note = f"> Warning: Batch truncated from {original_count} to {MAX_BATCH_LENGTH} URLs (max batch length).\n\n"
             await self._emit_status(__event_emitter__, f"⚠️ Batch truncated from {original_count} to {MAX_BATCH_LENGTH} URLs", done=False)
         urls = cleaned
+
+        if offset and len(urls) > 1:
+            return "Error: offset pagination is only supported for a single URL."
 
         # ── Resolve blocked domains (additive: admin + user) ──────────
         blocked_raw = self.valves.blocked_domains
@@ -779,6 +812,8 @@ class Tools:
                                 timeout_ms=timeout_ms,
                                 format=format,
                                 max_chars=max_chars,
+                                offset=offset,
+                                pagination=False,
                                 include_replies=include_replies,
                                 verbose=verbose,
                                 __event_emitter__=None,  # suppress per-item events
@@ -906,6 +941,7 @@ class Tools:
                     timeout_ms=timeout_ms,
                     format=format,
                     max_chars=max_chars,
+                    offset=offset,
                     include_replies=include_replies,
                     verbose=verbose,
                     __event_emitter__=__event_emitter__,
@@ -961,8 +997,14 @@ class Tools:
         __event_emitter__: Optional[Any],
         _start_time: float,
         cache_cfg: Optional[_CacheConfig] = None,
+        offset: int = 0,
+        pagination: bool = True,
     ) -> str:
         """Execute the full fetch, extract, and format pipeline.
+
+        ``offset`` starts the returned window; ``pagination=False`` suppresses
+        the cursor fields for batch results, where a single offset cannot
+        address each result independently.
 
         Called from :meth:`smart_fetch_url` wrapped in
         ``asyncio.wait_for(timeout=GLOBAL_OPERATION_TIMEOUT_SEC)``.
@@ -1009,7 +1051,7 @@ class Tools:
             # not persist through formatting and event emission.
 
             content, total_chars = self._prepare_content(
-                extracted.get("content", ""), max_chars
+                extracted.get("content", ""), max_chars, offset
             )
             word_count = extracted.get("word_count", 0)
 
@@ -1026,6 +1068,8 @@ class Tools:
                 status_code=status_code,
                 note=fallback_note,
                 total_chars=total_chars,
+                offset=offset,
+                pagination=pagination,
             )
             _elapsed = time.monotonic() - _start_time
             _desc = f"✅ {url}" if not verbose else f"✅ {url} ({_elapsed:.1f}s)"
@@ -1087,7 +1131,7 @@ class Tools:
                 strip_external=True,
             )
             word_count = len(content.split()) if content else 0
-            content, total_chars = self._prepare_content(content, max_chars)
+            content, total_chars = self._prepare_content(content, max_chars, offset)
 
             result = self._format_output(
                 url=url,
@@ -1106,6 +1150,8 @@ class Tools:
                 status_code=status_code,
                 note=fallback_note,
                 total_chars=total_chars,
+                offset=offset,
+                pagination=pagination,
             )
             del raw_html  # E: free raw HTML after skimmd parse + metadata extraction
             _elapsed = time.monotonic() - _start_time
@@ -1151,7 +1197,7 @@ class Tools:
         # Step 6: Strip data URIs, then truncate. ``total_chars`` is the
         # length before the cut — the truncation marker (ISSUES.md #3).
         content, total_chars = self._prepare_content(
-            extracted.get("content", ""), max_chars
+            extracted.get("content", ""), max_chars, offset
         )
 
         # Step 7: Build result
@@ -1168,6 +1214,8 @@ class Tools:
             status_code=status_code,
             note=fallback_note,
             total_chars=total_chars,
+            offset=offset,
+            pagination=pagination,
         )
 
         # Step 8: Emit source events for Open WebUI's Citations component (bottom of message)
@@ -2156,12 +2204,19 @@ class Tools:
             return f"HTTP {status_code}"
 
     @staticmethod
-    def _prepare_content(content: str, max_chars: int) -> tuple[str, int]:
-        """Strip data URIs, then cut to ``max_chars`` (hard-capped).
+    def _prepare_content(
+        content: str, max_chars: int, offset: int = 0
+    ) -> tuple[str, int]:
+        """Strip data URIs, then cut the ``offset`` window to ``max_chars``.
 
         Returns ``(returned_content, total_chars)`` where ``total_chars`` is
         the length **after** base64 stripping and **before** the cut — the
         number the output's truncation marker reports (ISSUES.md #3).
+
+        ``offset`` is an absolute character index into that cleaned content,
+        so the returned window is ``cleaned[offset:offset + max_chars]``.
+        The total is always the full document length, not the remaining tail,
+        so the cursor and ``Size`` share one offset space.
 
         Stripping first is what keeps ``Size: X of Y`` honest: ``data:``
         URIs are removed from both sides of the comparison, so the delivered
@@ -2174,9 +2229,10 @@ class Tools:
         cap = _clamp_max_chars(max_chars)
         cleaned = _strip_base64(content or "")
         total = len(cleaned)
-        if total > cap:
-            return cleaned[:cap], total
-        return cleaned, total
+        start = _requested_offset(offset)
+        if start >= total:
+            return "", total
+        return cleaned[start : start + cap], total
 
     def _format_output(
         self,
@@ -2193,6 +2249,8 @@ class Tools:
         note: Optional[str] = None,
         error: Optional[dict[str, str]] = None,
         total_chars: Optional[int] = None,
+        offset: int = 0,
+        pagination: bool = True,
     ) -> str:
         """Build the final output string.
 
@@ -2205,11 +2263,21 @@ class Tools:
         response was cut — and, by its absence, that it was not
         (ISSUES.md #3).
 
+        ``offset`` is the absolute start of the window in that same content.
+        When it is non-zero, the header carries ``Offset``; a truncated
+        window carries ``Next`` (the exact index to pass as the next
+        ``offset``) and an EOF window carries ``EOF: true``. ``Next`` is
+        computed from the *rendered* body, so it stays correct when
+        :meth:`_fit` trims content to make room for the header or JSON
+        escaping. ``pagination=False`` (the batch path) suppresses these
+        fields because ``offset`` is a single-URL feature.
+
         The returned string is passed through :meth:`_fit`, so the *rendered*
         result — not the content — is what obeys :data:`MAX_OUTPUT_CHARS`
         (ISSUES.md #4: JSON escaping and the header can add 50 % or more).
         """
         status = self._status_line(error, status_code)
+        offset = _requested_offset(offset)
 
         # ── Content: strip base64, then apply the defensive hard cap ────
         # Base64-encoded images/videos are pure token waste — the LLM
@@ -2256,8 +2324,18 @@ class Tools:
             fields = dict(headers)
             if rendered_body:
                 fields["Size"] = self._size_field(len(rendered_body), total_chars)
-            if note:
-                fields["Note"] = note
+            if pagination and format in ("skimmd", "markdown", "txt", "json"):
+                pagination_fields, no_progress_note = self._offset_fields(
+                    offset, len(rendered_body), total_chars
+                )
+            else:
+                # ``html`` and ``raw`` reject offset at the entry point; do
+                # not advertise a cursor the caller cannot use.
+                pagination_fields, no_progress_note = {}, None
+            fields.update(pagination_fields)
+            notes = [n for n in (note, no_progress_note) if n]
+            if notes:
+                fields["Note"] = " ".join(notes)
             if format == "json":
                 return json.dumps(
                     {**fields, "content": rendered_body},
@@ -2334,6 +2412,42 @@ class Tools:
         if total_chars is None or total_chars <= returned:
             return str(returned)
         return f"{returned} of {total_chars} (truncated)"
+
+    @staticmethod
+    def _offset_fields(
+        offset: int, returned: int, total_chars: Optional[int]
+    ) -> tuple[dict[str, str], Optional[str]]:
+        """Build the pagination header fields for one rendered window.
+
+        ``returned`` is the final body length *after* :meth:`_fit` has done
+        its work, so ``Next`` never skips characters that the renderer cut
+        to make room for the header (or JSON escaping).
+
+        Returns ``(fields, note)``. ``note`` is set only when the window is
+        empty although content remains, which means the requested
+        ``max_chars`` cannot pay for the header: emitting ``Next`` there
+        would make the agent loop on the same offset forever.
+        """
+        fields: dict[str, str] = {}
+        if offset > 0:
+            fields["Offset"] = str(offset)
+        if total_chars is None:
+            return fields, None
+
+        next_offset = offset + returned
+        if returned == 0 and offset > 0:
+            fields["Total"] = str(total_chars)
+        if returned == 0 and offset < total_chars:
+            fields["EOF"] = "false"
+            return fields, (
+                "content could not be returned at this offset; "
+                "increase max_chars"
+            )
+        if next_offset < total_chars:
+            fields["Next"] = str(next_offset)
+        elif offset > 0 or returned > 0:
+            fields["EOF"] = "true"
+        return fields, None
 
     @staticmethod
     def _build_metadata_block(fields: dict[str, str], content: str = "") -> str:

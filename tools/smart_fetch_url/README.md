@@ -16,6 +16,7 @@ A Python port of [pi-smart-fetch](https://pi.dev/packages/pi-smart-fetch) by [Th
 - **Fetch cache** - repeated fetches of the same URL are served from an ephemeral on-disk cache (see README "Fetch Cache" and CACHE.md)
 - **Negative cache + batch dedupe** - failed responses are remembered for a short window and identical URLs in a batch are fetched once, so the agent's retry loop cannot turn into a request storm
 - **Truncation marker + hard ceiling** - when the content is cut, the header reports how many characters were delivered and how many there were in total, so the agent knows the response was truncated; no call can return more than 65,535 characters
+- **Offset pagination** - a `Next` cursor continues a truncated text result with an `offset`, without changing the per-call cap
 - **UserValves** - per-user overrides for all config settings (max_chars, timeout, browser, concurrency) from the chat session, plus the `cache_enabled` fetch-cache toggle
 
 ## Requirements
@@ -33,7 +34,7 @@ Import into Open WebUI at **Workspace → Tools → +** and attach to a model.
 ### `smart_fetch_url`
 
 ```
-smart_fetch_url(urls, format="skimmd", max_chars=None, include_replies=False)
+smart_fetch_url(urls, format="skimmd", max_chars=None, include_replies=False, offset=0)
 ```
 
 - ``urls`` — http(s) URL(s) to fetch. One URL = full pipeline; several =
@@ -48,6 +49,11 @@ smart_fetch_url(urls, format="skimmd", max_chars=None, include_replies=False)
   is what asks for the configured cap.
 - ``include_replies`` — include comments/replies when the extractor
   supports them.
+- ``offset`` — character offset into the extracted content (default 0).
+  Only supported for a single URL and for ``skimmd``, ``markdown``, ``txt``
+  and ``json``; ``html`` and ``raw`` reject it because an arbitrary
+  character cut can split tags/entities. Pass the ``Next`` value from a
+  truncated result to continue reading the same document.
 - ``__event_emitter__`` / ``__user__`` / ``__id__`` — injected by the
   Open WebUI harness for progress events, per-user valve overrides and the
   tool id (used to resolve the per-tool cache directory).
@@ -161,6 +167,40 @@ and trims the body until the *output* fits:
 
 In `json` the delivered content can therefore be smaller than `max_chars`:
 escaping is what the context pays for.
+
+### Offset pagination (`offset` / `Next`)
+
+The first window is always the prefix. When the content is longer than the
+window, the header carries `Next`, the absolute character index to pass as
+`offset` in the next call:
+
+```
+> Status: HTTP 200 OK
+> URL: https://example.com/article
+> Size: 16317 of 212053 (truncated)
+> Next: 16317
+```
+
+At offset 0 the window still starts at the beginning; the header gains a
+`Next` line, which can displace a few body characters at the cap. A
+non-zero offset adds `Offset`, and the final window adds `EOF: true` (with
+`Total` when the body is empty):
+
+```
+> Offset: 196608
+> Size: 5453 of 212053 (truncated)
+> Next: 202061
+```
+
+`Next` is computed from the **delivered body**, not from `max_chars`: the
+renderer trims the body to pay for the header and (in `json`) escaping, so
+using `max_chars` as the cursor would skip those characters. An offset at
+or past the end returns an empty body with `EOF: true`, not an error.
+Pagination reuses the raw fetch cache but re-extracts the document on every
+page; it is useful for medium pages (roughly 80–250 KB), not for reading a
+16 MB page one window at a time. Offsets belong to one extracted document:
+changing `format` or `include_replies`, or a cache refresh that changes the
+page, starts a new offset space — restart from 0.
 
 In Open WebUI the admin `max_chars` / `max_batch_chars` valves and the user
 `max_chars` valve render as plain **text boxes**, not sliders: a range
