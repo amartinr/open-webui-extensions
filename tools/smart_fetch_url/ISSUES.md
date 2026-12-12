@@ -8,6 +8,8 @@ Known bugs and open problems, tracked per component (monorepo convention).
 | 2 | `tools/smart_fetch_url` | Medium | Closed (v0.11.2) | 2026-09-03 |
 | 3 | `tools/smart_fetch_url` | Medium | Closed (v0.11.6) | 2026-09-10 |
 | 4 | `tools/smart_fetch_url` | High | Closed (v0.11.7) | 2026-12-10 |
+| 5 | `tools/smart_fetch_url` | High | Closed (v0.12.1) | 2026-12-12 |
+| 6 | `tools/smart_fetch_url` | Medium | Closed (v0.12.2) | 2026-12-12 |
 
 ---
 
@@ -348,3 +350,95 @@ that is worth another call is the caller's business. Tests:
 
 Side benefit: the `output_limited` flag threaded through
 `_fit(render, body, ...)` is gone, since it existed only to pick a wording.
+
+---
+
+## Issue 5 — Relative links carry the page path inside them
+
+**Component:** `tools/smart_fetch_url` (`skimmd`, all versions ≤ `v0.12.0`)
+**Severity:** High — every link, image and media URL in `skimmd` output is
+broken on any page that is not served from the site root
+**Status:** Closed — fixed in v0.12.1
+
+### Symptom
+
+On `http://redlib.private/r/singularity/hot/`, a link whose source href is
+`/r/singularity/u/Mindrust` came back as:
+
+    http://redlib.private/r/singularity/hot/r/singularity/u/Mindrust
+
+A page URL with a query string did worse — the query ended up *inside* the
+path, so the result was not a valid URL at all:
+
+    http://redlib.private/r/wallstreetbets/search?q=AI&restrict_sr=on.../r/wallstreetbets/comments/1yedp7e/
+
+### Root cause
+
+`_SkimmdParser._resolve()` concatenated the request URL with the attribute
+instead of resolving it:
+
+```python
+if self._base_url and url and url.startswith("/"):
+    return self._base_url + url
+```
+
+`base_url` was the full `final_url` (path and query included), so every
+root-relative href re-appended the page path. `img[src]`, `video[src]` and
+`video[poster]` took the same path.
+
+### Fix
+
+Resolution now goes through `urljoin(self._base_url, url)` against the page
+URL (not `base_url + url`), and `_base_url` keeps its trailing slash so
+path-relative hrefs resolve against the page directory like a browser.
+Fragments (`#...`) and absolute URLs (`scheme:...`) are left untouched.
+The same fix is applied to the standalone `test/skimmd.py` copy.
+
+### Reproduction
+
+`test/test_skimmd_links.py` covers the two reported URLs plus root-relative,
+path-relative, protocol-relative, query-only, absolute and fragment hrefs,
+`img[src]`, and the `strip_external` interaction (a resolved same-host link
+must stay internal).
+
+---
+
+## Issue 6 — HTML entities survive in the body and the header
+
+**Component:** `tools/smart_fetch_url` (`skimmd` body and metadata helpers,
+all versions ≤ `v0.12.1`)
+**Severity:** Medium — cosmetic, but visible in every result (`&#x2022;`
+instead of `•`, `&#39;` instead of `'`, `&amp;` instead of `&`)
+**Status:** Closed — fixed in v0.12.2
+
+### Symptom
+
+Redlib output carried raw references in both places:
+
+    Title: It&#39;s &amp; more &#x2022;
+    ... Bullet &#x2022; and &#39;quoted&#39; and &amp; ...
+
+### Root cause
+
+Two independent gaps, both in `smart_fetch_url.py`:
+
+- `_SkimmdParser.handle_charref()` did `chr(int(name))`. Numeric hex refs
+  arrive as `x2022`, so `int()` raised and the `except` branch re-emitted
+  the reference verbatim. Named refs outside the hand-written
+  `_SKIMMD_ENTITIES` map (`&copy;`) also fell through unchanged, and there
+  was no fallback to the standard table.
+- `_extract_title()`, `_extract_meta()`, `_extract_language()` and
+  `_strip_html()` returned regex captures without unescaping, so the
+  metadata header (and the `txt` fallback body) kept their references even
+  when the body parser decoded them.
+
+### Fix
+
+Both entity handlers now call `html.unescape()` on the reconstructed
+reference, which covers decimal, hex and the full named table (unknown names
+are left as-is, as before). The metadata helpers and `_strip_html()` also
+unescape. `_SKIMMD_ENTITIES` / `_HTML_ENTITIES` are deleted — maintaining a
+partial table next to the stdlib one is what left `&copy;` behind.
+
+Tests: `test/test_skimmd_entities.py` covers hex, decimal, named, unknown
+entities, attribute values, and the title/meta/`_strip_html` helpers.
