@@ -6,7 +6,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache, failures are cached briefly, and duplicate URLs in a batch are fetched once.
 required_open_webui_version: 0.9.0
 requirements: curl_cffi>=0.7.0, selectolax~=0.4.13, justext~=3.0.2, trafilatura~=2.2.0, htmldate~=1.10.0, courlan~=1.4.0
-version: 0.11.7
+version: 0.11.8
 licence: MIT
 """
 
@@ -89,16 +89,15 @@ _DESC_NEGATIVE_CACHE = (
     "Cache failed responses (4xx/5xx) for this many seconds so the agent's "
     f"immediate retries do not hammer the origin (default: {DEFAULT_NEGATIVE_CACHE_SEC}). 0 = disabled."
 )
-# Rendered by Open WebUI's Valves.svelte as a range + number pair. Pydantic
-# ``ge``/``le`` on the fields enforce the same bounds server-side; the
-# explicit top-level minimum/maximum are needed for Optional[int] (Pydantic
-# nests the constraints under an ``anyOf`` otherwise, which the frontend does
-# not read for the range input).
-_MAX_CHARS_INPUT = {
-    "input": {"type": "range", "step": 1024},
-    "minimum": 1,
-    "maximum": MAX_OUTPUT_CHARS,
-}
+# The character valves deliberately carry no ``input`` spec: Open WebUI's
+# Valves.svelte renders any non-``string`` field without one as a plain text
+# box, which is what we want. A ``{"input": {"type": "range"}}`` control
+# (the v0.11.7 shape) could not express the bounds we ship — with
+# ``minimum: 1`` the only reachable slider values are 1 + k*step, so neither
+# the default (16,384) nor the ceiling (65,535) sits on the grid: the browser
+# marked the number input ``stepMismatch`` and refused to submit the valves
+# form at all. The bounds stay in the model (``ge``/``le``, below) and in the
+# validators; the text box just forwards the digits.
 MAX_BATCH_CHARS = MAX_OUTPUT_CHARS
 _DESC_BATCH_CHARS = f"Maximum total characters for the entire batch output (default: {MAX_BATCH_CHARS}; hard-capped at {MAX_OUTPUT_CHARS})"
 MAX_BATCH_LENGTH = 10
@@ -121,22 +120,28 @@ def _clamp_max_chars(value: Any, default: int = DEFAULT_MAX_CHARS) -> int:
     return min(cap, MAX_OUTPUT_CHARS)
 
 
-def _clamp_valve_chars(value: Any, field_name: str) -> Any:
+def _clamp_valve_chars(value: Any, field_name: str, *, optional: bool = False) -> Any:
     """Clamp a persisted/API-supplied character valve before validation.
 
     Rejecting an out-of-range stored value would make an existing tool
     unloadable after this version is installed (the very configurations that
     caused the context flood are > ``MAX_OUTPUT_CHARS``). Clamp instead;
     non-numeric values are returned untouched so Pydantic still reports the
-    type error. The UI exposes the same bounds as a range control.
+    type error.
+
+    The valve UI is a free-text box, so values arrive as strings. A blank box
+    means "unset": ``None`` for an optional user valve (inherit the admin
+    value) and the field default for an admin valve.
     """
+    default = MAX_BATCH_CHARS if field_name == "max_batch_chars" else DEFAULT_MAX_CHARS
     if value is None:
         return None
+    if isinstance(value, str) and not value.strip():
+        return None if optional else default
     try:
         number = int(value)
     except (TypeError, ValueError):
         return value
-    default = MAX_BATCH_CHARS if field_name == "max_batch_chars" else DEFAULT_MAX_CHARS
     if number <= 0:
         return default
     return min(number, MAX_OUTPUT_CHARS)
@@ -261,14 +266,12 @@ class Tools:
             description=_DESC_MAX_CHARS,
             ge=1,
             le=MAX_OUTPUT_CHARS,
-            json_schema_extra=_MAX_CHARS_INPUT,
         )
         max_batch_chars: int = Field(
             MAX_BATCH_CHARS,
             description=_DESC_BATCH_CHARS,
             ge=1,
             le=MAX_BATCH_CHARS,
-            json_schema_extra=_MAX_CHARS_INPUT,
         )
         batch_concurrency: int = Field(
             DEFAULT_BATCH_CONCURRENCY,
@@ -353,7 +356,11 @@ class Tools:
             description=_DESC_MAX_CHARS,
             ge=1,
             le=MAX_OUTPUT_CHARS,
-            json_schema_extra={**_MAX_CHARS_INPUT, "default": DEFAULT_MAX_CHARS},
+            # Only here to pre-fill the "Custom" box: without it the empty
+            # text input would trip the UI's ``required`` and Save would be
+            # blocked. ``None`` (the model default) still means "inherit the
+            # admin valve"; a blank box is normalized to ``None`` below.
+            json_schema_extra={"default": DEFAULT_MAX_CHARS},
         )
         batch_concurrency: Optional[int] = Field(
             None,
@@ -375,7 +382,7 @@ class Tools:
         @field_validator("max_chars", mode="before")
         @classmethod
         def _clamp_max_chars_valve(cls, value):
-            return _clamp_valve_chars(value, "max_chars")
+            return _clamp_valve_chars(value, "max_chars", optional=True)
 
     def __init__(self):
         self.valves = self.Valves()
@@ -2200,7 +2207,9 @@ class Tools:
         value = value or ""
         if len(value) <= limit:
             return value
-        return value[:limit].rstrip() + "…"
+        # Reserve one character for the ellipsis: the clipped field must obey
+        # ``limit``, not ``limit + 1``.
+        return value[: limit - 1].rstrip() + "…"
 
     @staticmethod
     def _size_field(returned: int, total_chars: Optional[int]) -> str:

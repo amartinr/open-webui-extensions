@@ -238,24 +238,37 @@ was copied verbatim into the header and could be arbitrarily long too.
   The method argument, UserValve and Valve can **lower** it but never raise
   it. `max_batch_chars` is clamped the same way.
 - The admin `max_chars` / `max_batch_chars` valves and the user `max_chars`
-  valve are declared with Pydantic `ge`/`le` plus
-  `json_schema_extra={"input": {"type": "range", ...}}`, so Open WebUI
-  renders a bounded slider/number control. A `mode="before"` validator
+  valve are declared with Pydantic `ge`/`le` and exposed as plain text boxes
+  in Open WebUI. The first attempt (v0.11.7) used
+  `json_schema_extra={"input": {"type": "range", "step": 1024}}`, which made
+  the default (16,384) and the ceiling (65,535) off-grid values: the number
+  input went `stepMismatch` and the valves form refused to submit, so v0.11.8
+  dropped the `input` spec (Valves.svelte then renders its text-box branch).
+  A `mode="before"` validator
   clamps stored/API values above the ceiling (keeping a pre-existing 1 MB
-  configuration loadable instead of rejecting it); the runtime clamp stays
-  as the final net.
+  configuration loadable instead of rejecting it) and turns a blank user-valve
+  box into `None` ("inherit"); the runtime clamp stays as the final net.
 - `raw` now honours the same cap and truncation marker as every other
   format (it remains unprocessed — only its size is bounded).
 - The marker never advertises an impossible retry: if the page exceeds the
   hard ceiling it says `hard limit 65,535 chars` (or offers at most
   `max_chars=65535`) instead of `max_chars=<total>`.
 - Title/author/site/language/published are clipped to
-  `MAX_METADATA_FIELD_CHARS = 500`.
+  `MAX_METADATA_FIELD_CHARS = 500` characters *including* the trailing `…`
+  (v0.11.7 emitted 501).
 - Tests: `test/test_truncation.py::test_prepare_content_enforces_hard_ceiling`,
   `test_raw_path_is_bounded_by_max_chars`,
   `test_model_cannot_raise_the_hard_output_ceiling`,
   `test_format_output_is_a_final_safety_net`,
   `test_marker_never_recommends_more_than_the_hard_ceiling`,
   `test_metadata_fields_are_bounded`,
-  `test_valve_controls_are_bounded_in_the_ui_schema` and
+  `test_character_valves_render_as_text_boxes`,
+  `test_text_box_values_are_coerced` and
   `test_valve_models_clamp_values_above_the_hard_ceiling`.
+
+### Follow-up (v0.11.8)
+
+Shipping v0.11.7 exposed that the range control itself was unusable (see the
+valve bullet above) and that the metadata clip overshot by one character;
+both are fixed in v0.11.8. The valve is now a text box and
+`_clip_metadata()` reserves the ellipsis inside `MAX_METADATA_FIELD_CHARS`.

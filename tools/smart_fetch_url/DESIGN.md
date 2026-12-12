@@ -198,7 +198,7 @@ memory low. Under CPython reference counting these are immediate frees.
 
 ## 5. Testing
 
-Tracked suite in `test/` (122 tests, `pytest test/`):
+Tracked suite in `test/` (123 tests, `pytest test/`):
 
 - `test_detect_content_type.py`, `test_extract_content.py` — content-type
   routing and extraction behavior (21 tests).
@@ -218,7 +218,8 @@ Tracked suite in `test/` (122 tests, `pytest test/`):
   blocks, no duplicate citation, `[i/N]` labels preserved.
 - `test_truncation.py` — the `Size` marker in text/JSON output, its absence
   when nothing was cut, the strip-then-measure-then-cut order, all three
-  truncation sites and the named omissions of the batch cap.
+  truncation sites, the named omissions of the batch cap, the hard ceiling
+  and the character valves (text-box schema, string/blank coercion).
 
 Run them with the repo virtualenv (`.venv/bin/python -m pytest
 <tool>/test`). Tests that drive `async def` functions directly need

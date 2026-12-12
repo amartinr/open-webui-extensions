@@ -109,19 +109,56 @@ def test_metadata_fields_are_bounded():
     out = _out(title="T" * (sf.MAX_METADATA_FIELD_CHARS + 100))
     assert "T" * (sf.MAX_METADATA_FIELD_CHARS + 100) not in out
     assert "…" in out
+    # The clip must land *on* the limit: the ellipsis is part of the budget.
+    assert len(Tools._clip_metadata("T" * 600)) == sf.MAX_METADATA_FIELD_CHARS
+    assert len(Tools._clip_metadata("T" * 500)) == sf.MAX_METADATA_FIELD_CHARS
 
 
-def test_valve_controls_are_bounded_in_the_ui_schema():
-    """The admin/user valves expose a range control capped at the hard limit."""
+def test_character_valves_render_as_text_boxes():
+    """No ``input.type = "range"``: Open WebUI's slider cannot express the bounds.
+
+    With ``minimum: 1`` and ``step: 1024`` the only reachable values were
+    ``1 + k*1024``, so neither the default (16,384) nor the ceiling (65,535)
+    was valid: the number input went ``stepMismatch`` and the valves form
+    refused to submit. A plain text box forwards the digits untouched.
+    """
     admin = Tools.Valves.model_json_schema()["properties"]
     user = Tools.UserValves.model_json_schema()["properties"]
 
     for spec in (admin["max_chars"], admin["max_batch_chars"], user["max_chars"]):
-        assert spec["input"]["type"] == "range"
-        assert spec["minimum"] == 1
-        assert spec["maximum"] == sf.MAX_OUTPUT_CHARS
+        assert spec.get("input", {}).get("type") != "range"
+        assert "step" not in spec.get("input", {})
+        # Valves.svelte picks the text box for any non-``string`` type.
+        assert spec.get("type", "integer") != "string"
 
+    # Bounds stay advertised in the schema itself (``ge``/``le``).
+    assert admin["max_chars"]["maximum"] == sf.MAX_OUTPUT_CHARS
+    assert admin["max_chars"]["minimum"] == 1
+    assert admin["max_batch_chars"]["maximum"] == sf.MAX_OUTPUT_CHARS
+    user_int = next(
+        branch for branch in user["max_chars"]["anyOf"] if branch.get("type") == "integer"
+    )
+    assert user_int["maximum"] == sf.MAX_OUTPUT_CHARS
+    assert user_int["minimum"] == 1
+
+    # Pre-fill for the "Custom" toggle (an empty box would be blocked by
+    # the UI's ``required``).
     assert user["max_chars"]["default"] == sf.DEFAULT_MAX_CHARS
+
+
+def test_text_box_values_are_coerced():
+    """A text box submits strings: digits pass, blanks mean "unset"."""
+    assert Tools.Valves(max_chars="32768").max_chars == 32768
+    assert Tools.Valves(max_chars=" 32768 ").max_chars == 32768
+    assert Tools.Valves(max_chars="").max_chars == sf.DEFAULT_MAX_CHARS
+    assert Tools.Valves(max_batch_chars="").max_batch_chars == sf.MAX_BATCH_CHARS
+
+    # Optional user valve: a blank box inherits the admin value instead of
+    # failing validation (the UI would otherwise send ``""``).
+    assert Tools.UserValves(max_chars="").max_chars is None
+    assert Tools.UserValves(max_chars="   ").max_chars is None
+    assert Tools.UserValves(max_chars="65535").max_chars == sf.MAX_OUTPUT_CHARS
+    assert Tools.UserValves(max_chars="1000000").max_chars == sf.MAX_OUTPUT_CHARS
 
 
 def test_valve_models_clamp_values_above_the_hard_ceiling():
@@ -142,6 +179,7 @@ def test_valve_models_clamp_values_above_the_hard_ceiling():
 
     assert Tools.UserValves(max_chars=None).max_chars is None
     assert Tools.UserValves(max_chars=sf.MAX_OUTPUT_CHARS).max_chars == sf.MAX_OUTPUT_CHARS
+    assert Tools.Valves(max_chars="1000000").max_chars == sf.MAX_OUTPUT_CHARS
 
 
 def test_base64_bytes_never_fake_a_truncation():

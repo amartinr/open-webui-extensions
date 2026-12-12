@@ -140,11 +140,14 @@ marker is per result, and results dropped by `max_batch_chars` are named in
 the warning that precedes them.
 
 In Open WebUI the admin `max_chars` / `max_batch_chars` valves and the user
-`max_chars` valve render as a **range + number control bounded at 65,535**
-(Pydantic `ge`/`le` plus the schema's `input.type = "range"`). A before-
-validator clamps out-of-range stored/API values to the same bound (so a
-pre-existing 1 MB configuration cannot make the tool unloadable), and the
-runtime clamp remains as the final safety net.
+`max_chars` valve render as plain **text boxes**, not sliders: a range
+control with a round `step` cannot land on both the default (16,384) and the
+ceiling (65,535), so the browser marked the field invalid and blocked the
+valves form. The bounds live in the model (Pydantic `ge`/`le`), a
+`mode="before"` validator clamps out-of-range stored/API values to the same
+bound (so a pre-existing 1 MB configuration cannot make the tool unloadable),
+and the runtime clamp remains as the final safety net. For the user valve a
+blank box means "inherit the admin value".
 
 ### `skimmd` — Skimmed Markdown
 
