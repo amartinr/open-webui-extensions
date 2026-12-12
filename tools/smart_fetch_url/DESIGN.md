@@ -33,14 +33,21 @@ order.
 | `default_browser` | `firefox` | TLS fingerprint profile |
 | `proxy` | `None` | HTTP/SOCKS proxy for all fetches |
 | `timeout_ms` | `15000` | Per-request network timeout |
-| `max_chars` | `16384` | Per-result output cap |
-| `max_batch_chars` | `65535` | Total batch output cap |
+| `max_chars` | `16384` | Per-result output cap (hard-capped at `MAX_OUTPUT_CHARS = 65535`) |
+| `max_batch_chars` | `65535` | Total batch output cap (same hard ceiling) |
 | `batch_concurrency` | `8` | Concurrent fetches in a batch |
 | `requests_per_second` | `10` | Batch rate limit |
 | `blocked_domains` | `""` | Domain blocklist (admin + user, additive) |
+| `cache_enabled` | `true` | Fetch-cache master switch |
+| `cache_freshness_seconds` | `300` | How long cached content is trusted (0 = cache off) |
+| `cache_retention_seconds` | `3600` | Delete entries unused for this long |
+| `cache_max_entries` | `100` | LRU cap on cache entries |
+| `negative_cache_seconds` | `60` | How long a 4xx/5xx is served from disk (negative cache, `CACHE.md` §D9; 0 = off) |
+| `debug_logging` | `false` | Log one line per cache decision at info level |
 
 `UserValves` mirror a subset (`default_browser`, `timeout_ms`, `max_chars`,
-`batch_concurrency`, `blocked_domains`, `verbose`) for per-user overrides.
+`batch_concurrency`, `blocked_domains`, `verbose`, `cache_enabled`) for
+per-user overrides.
 
 ---
 
@@ -62,7 +69,8 @@ smart_fetch_url(urls, ...)
   │                └─ unknown     → trafilatura fallback
   │      thin-content fallback → _try_alternate_fallback (<link rel=alternate>)
   │      _format_output / _build_raw_response  (+ metadata header)
-  └─ batch (n>1)  → semaphore(concurrency) + _RateLimiter(requests_per_second)
+  └─ batch (n>1)  → dedupe identical URLs (_normalize_url) → stub blocks
+                    → semaphore(concurrency) + _RateLimiter(requests_per_second)
                     → asyncio.gather of per-URL fetch_one() → truncation note
 ```
 
@@ -172,12 +180,45 @@ memory low. Under CPython reference counting these are immediate frees.
   returns a "Batch cancelled" note.
 - Errors are returned as formatted output (with `status_code=0` and an
   `error` field), not raised, so the LLM sees a uniform shape.
+- **HTTP error responses are cached negatively** (`4xx/5xx`, 60 s by
+  default — `CACHE.md` §D9), so an agent retrying after a 403/429 does not
+  re-hit the origin; the retry reproduces the original output (status and
+  body). Duplicate URLs inside one batch are collapsed before the fan-out.
+- **Truncation is reported**, not silent: when the content is cut, the `Size`
+  header carries the pre-cut total (`Size: 16384 of 212053 (truncated)`,
+  `ISSUES.md` #3). Its absence means the page really was that short. The
+  marker is informational only: it names no `max_chars` and no ceiling, it
+  just states the counts. Batch results dropped by `max_batch_chars` are
+  named in the warning that precedes the blocks.
+- **The output is hard-capped** (`MAX_OUTPUT_CHARS = 65535`) independently
+  of what the caller/valve asks for; the marker never recommends a retry
+  above that ceiling. `raw` and page-derived metadata obey the same
+  protections (`ISSUES.md` #4).
+- **The cap is measured on the rendered string**, not on the content:
+  `_fit()` renders, and if the header plus JSON escaping pushed the result
+  over the ceiling it trims the body and renders again (bounded: measure →
+  proportional cut → exact cut; ≤3 corrections). A content-only cut allowed
+  80 kB (tabs) or 390 kB (control characters) through for a
+  65,535-character body. The marker stays factual (`(truncated)`), so a
+  result limited by the render is not advertised as retryable. The URL is bounded
+  at `MAX_URL_CHARS = 16384`: `_fit` can only cut the body, so a header that
+  alone exceeded the ceiling would make the invariant unreachable (a 70 kB
+  redirect target returned 70.055 characters). The bound is deliberately far
+  above real usage — presigned S3/GCS/Azure URLs run 2-4 kB and a clipped URL
+  is a wrong URL — and past 16 kB no server accepts the request target (414)
+  anyway.
+- **`0` means "do not cut"** and resolves to the ceiling (`MAX_OUTPUT_CHARS`),
+  which is how the pre-v0.11.7 `max_chars = 0` ("return everything") keeps its
+  meaning. There is no way past the ceiling. "Not specified" is a different
+  thing: an omitted/blank/junk value falls through to the next layer — and an
+  unset user valve becomes `None` (inherit) rather than a concrete value,
+  while unset admin valves fall back to their own default.
 
 ---
 
 ## 5. Testing
 
-Tracked suite in `test/` (39 tests, `pytest test/`):
+Tracked suite in `test/` (133 tests, `pytest test/`):
 
 - `test_detect_content_type.py`, `test_extract_content.py` — content-type
   routing and extraction behavior (21 tests).
@@ -189,13 +230,31 @@ Tracked suite in `test/` (39 tests, `pytest test/`):
   restoration.
 - `test_curl_sessions.py` — API guard (no `__del__`) + real session
   lifecycle (open after fetch, closed by `_aclose()`, reused across calls).
+- `test_sources.py` — citation-source shape and content.
+- `test_cache.py` — the on-disk cache: key derivation, file primitives,
+  wiring, the negative-cache TTL (`CACHE.md` §D9) and the end-to-end
+  "agent retry hits the cache" case.
+- `test_batch_dedup.py` — duplicate URLs in one batch: single fetch, stub
+  blocks, no duplicate citation, `[i/N]` labels preserved.
+- `test_truncation.py` — the `Size` marker in text/JSON output, its absence
+  when nothing was cut, the strip-then-measure-then-cut order, all three
+  truncation sites, the named omissions of the batch cap, the hard ceiling,
+  the rendered-string cap (`_fit` on text/json/raw, the informational marker
+  with no `max_chars` hint, the URL clip) and the character valves (text-box schema,
+  string/blank coercion, what `0` means).
+
+Run them with the repo virtualenv (`.venv/bin/python -m pytest
+<tool>/test`). Tests that drive `async def` functions directly need
+`pytest-asyncio`; the suites above use `asyncio.run()` instead and run in a
+plain environment.
 
 Historical analysis of the pool-management fixes (hypotheses H1–H6 and the
 implementation plan) is preserved in `dist/owx-tests/{RESULTS,ACTION_PLAN}.md`.
 
 ## 6. Related documents
 
-- **`CACHE.md`** — the on-disk fetch cache (v0.11.0): design decisions
+- **`CACHE.md`** — the on-disk fetch cache (v0.11.0, extended in v0.11.5
+  with the negative cache and batch dedupe — §D9): design decisions
   (freshness vs retention clocks, key derivation, sweep) and the
   implementation plan. The cache lives outside this pool contract: it is
   plain disk I/O offloaded to the default executor, deliberately not routed

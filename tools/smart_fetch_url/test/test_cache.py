@@ -704,8 +704,19 @@ def test_debug_logging_write_skip_reasons(caplog):
             ccr, original = _patch_curl(session_cls)
             try:
                 tools = Tools()
+                # Negative caching disabled → the error response is skipped.
+                cfg_off = sf._CacheConfig(
+                    freshness_seconds=300.0, root=_tmp_root(), debug=True,
+                    negative_freshness_seconds=0.0,
+                )
+                await tools._fetch_with_fingerprint(
+                    "https://example.com/404", "firefox", 5000,
+                    format="markdown", cache_cfg=cfg_off,
+                )
+                # Negative caching on → written as a short-TTL entry.
                 cfg_on = sf._CacheConfig(
-                    freshness_seconds=300.0, root=_tmp_root(), debug=True
+                    freshness_seconds=300.0, root=_tmp_root(), debug=True,
+                    negative_freshness_seconds=60.0,
                 )
                 await tools._fetch_with_fingerprint(
                     "https://example.com/404", "firefox", 5000,
@@ -722,8 +733,218 @@ def test_debug_logging_write_skip_reasons(caplog):
         asyncio.run(scenario())
     lines = [r.getMessage() for r in caplog.records]
     assert any(
-        "write-skip reason=http_404 example.com/404" in l for l in lines
+        "write-skip reason=negative-disabled example.com/404" in l for l in lines
     )
+    assert any("write-negative http_404 example.com/404" in l for l in lines)
+
+
+# ── negative cache (CACHE.md §D9) ──────────────────────────────────────
+
+
+def test_negative_cache_defaults():
+    assert sf.DEFAULT_NEGATIVE_CACHE_SEC == 60
+    assert Tools.Valves().negative_cache_seconds == 60
+    # A _CacheConfig built without the field keeps the old behaviour.
+    assert sf._CacheConfig(freshness_seconds=300.0, root=Path("/tmp/x")).negative_freshness_seconds == 0.0
+
+
+def test_negative_entry_cached_and_served_without_refetch():
+    """The agent's retry after a 403/404/429 must not hit the origin again."""
+    async def scenario():
+        ccr, original = _patch_curl(_Resp404Session)
+        root = _tmp_root()
+        try:
+            tools = Tools()
+            cfg = sf._CacheConfig(
+                freshness_seconds=300.0, root=root, negative_freshness_seconds=60.0
+            )
+            try:
+                r1 = await tools._fetch_with_fingerprint(
+                    "https://example.com/404", "firefox", 5000,
+                    format="markdown", cache_cfg=cfg,
+                )
+                await sf._drain_pending_writes()
+                assert _CountingSession.calls == 1
+
+                key = sf._cache_key("https://example.com/404", "firefox", "markdown")
+                entry = await asyncio.to_thread(
+                    sf._read_entry, sf._entry_path(root, key)
+                )
+                assert entry is not None
+                assert entry["negative"] is True
+                assert entry["status_code"] == 404
+
+                r2 = await tools._fetch_with_fingerprint(
+                    "https://example.com/404", "firefox", 5000,
+                    format="markdown", cache_cfg=cfg,
+                )
+                assert _CountingSession.calls == 1, "negative hit must not refetch"
+                assert r2.status_code == 404
+                assert r2.raw_html == r1.raw_html
+                assert r2.raw_bytes is None
+            finally:
+                await tools._aclose()
+        finally:
+            import curl_cffi.requests as ccr
+
+            ccr.AsyncSession = original
+
+    asyncio.run(scenario())
+
+
+def test_negative_cache_disabled_fetches_every_time():
+    async def scenario():
+        ccr, original = _patch_curl(_Resp404Session)
+        try:
+            tools = Tools()
+            cfg = sf._CacheConfig(
+                freshness_seconds=300.0, root=_tmp_root(), negative_freshness_seconds=0.0
+            )
+            try:
+                for _ in range(2):
+                    await tools._fetch_with_fingerprint(
+                        "https://example.com/404", "firefox", 5000,
+                        format="markdown", cache_cfg=cfg,
+                    )
+                    await sf._drain_pending_writes()
+                assert _CountingSession.calls == 2
+            finally:
+                await tools._aclose()
+        finally:
+            import curl_cffi.requests as ccr
+
+            ccr.AsyncSession = original
+
+    asyncio.run(scenario())
+
+
+def test_negative_entry_expires_before_positive_entry():
+    """Same age, different TTL: 90 s is stale for a negative entry (60 s)
+    and still fresh for a positive one (300 s)."""
+    async def scenario():
+        root = _tmp_root()
+        key = "n" * 64
+        created = sf._cache_now() - 90
+        await sf._cache_store(key, root, {
+            "createdAt": created, "raw_html": "", "status_code": 403,
+            "negative": True,
+        })
+        entry, existed = await sf._cache_lookup(key, root, 300.0, 60.0)
+        assert entry is None and existed is True
+
+        await sf._cache_store(key, root, {
+            "createdAt": created, "raw_html": "body", "status_code": 200,
+        })
+        entry, existed = await sf._cache_lookup(key, root, 300.0, 60.0)
+        assert entry is not None and existed is True
+
+        # negative_freshness=0 → a fresh negative entry is never served
+        await sf._cache_store(key, root, {
+            "createdAt": sf._cache_now(), "raw_html": "", "status_code": 429,
+            "negative": True,
+        })
+        entry, _ = await sf._cache_lookup(key, root, 300.0, 0.0)
+        assert entry is None
+
+    asyncio.run(scenario())
+
+
+def test_negative_document_and_redirect_not_cached():
+    """A 404 served as a PDF cannot be replayed (a hit has no raw_bytes);
+    a surviving 3xx says nothing about the resource."""
+    async def scenario():
+        root = _tmp_root()
+        cfg = sf._CacheConfig(
+            freshness_seconds=300.0, root=root, negative_freshness_seconds=60.0
+        )
+        sf._cache_store_result(
+            cfg, "https://example.com/x.pdf", "firefox", "markdown",
+            sf.FetchResult(
+                raw_html="", final_url="https://example.com/x.pdf",
+                status_code=404, content_type="application/pdf",
+                resp_headers={}, raw_bytes=b"%PDF-1.4",
+            ),
+        )
+        sf._cache_store_result(
+            cfg, "https://example.com/redir", "firefox", "markdown",
+            sf.FetchResult(
+                raw_html="<html>moved</html>",
+                final_url="https://example.com/redir",
+                status_code=302, content_type="text/html",
+                resp_headers={}, raw_bytes=None,
+            ),
+        )
+        await sf._drain_pending_writes()
+        assert sf._list_entries(root) == []
+
+    asyncio.run(scenario())
+
+
+def test_negative_entry_overwritten_by_success():
+    """Same key/file: a later 200 replaces the failure and drops the flag."""
+    async def scenario():
+        root = _tmp_root()
+        cfg = sf._CacheConfig(
+            freshness_seconds=300.0, root=root, negative_freshness_seconds=60.0
+        )
+        url = "https://example.com/flaky"
+
+        sf._cache_store_result(
+            cfg, url, "firefox", "markdown",
+            sf.FetchResult(raw_html="blocked", final_url=url, status_code=403,
+                           content_type="text/html", resp_headers={}, raw_bytes=None),
+        )
+        await sf._drain_pending_writes()
+        key = sf._cache_key(url, "firefox", "markdown")
+        entry = await asyncio.to_thread(sf._read_entry, sf._entry_path(root, key))
+        assert entry.get("negative") is True
+
+        sf._cache_store_result(
+            cfg, url, "firefox", "markdown",
+            sf.FetchResult(raw_html="real content", final_url=url, status_code=200,
+                           content_type="text/html", resp_headers={}, raw_bytes=None),
+        )
+        await sf._drain_pending_writes()
+        assert len(sf._list_entries(root)) == 1, "one key, overwritten in place"
+        entry = await asyncio.to_thread(sf._read_entry, sf._entry_path(root, key))
+        assert "negative" not in entry
+        assert entry["raw_html"] == "real content"
+
+    asyncio.run(scenario())
+
+
+def test_negative_cache_end_to_end_agent_retry_hits_cache():
+    """Full entry point: two identical calls on a 404 → one network call."""
+    """Full entry point: two identical calls on a 404 → one network call."""
+    async def scenario():
+        ccr, original = _patch_curl(_Resp404Session)
+        real_root = sf._cache_root
+        root = _tmp_root()
+        sf._cache_root = lambda tool_id=None: root
+        try:
+            tools = Tools()
+            try:
+                out1 = await tools.smart_fetch_url(
+                    ["https://example.com/404"], format="markdown"
+                )
+                await sf._drain_pending_writes()
+                out2 = await tools.smart_fetch_url(
+                    ["https://example.com/404"], format="markdown"
+                )
+                await sf._drain_pending_writes()
+                assert _CountingSession.calls == 1, "retry must be served from cache"
+                assert "HTTP 404" in out1 and "HTTP 404" in out2
+                assert len(sf._list_entries(root)) == 1
+            finally:
+                await tools._aclose()
+                await sf._cache_sweep_stop()
+        finally:
+            import curl_cffi.requests as ccr
+
+            ccr.AsyncSession = original
+            sf._cache_root = real_root
+
+    asyncio.run(scenario())
 
 
 def test_regression_short_page_markdown_keeps_content():
@@ -755,3 +976,15 @@ def test_regression_short_page_markdown_keeps_content():
             ccr.AsyncSession = original
 
     asyncio.run(scenario())
+
+
+def test_empty_body_extraction_short_circuits():
+    """A 4xx with an empty body (or its negative-cache replay) must return an
+    empty result without waking the parsers (they log ERROR on empty HTML)."""
+    tools = Tools()
+    res = asyncio.run(
+        tools._extract_content("", "https://example.com/403", "markdown")
+    )
+    assert res["content"] == ""
+    assert res["word_count"] == 0
+    assert res["site"] == "example.com"

@@ -6,6 +6,8 @@ Known bugs and open problems, tracked per component (monorepo convention).
 |---|-----------|----------|--------|--------|
 | 1 | `tools/smart_fetch_url` | Medium | Closed (v0.11.1) | 2026-09-02 |
 | 2 | `tools/smart_fetch_url` | Medium | Closed (v0.11.2) | 2026-09-03 |
+| 3 | `tools/smart_fetch_url` | Medium | Closed (v0.11.6) | 2026-09-10 |
+| 4 | `tools/smart_fetch_url` | High | Closed (v0.11.7) | 2026-12-10 |
 
 ---
 
@@ -132,3 +134,217 @@ the core's native `fetch_url`).
 
 Fill `document` with the fetched content (first ~500 chars, `...` suffix)
 and skip emitting sources when there is nothing readable to cite.
+
+---
+
+## Issue 3 — Truncation is invisible: `Size` reports the post-`max_chars` length
+
+**Component:** `tools/smart_fetch_url` (all versions up to `v0.11.5`)
+**Severity:** Medium — wasted agent turns; the retry loop the fetch cache was
+built for is partly self-inflicted
+**Status:** Closed — fixed in v0.11.6
+
+### Symptom
+
+The agent fetches a page, sees a small `Size`, and re-requests the same URL
+with a larger `max_chars`. Often the second call returns exactly the same
+content, because the page was genuinely short (paywall stub, JS-only shell)
+and the cap was never the limit. The reverse also happens: a result truncated
+at the cap looks identical to a short page, so the agent does not know that
+asking for more would help.
+
+### Root cause
+
+`_format_output` computes the header from `content` **after** `_execute_fetch`
+truncated it (`Content = extracted["content"][:max_chars]`, then
+`fields["Size"] = str(len(content))`). The pre-truncation length is never
+carried into the output, and nothing in the metadata block says
+"truncated".
+
+### Suggested fix
+
+Report both lengths when they differ, e.g.
+
+```
+> Size: 16384 of 212053 (truncated — raise max_chars to see more)
+```
+
+Implementation: pass the pre-truncation length through `_format_output`
+(a `total_chars: Optional[int] = None` parameter, or a field in the
+extraction dict) and add the marker only when `total_chars > len(content)`.
+Same treatment for the batch path (`max_batch_chars` drops whole results
+today, which the agent also cannot see).
+
+### Resolution (v0.11.6)
+
+- `total_chars` is threaded from the three truncation sites in
+  `_execute_fetch` (documents / `skimmd` / text) through the new
+  `_prepare_content()` helper into `_format_output(total_chars=...)`.
+- `_prepare_content()` **strips `data:` URIs before measuring and before
+  cutting**, so the total and the returned length are both measured on text
+  the model can actually use — otherwise a page with inline base64 would
+  report a "total" the model can never receive.
+- `Size` is now always computed after the strip (it previously counted
+  base64 bytes on pages with inline images).
+- The marker is `Size: <returned> of <total> (truncated — re-call with
+  max_chars=<total> for the full text)`; absent when nothing was cut, so
+  its absence is a positive signal too.
+- Batch: the `max_batch_chars` warning now **names the omitted URLs** instead
+  of only counting them, and each kept result carries its own per-result
+  marker.
+- `raw` is never truncated; no marker there. (Superseded by Issue 4 —
+  `raw` now obeys the same hard output cap.)
+- Tests: `test/test_truncation.py` (12).
+
+---
+
+## Issue 4 — A large page can flood the model context window
+
+**Component:** `tools/smart_fetch_url` (all versions up to and including
+`v0.11.6`)
+**Severity:** High — unexpected token usage/cost; can exceed the model's
+context limit and make the conversation unusable
+**Status:** Closed — fixed in v0.11.7
+
+### Symptom
+
+Occasionally a single fetch returns hundreds of thousands of characters
+instead of the expected ~16 KB. This is most visible on the trafilatura
+path (`format="markdown"`, `html` or `txt`), which can extract a very large
+article/comment tree from a single page, but it is not limited to it.
+
+### Root cause
+
+Three unbounded paths existed around the otherwise correct truncation:
+
+1. **`max_chars` had no upper bound.** It is a method argument, so the
+   model can pass any value. It is also present in `UserValves`/`Valves`,
+   so a large configured value had the same effect. The extraction was
+   truncated to *whatever the caller asked for*, not to a hard ceiling.
+2. **The truncation marker recommended the full size.** When the total was
+   `212053`, the header said `re-call with max_chars=212053`; an agent
+   following that hint pulled the entire page into context on the retry.
+3. **`raw` bypassed `max_chars` completely.** It returned the full server
+   response with no cap at all — a debug format that was also a direct
+   context bomb.
+
+Page-derived metadata (`<title>`, `<meta>`, trafilatura `Document` fields)
+was copied verbatim into the header and could be arbitrarily long too.
+
+### Resolution (v0.11.7)
+
+- New hard ceiling `MAX_OUTPUT_CHARS = 65_535`, enforced in
+  `_clamp_max_chars()` and again in `_prepare_content()` / `_format_output()`.
+  The method argument, UserValve and Valve can **lower** it but never raise
+  it. `max_batch_chars` is clamped the same way.
+- The admin `max_chars` / `max_batch_chars` valves and the user `max_chars`
+  valve are declared with Pydantic `ge`/`le` and exposed as plain text boxes
+  in Open WebUI. The first attempt (v0.11.7) used
+  `json_schema_extra={"input": {"type": "range", "step": 1024}}`, which made
+  the default (16,384) and the ceiling (65,535) off-grid values: the number
+  input went `stepMismatch` and the valves form refused to submit, so v0.11.8
+  dropped the `input` spec (Valves.svelte then renders its text-box branch).
+  A `mode="before"` validator
+  clamps stored/API values above the ceiling (keeping a pre-existing 1 MB
+  configuration loadable instead of rejecting it) and turns a blank user-valve
+  box into `None` ("inherit"); the runtime clamp stays as the final net.
+- `raw` now honours the same cap and truncation marker as every other
+  format (it remains unprocessed — only its size is bounded).
+- The marker never advertises an impossible retry: if the page exceeds the
+  hard ceiling it says `hard limit 65,535 chars` (or offers at most
+  `max_chars=65535`) instead of `max_chars=<total>`.
+- Title/author/site/language/published are clipped to
+  `MAX_METADATA_FIELD_CHARS = 500` characters *including* the trailing `…`
+  (v0.11.7 emitted 501).
+- Tests: `test/test_truncation.py::test_prepare_content_enforces_hard_ceiling`,
+  `test_raw_path_is_bounded_by_max_chars`,
+  `test_model_cannot_raise_the_hard_output_ceiling`,
+  `test_format_output_is_a_final_safety_net`,
+  `test_marker_never_recommends_more_than_the_hard_ceiling`,
+  `test_metadata_fields_are_bounded`,
+  `test_character_valves_render_as_text_boxes`,
+  `test_text_box_values_are_coerced` and
+  `test_valve_models_clamp_values_above_the_hard_ceiling`.
+
+### Follow-up (v0.11.8)
+
+Shipping v0.11.7 exposed that the range control itself was unusable (see the
+valve bullet above) and that the metadata clip overshot by one character;
+both are fixed in v0.11.8. The valve is now a text box and
+`_clip_metadata()` reserves the ellipsis inside `MAX_METADATA_FIELD_CHARS`.
+
+### Follow-up (v0.11.9 / v0.11.10) — what `0` means
+
+v0.11.7 silently mapped `0` to the field default, so a stored
+`UserValves.max_chars = 0` became a concrete 16,384 that could **undercut a
+higher admin value**: asking for "no limit" returned less than asking for
+nothing. Two rounds settled it:
+
+- v0.11.9 first made `0` mean "not specified" at every layer (argument ->
+  next layer, user valve -> `None`/inherit, admin valve -> its default).
+- v0.11.10 reverses that half: **`0` and negative mean "do not cut" and
+  resolve to the ceiling** (`MAX_OUTPUT_CHARS`), while `None`/blank/junk mean
+  "not specified" and fall through to the next layer. That keeps
+  `max_chars = 0` meaning what it used to, bounded by the hard limit that did
+  not exist back then; a blank box stays "inherit" on the user valve rather
+  than becoming the ceiling by omission.
+
+  Note the consequence: `0` on the model argument lifts the cap above the
+  configured valve, which is exactly what `max_chars=65535` already did — no
+  new reach, just a shorter spelling of it.
+
+The model-facing docstring and the README state both halves of the rule.
+Tests: `test_zero_means_the_ceiling`, `test_zero_argument_asks_for_the_ceiling`.
+
+### Follow-up (v0.11.11) — the cap was on the content, not the output
+
+`_format_output()` cut the *content* and then rendered, so the header (+56..71)
+and JSON escaping (`\t` -> 2, `"` -> 2, `\x01` -> 6) could push the returned
+string well past `MAX_OUTPUT_CHARS`: measured 80,109 characters for a
+40,000-character body (which did not even get a marker, `Size: 40000`), 98,410
+for newline-heavy text and 393,319 for control characters.
+
+`_fit()` now enforces the ceiling on the **rendered string**: render, and while
+it is over, trim the body and render again (proportional cut, then the exact
+excess, ≤3 corrections; each pass is ~0,4 ms and works on smaller content, so
+it does not raise the memory peak set by the first render). Three costs are
+accepted and documented:
+
+- in `json`, the delivered content can be smaller than `max_chars` — escaping
+  is what the context actually pays for;
+- the marker gained a third wording that named no `max_chars`, because no
+  retry could return more (v0.11.12 dropped the wording entirely: see below);
+- `URL` is bounded at `MAX_URL_CHARS = 16384` (it was emitted verbatim, so a
+  header could reach 70 kB and `_fit` had nothing left to cut — the invariant
+  needs a bounded header). The bound only catches garbage: realistic URLs,
+  presigned ones included, are emitted intact. A first pass used 2048, which
+  would have corrupted signed links — the signature lives in the query
+  string, so a clipped URL cannot be re-fetched or cited.
+
+Tests: `test_text_output_never_exceeds_the_cap`,
+`test_json_output_never_exceeds_the_cap`,
+`test_json_escaping_is_caught_below_the_ceiling`,
+`test_raw_output_never_exceeds_the_cap`,
+`test_long_url_is_clipped`,
+`test_realistic_signed_url_is_not_clipped`,
+`test_header_alone_cannot_break_the_ceiling`, `test_fit_is_bounded_and_exact`.
+
+### Follow-up (v0.11.12) — the marker is informational only
+
+Every version of the hint carried an opinion about how much context to spend:
+v0.11.6 printed `re-call with max_chars=<total>` (an invitation to pull the
+whole page), v0.11.7 clamped it to `hard limit 65,535 chars`, v0.11.11 printed
+`a larger max_chars cannot return more`. All three are the tool telling the
+agent what it is allowed to ask for, and each was wrong in at least one
+direction.
+
+`Size` now reports two facts and nothing else:
+
+    > Size: 16384 of 212053 (truncated)
+
+The counts say the response was cut and how much was there; deciding whether
+that is worth another call is the caller's business. Tests:
+`test_marker_never_names_a_max_chars_or_the_ceiling`.
+
+Side benefit: the `output_limited` flag threaded through
+`_fit(render, body, ...)` is gone, since it existed only to pick a wording.

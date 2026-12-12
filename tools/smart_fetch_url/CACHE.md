@@ -25,7 +25,12 @@ to `timeout_ms` (default 15 s) per URL.
 requests the *same* URL again shortly after, for two reasons:
 
 1. **Content truncated by length** — the result was cut off by `max_chars`
-   and the agent re-requests the same URL with a larger limit.
+   and the agent re-requests the same URL with a larger limit. (Since
+   v0.11.6 the output says so: `Size: <returned> of <total> (truncated — …)`,
+   so this retry is informed rather than blind — `ISSUES.md` #3. Since
+   v0.11.7 the per-result ceiling is hard-capped at 65,535 chars, so a
+   retry cannot pull an arbitrarily large page into the context window —
+   `ISSUES.md` #4.)
 2. **Inadequate format** — the agent sees the returned format does not suit
    it and requests another.
 
@@ -72,15 +77,19 @@ Decisions below rest on facts verified from the Open WebUI source
 
 - **Not** a permanent content cache serving stale data — freshness is bounded.
 - **Not** a replacement for gateway-level *semantic caching*.
-- **Not** cross-request coordination: no single-flight, no per-key locking,
-  no deduplication of concurrent fetches. Two simultaneous requests for the
-  same URL may both fetch — acceptable.
+- **Not** cross-request coordination: no single-flight, no per-key locking.
+  Two simultaneous requests for the same URL may both fetch — acceptable.
+  (Within *one* batch call, identical URLs are collapsed before the fan-out
+  — §D9 — but that is input deduplication, not a lock.)
 - **Not** a multi-user-isolated cache: no user/session in the key; only
   public web content is stored.
 - **Only plain-text content is cached.** Binary (PDF, DOCX, images, video,
   fonts) is never written to disk. No `raw_bytes` sidecar in this phase.
-- **Errors are never cached.** Non-2xx, timeouts, exceptions and empty bodies
-  always go through the network path.
+- **Failures are remembered only briefly** (§D9): a `4xx/5xx` is served from
+  disk for `negative_cache_seconds` (default 60 s) to absorb the agent's
+  immediate retry, never longer. Timeouts and exceptions are not cached at
+  all — there is no response to remember. Empty positive bodies are not
+  cached either.
 
 ## 4. Design decisions
 
@@ -137,6 +146,14 @@ A cache entry has two independent clocks:
 
 Separating the two is what keeps a heavily-used entry alive past its
 freshness window: staleness and deletion are independent decisions.
+
+**A third clock?** No. *Negative* entries (4xx/5xx — §D9) get a much
+shorter freshness budget (`negative_cache_seconds`, default **60 s**) because
+they mean "remember this failure just long enough to absorb the agent's
+immediate retry". Retention is unchanged: a negative entry is still a
+normal entry on disk. The short TTL is selected at read time by the
+`negative: true` flag in the payload, so raising/lowering the valve also
+re-evaluates entries already written.
 
 **Implementation note (deviation from the draft):** `lastAccessed` is the
 **file mtime**, refreshed on hits with `os.utime()` — which updates mtime
@@ -209,10 +226,14 @@ Each file is one JSON document:
 
 - `lastAccessed` is **not** stored — it is the file mtime (D3).
 - `raw_bytes` is never stored (text-only scope, D6).
+- `negative` is present (`true`) **only** on negative entries (§D9). It
+  selects the short TTL at read time; it is not a baked-in expiry, so an
+  admin valve change applies to entries already on disk. A later successful
+  fetch overwrites the same key, which removes the flag.
 
 ### D6. What may be cached (the write rule)
 
-An entry is written only when **all** hold:
+A **positive** entry is written only when **all** hold:
 
 1. HTTP status `200–299` (curl_cffi does not raise on 4xx/5xx, so this must
    be checked explicitly against `FetchResult.status_code`),
@@ -222,11 +243,21 @@ An entry is written only when **all** hold:
 3. `len(raw_html) <= CACHE_MAX_RAW_HTML_BYTES` (constant, **2 MiB**) — caps
    both disk footprint and the RAM materialised per hit.
 
+A **negative** entry (`400–599`) follows §D9 instead: it is written when
+negative caching is enabled (`negative_cache_seconds > 0`), the response is
+not an extractable document, and it respects the same 2 MiB cap. Its text
+body may be empty (a 429 with no body is still a fact worth remembering).
+Statuses outside `2xx`/`4xx`/`5xx` (a surviving 3xx) are never written: they
+say nothing about the resource.
+
 **Why text-only is load-bearing:** a cache hit reconstructs a `FetchResult`
 with `raw_bytes=None`. If binary were ever cached, `_execute_fetch`'s
 document path would receive `raw_bytes=None` and report "no response body
 available". Because binary never hits the cache, every hit is text and the
-`raw_bytes=None` reconstruction is always safe.
+`raw_bytes=None` reconstruction is always safe. This is also why negative
+responses with an extractable Content-Type (a 404 served as
+`application/pdf`) are not cached: the hit would feed `raw_bytes=None` to the
+PDF parser.
 
 ### D7. Non-blocking, best-effort I/O
 
@@ -277,6 +308,50 @@ valves (§8). Content edits replace the module and reset the singleton — the
 old task (if still running) may overlap briefly; it is idempotent, so this is
 benign.
 
+### D9. Negative cache (4xx/5xx) and batch dedupe
+
+The fetch cache above is a *content* cache: it answers "what did this URL
+return?". Two request-amplification paths bypassed it:
+
+1. **Errors are never stored.** A page answering 403/429 (anti-bot
+   challenge, rate limit) is refetched on every agent retry. This is the
+   worst case to amplify: the retry confirms the block and can extend it.
+2. **Batch writes are fire-and-forget** (D7), so the same URL twice in one
+   batch always misses on the second slot — two upstream requests for one
+   resource.
+
+**Negative cache.** A non-2xx text response is written as a normal entry
+with `negative: true` and served from disk for `negative_cache_seconds`
+(default **60 s**; `0` disables it). Design choices:
+
+- *Same key, same file.* A later success overwrites the negative entry (the
+  flag disappears with it); a later failure overwrites a positive one. No
+  separate directory, no second lookup, no cache-invalidation logic.
+- *Short TTL, config-driven, not baked in.* The flag selects the TTL at read
+  time, so an admin changing the valve takes effect on entries already on
+  disk. 60 s is "long enough to cover an agent's retry turn, short enough not
+  to hide a recovered origin".
+- *Body kept when there is one.* The retry must return the **same** answer
+  (same status, same body) as the first call — a body-less negative hit would
+  change the output and invite yet another retry. Empty bodies are allowed
+  and reproduce exactly.
+- *Not cached:* 3xx, and negative responses with an extractable Content-Type
+  (a 404 served as a PDF/DOCX — the parser needs `raw_bytes`, absent on a
+  hit; D6).
+- *httpx fallback never produces a negative entry:* it calls
+  `raise_for_status()`, so a 4xx raises instead of returning a
+  `FetchResult`. Accepted: the fallback only runs when curl_cffi is missing,
+  which is not the production configuration.
+
+**Batch dedupe.** Within one `smart_fetch_url` call, URLs are deduped on
+`_normalize_url` (scheme/host case, default port, fragment — the same
+normalisation as the cache key, D4) *before* the semaphore: the first
+occurrence fetches, later ones return a stub block
+(`Status: Duplicate of [1/N] …`) that keeps the `[i/N]` labelling intact and
+emits **no** citation. Distinct query strings stay distinct (they are
+different resources). This is deliberately *not* a general single-flight:
+cross-call concurrency still duplicates work (A5).
+
 ## 5. Impact on the current flow
 
 The cache is inserted at the single point where the network fetch happens:
@@ -322,7 +397,8 @@ Admin `Valves` (new):
 | `cache_freshness_seconds` | `300` | How long cached content is trusted before refetching. `0` or less disables the cache (semantically: "don't trust the cache"). |
 | `cache_retention_seconds` | `3600` | Delete entries unused for this long (enforced by the sweep). |
 | `cache_max_entries` | `100` | Max entries on disk; LRU eviction beyond this. |
-| `debug_logging` | `false` | Log fetch-cache decisions (hit / stale / miss / write-skip) at info level. Off by default — the cache itself only logs at warning and above. |
+| `negative_cache_seconds` | `60` | How long a 4xx/5xx response is served from disk (negative cache, D9). `0` disables it. |
+| `debug_logging` | `false` | Log fetch-cache decisions (hit / hit-negative / stale / miss / write-skip / write-negative) at info level. Off by default — the cache itself only logs at warning and above. |
 
 `UserValves` (new, per-user override from the chat session):
 
@@ -421,8 +497,16 @@ offline, using the existing fakes (`FakeAsyncSession`) and passing a
   session records call count); stale entry triggers exactly one refetch and
   rewrites `createdAt`; miss fetches and (after awaiting the pending-write
   set) persists.
-- **Write rule:** binary content-type and 4xx/5xx and empty body and
+- **Write rule:** binary content-type and empty body and
   oversized `raw_html` are never written; `raw_bytes` never stored.
+- **Negative cache (D9):** a 404 is written with `negative: true` and the
+  retry performs no network call; `negative_cache_seconds = 0` disables it;
+  a 90 s-old entry is stale for negative (60 s) and fresh for positive
+  (300 s); a 3xx and a negative *document* response are never written;
+  a later 200 overwrites the negative entry.
+- **Batch dedupe (D9):** `[a, a]` and `[a, A#frag]` fetch once and emit one
+  stub per extra slot; `[?page=1, ?page=2]` fetch twice; duplicates emit no
+  citation; a third copy points at the first slot.
 - **Corruption:** invalid JSON on disk ⇒ deleted and treated as miss.
 - **Lifecycle:** mtime touch throttling; sweep evicts by retention; LRU cap
   eviction (oldest mtime first); `.tmp` orphan cleanup; stale-but-accessed
@@ -460,8 +544,13 @@ directly (below the cache) or `_fetch_with_fingerprint` with an isolated
   responsive and correct; duplicate fetches are acceptable; no corruption.
 - **A6 — Binary exclusion:** a PDF/DOCX/image URL is never written to disk
   and always triggers a fresh fetch.
-- **A7 — Error exclusion:** a failing URL (404/timeout) is never written and
-  is fetched again on the next request.
+- **A7 — Error handling:** a negative entry (`4xx/5xx`) is served from disk
+  for at most `negative_cache_seconds` and then refetched; with the valve at
+  `0` it is refetched immediately. A timeout is never cached (no response to
+  remember). The output of a negative hit is identical to the original
+  answer (status + body).
+- **A10 — Batch dedupe:** `smart_fetch_url([u, u])` performs one upstream
+  request, keeps two labeled blocks, and emits one citation.
 - **A8 — Degradation:** with admin `cache_enabled=false` or the user's
   toggle off (or cache I/O failing), behaviour is identical to today.
 - **A9 — Non-blocking:** with a large cache directory or slow disk, the event
@@ -493,6 +582,7 @@ directly (below the cache) or `_fetch_with_fingerprint` with an isolated
 | 8 | Disable only via `cache_freshness_seconds = 0` (admin-only) | Requirement review: per-user on/off. Admin `cache_enabled` master switch (`bool`) + plain per-user toggle `cache_enabled: bool` (default `true` = follow the system) — freshness is now a pure duration (§6) |
 | 9 | Proxy in the key material | Review: proxy dropped from the key — admin-only and effectively constant per deployment; a runtime valve change is assumed not to alter content within the freshness window. Browser stays (also a UserValve) (D4) |
 | 10 | Location via `$TMPDIR` default + env override | Cache dir auto-calculated from Open WebUI's per-tool dir (`CACHE_DIR/tools/<tool_id>/fetch_cache`); no tool-specific env override — tests inject their directory through the path-based primitives (D2) |
+| 11 | Errors never cached ("A7 — error exclusion") | Requirement review (v0.11.5): an agent that sees an empty/short answer retries; on a 403/429 that turns into a request storm against a site that is already refusing us. Negative caching with a 60 s TTL, plus batch dedupe (D9) |
 
 ## References
 

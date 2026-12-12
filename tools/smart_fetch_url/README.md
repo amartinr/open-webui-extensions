@@ -14,6 +14,8 @@ A Python port of [pi-smart-fetch](https://pi.dev/packages/pi-smart-fetch) by [Th
 - **Single + batch** — one interface: pass a list with one URL or many; batch uses bounded concurrency
 - **Multiple output formats** - markdown, html, text, json, raw, skimmd
 - **Fetch cache** - repeated fetches of the same URL are served from an ephemeral on-disk cache (see README "Fetch Cache" and CACHE.md)
+- **Negative cache + batch dedupe** - failed responses are remembered for a short window and identical URLs in a batch are fetched once, so the agent's retry loop cannot turn into a request storm
+- **Truncation marker + hard ceiling** - when the content is cut, the header reports how many characters were delivered and how many there were in total, so the agent knows the response was truncated; no call can return more than 65,535 characters
 - **UserValves** - per-user overrides for all config settings (max_chars, timeout, browser, concurrency) from the chat session, plus the `cache_enabled` fetch-cache toggle
 
 ## Requirements
@@ -39,7 +41,11 @@ smart_fetch_url(urls, format="skimmd", max_chars=None, include_replies=False)
 - ``format`` — ``skimmd`` (default), ``markdown``, ``html``, ``txt``,
   ``json`` or ``raw``.
 - ``max_chars`` — per-result output cap; falls back to the ``max_chars``
-  valve when omitted.
+  valve when omitted. It can lower the hard output ceiling (65,535
+  characters) but never raise it. ``0`` (or a negative value) means "do not
+  cut": it resolves to the ceiling, so the call returns at most 65,535
+  characters — there is no way past that limit, and leaving the argument out
+  is what asks for the configured cap.
 - ``include_replies`` — include comments/replies when the extractor
   supports them.
 - ``__event_emitter__`` / ``__user__`` / ``__id__`` — injected by the
@@ -57,6 +63,12 @@ Pass a single-element list for a single fetch, or multiple URLs for
 concurrent batch fetching — batches are truncated at 10 URLs (with a
 warning note), fetched with at most ``batch_concurrency`` in flight.
 
+**Duplicate URLs in a batch are fetched once.** Every later occurrence
+returns a `Status: Duplicate of [1/N]` stub pointing at the slot that
+fetched it (the `[i/N]` labels stay aligned with the input order) and emits
+no citation. A cache write is fire-and-forget, so without this a duplicate
+would always miss the cache and hit the network.
+
 ## Fetch Cache
 
 Repeated fetches of the **same URL within a short window** are served from
@@ -66,8 +78,8 @@ hammering the upstream site.
 
 - **What is cached:** the fetched text body (`raw_html`), at the raw level —
   every format, metadata and re-truncation are regenerated from it per
-  request. Binary responses (PDF/DOCX/images/…) and errors (non-2xx) are
-  never cached.
+  request. Binary responses (PDF/DOCX/images/…) are never cached. Errors
+  (non-2xx) are cached **only** as short-lived negative entries (see below).
 - **Location:** auto-calculated from Open WebUI's own paths —
   `<DATA_DIR>/cache/tools/<tool_id>/fetch_cache` (nothing hardcoded, no env
   override).
@@ -79,9 +91,17 @@ hammering the upstream site.
 - **Per-user on/off:** the `cache_enabled` user valve turns the cache off
   for your own requests; the admin `cache_enabled` master switch turns it
   off for everyone.
+- **Negative cache (failures):** a `4xx/5xx` response is written as a
+  *negative* entry and served from disk for `negative_cache_seconds`
+  (default 60 s; `0` disables it). This absorbs the agent's reflex retry —
+  "it came back empty/short, ask again" — so a 403/429 challenge is not
+  confirmed (and extended) by a burst of retries. The retry gets the same
+  status and body as the original response; a later success overwrites the
+  entry. Not cached: 3xx, timeouts, and error responses whose body is a
+  PDF/DOCX (a hit cannot reproduce the binary parse).
 - **Logging:** silent below warning by default; the admin `debug_logging`
-  valve logs one line per cache decision (hit / stale-refetch / miss /
-  write-skip, URL-safe).
+  valve logs one line per cache decision (hit / hit-negative /
+  stale-refetch / miss / write-skip / write-negative, URL-safe).
 
 Full design and implementation plan: [CACHE.md](./CACHE.md). Known issues:
 [ISSUES.md](./ISSUES.md).
@@ -94,8 +114,66 @@ Full design and implementation plan: [CACHE.md](./CACHE.md). Known issues:
 | `markdown` | Clean text via trafilatura | Articles, blog posts |
 | `html` | Lightly cleaned HTML | When structure matters |
 | `txt` | Plain text, no formatting | Minimal token usage |
-| `json` | Structured output with metadata | Programmatic consumption |
-| `raw` | Full unprocessed server response | Debugging, passthrough |
+| `json` | Structured output with metadata (escaping counts toward the 65,535 cap) | Programmatic consumption |
+| `raw` | Full unprocessed server response (still bounded by `max_chars`) | Debugging, passthrough |
+
+### Truncation marker (`Size`)
+
+Every text result opens with a metadata block. `Size` is the number of
+characters the model actually receives (measured **after** `data:` URIs are
+stripped). When `max_chars` cut the content, the total is reported too:
+
+```
+> Status: HTTP 200 OK
+> URL: https://example.com/article
+> Size: 16384 of 212053 (truncated)
+```
+
+No marker means nothing was cut: the page really is that short.
+
+The marker is **informational**. It states that the response was truncated and
+how much of it there was; it does not suggest a `max_chars` to retry with and
+it does not name the ceiling. Which numbers are worth spending is the caller's
+decision, and every hint of that kind we shipped turned out to be either an
+invitation to flood the context (v0.11.6: `re-call with max_chars=<total>`) or
+an impossible retry (v0.11.7: `hard limit 65,535 chars`).
+
+There is an absolute ceiling of **65,535 characters** per result
+(`MAX_OUTPUT_CHARS`). The method argument, UserValve and Valve can lower it
+but never raise it — this is what stops a huge page (or the model following
+the retry hint) from flooding the context window. `raw` obeys the same cap,
+so it is unprocessed but not unbounded. Page-derived metadata fields
+(title/author/site/…) are clipped to 500 characters; the `URL` keeps its own,
+much larger bound (16,384) so presigned links survive intact — a clipped URL
+is not shorter, it is *wrong*.
+In batch output the marker is per result, and results dropped by
+`max_batch_chars` are named in the warning that precedes them.
+
+**The cap is on the returned string, not on the content.** The header and —
+for `json` — escaping (`\t` → 2 characters, a control character → 6) grow
+the result, so a content-only cut could still return 80 kB (or 390 kB) for a
+65,535-character payload. The renderer therefore measures what it produced
+and trims the body until the *output* fits:
+
+```
+> Size: 62603 of 374986 (truncated)
+```
+
+In `json` the delivered content can therefore be smaller than `max_chars`:
+escaping is what the context pays for.
+
+In Open WebUI the admin `max_chars` / `max_batch_chars` valves and the user
+`max_chars` valve render as plain **text boxes**, not sliders: a range
+control with a round `step` cannot land on both the default (16,384) and the
+ceiling (65,535), so the browser marked the field invalid and blocked the
+valves form. The bounds live in the model (Pydantic `ge`/`le`), a
+`mode="before"` validator clamps out-of-range stored/API values to the same
+bound (so a pre-existing 1 MB configuration cannot make the tool unloadable),
+and the runtime clamp remains as the final safety net. A blank box means
+"inherit the admin value" for the user valve. `0` (or negative) is a
+separate thing: it means "do not cut" and resolves to the ceiling
+(65,535) — the pre-v0.11.7 `0` behaviour, preserved as far as the hard limit
+allows. There is no "unlimited" mode.
 
 ### `skimmd` — Skimmed Markdown
 
@@ -130,7 +208,7 @@ reply). They follow the same convention as the core's native `fetch_url` tool
 
 | Field | Type | Description |
 |---|---|---|
-| `max_chars` | `int` | Maximum characters to return |
+| `max_chars` | `int` | Maximum characters to return (hard-capped at 65,535) |
 | `timeout_ms` | `int` | Request timeout in milliseconds |
 | `default_browser` | `str` | Browser fingerprint profile |
 | `batch_concurrency` | `int` | Concurrency for batch fetches |
