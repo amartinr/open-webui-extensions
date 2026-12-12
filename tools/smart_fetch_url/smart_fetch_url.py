@@ -6,7 +6,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache, failures are cached briefly, and duplicate URLs in a batch are fetched once.
 required_open_webui_version: 0.9.0
 requirements: curl_cffi>=0.7.0, selectolax~=0.4.13, justext~=3.0.2, trafilatura~=2.2.0, htmldate~=1.10.0, courlan~=1.4.0
-version: 0.12.0
+version: 0.12.1
 licence: MIT
 """
 
@@ -21,7 +21,7 @@ import time
 import weakref
 from pathlib import Path
 from typing import Any, Literal, Optional
-from urllib.parse import urlparse, urlunsplit
+from urllib.parse import urljoin, urlparse, urlunsplit
 
 from typing import NamedTuple
 
@@ -2884,7 +2884,7 @@ class _SkimmdParser(HTMLParser):
         self._in_a = False
         self._a_href = ""
         self._a_is_external = False
-        self._base_url = base_url.rstrip("/") if base_url else None
+        self._base_url = base_url
         self._strip_external = strip_external
         self._origin: str | None = None
         if strip_external and base_url:
@@ -2899,9 +2899,17 @@ class _SkimmdParser(HTMLParser):
         return parsed.hostname != self._origin
 
     def _resolve(self, url: str) -> str:
-        if self._base_url and url and url.startswith("/"):
-            return self._base_url + url
-        return url
+        # Fragments stay local, and absolute URLs (scheme:...) are already
+        # resolved. Everything else — root-relative ("/r/x"), path-relative
+        # ("r/x"), protocol-relative ("//host/x"), "?page=2" — is joined
+        # against the page URL so its own path and query never leak into the
+        # result. Concatenating the page URL with the href duplicated the page
+        # path inside every link (e.g. /r/singularity + /r/singularity).
+        if not self._base_url or not url or url.startswith("#"):
+            return url
+        if urlparse(url).scheme:
+            return url
+        return urljoin(self._base_url, url)
 
     def _emit(self, text: str) -> None:
         if text:

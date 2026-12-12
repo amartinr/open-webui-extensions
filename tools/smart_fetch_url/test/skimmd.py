@@ -24,7 +24,7 @@ Typical usage::
 
 from html.parser import HTMLParser
 import re
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 
 # ── Whitelist ────────────────────────────────────────────────────────────────
@@ -131,7 +131,7 @@ class SkimmdParser(HTMLParser):
         self._a_is_external = False
 
         # Configuration
-        self._base_url = base_url.rstrip("/") if base_url else None
+        self._base_url = base_url
         self._strip_external = strip_external
         self._origin: str | None = None
         if strip_external and base_url:
@@ -148,9 +148,17 @@ class SkimmdParser(HTMLParser):
         return parsed.hostname != self._origin
 
     def _resolve(self, url: str) -> str:
-        if self._base_url and url and url.startswith("/"):
-            return self._base_url + url
-        return url
+        # Fragments stay local, and absolute URLs (scheme:...) are already
+        # resolved. Everything else — root-relative ("/r/x"), path-relative
+        # ("r/x"), protocol-relative ("//host/x"), "?page=2" — is joined
+        # against the page URL so its own path and query never leak into the
+        # result. Concatenating the page URL with the href duplicated the page
+        # path inside every link (e.g. /r/singularity + /r/singularity).
+        if not self._base_url or not url or url.startswith("#"):
+            return url
+        if urlparse(url).scheme:
+            return url
+        return urljoin(self._base_url, url)
 
     def _emit(self, text: str) -> None:
         """Append text to the current block buffer."""
