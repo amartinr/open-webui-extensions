@@ -6,7 +6,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Fetches URLs with TLS fingerprinting to avoid blocks, returns clean content with metadata. Repeated fetches of the same URL are served from an ephemeral on-disk cache, failures are cached briefly, and duplicate URLs in a batch are fetched once.
 required_open_webui_version: 0.9.0
 requirements: curl_cffi>=0.7.0, selectolax~=0.4.13, justext~=3.0.2, trafilatura~=2.2.0, htmldate~=1.10.0, courlan~=1.4.0
-version: 0.11.10
+version: 0.11.11
 licence: MIT
 """
 
@@ -68,6 +68,20 @@ MAX_OUTPUT_CHARS = 65_535
 # Metadata comes from the fetched page (``<title>``, ``<meta>``, trafilatura
 # Document fields) and is not worth flooding the header with.
 MAX_METADATA_FIELD_CHARS = 500
+# The URL is emitted verbatim in the header and it is the resource's identity:
+# a clipped URL is not "less text", it is a *wrong* URL — the agent can no
+# longer re-fetch or cite it, and signed URLs (S3/GCS presigned, Azure SAS)
+# put the signature in the query string. Realistic URLs — signed ones
+# included — are a few kB, so the bound is set where it only catches garbage:
+# the header's other fields are clipped to 500 each (~2,8 kB worst case), so
+# this keeps the worst-case header under ~19 kB and leaves the body >= 46 kB
+# of the 65.535-character ceiling. A request target past 16 kB is already
+# rejected by essentially every server (HTTP 414).
+#
+# A bound is required for the ceiling to be enforceable at all: ``_fit`` can
+# only cut the *body*, so a header that alone exceeded the cap would leave
+# nothing to cut (a 70 kB redirect target returned 70.055 characters).
+MAX_URL_CHARS = 16_384
 
 # ── Valve descriptions (defined once for consistency) ─────────────────
 _DESC_BROWSER = "Browser fingerprint profile"
@@ -137,21 +151,18 @@ def _requested_max_chars(value: Any) -> Optional[int]:
 def _clamp_max_chars(value: Any, default: int = DEFAULT_MAX_CHARS) -> int:
     """Clamp a requested character cap into ``[1, MAX_OUTPUT_CHARS]``.
 
-    ``None`` / non-numeric / non-positive values fall back to *default*.
-    This is the internal safety net: the public chain resolves ``0``/negative
-    to the ceiling first (``_requested_max_chars``), so a non-positive value
-    reaching here means "nothing usable was supplied". The upper bound is
-    deliberately enforced here (not only at the public entry point) so
-    internal callers — alternate fallbacks, documents, ``raw`` — cannot
-    bypass the context ceiling.
+    ``None`` / non-numeric values fall back to *default*. ``0`` and negatives
+    mean "do not cut" and resolve to the ceiling, the same way
+    :func:`_requested_max_chars` resolves them at the entry point — one
+    meaning for ``0`` everywhere. The upper bound is deliberately enforced
+    here (not only at the public entry point) so internal callers — alternate
+    fallbacks, documents, ``raw`` — cannot bypass the context ceiling.
     """
     try:
         cap = int(value)
     except (TypeError, ValueError):
-        cap = default
-    if cap <= 0:
-        cap = default
-    return min(cap, MAX_OUTPUT_CHARS)
+        return default
+    return MAX_OUTPUT_CHARS if cap <= 0 else min(cap, MAX_OUTPUT_CHARS)
 
 
 def _clamp_valve_chars(value: Any, field_name: str, *, optional: bool = False) -> Any:
@@ -2193,53 +2204,71 @@ class Tools:
         carries the total and a ``truncated`` marker so the agent knows that
         asking for more is worthwhile — and, by its absence, that it is not
         (ISSUES.md #3).
+
+        The returned string is passed through :meth:`_fit`, so the *rendered*
+        result — not the content — is what obeys :data:`MAX_OUTPUT_CHARS`
+        (ISSUES.md #4: JSON escaping and the header can add 50 % or more).
         """
         status = self._status_line(error, status_code)
 
-        # ── Build metadata dict (ordered, for consistent text output) ──
-        fields: dict[str, str] = {"Status": status}
-
-        resolved_url = final_url or url
-        fields["URL"] = resolved_url
-        if title:
-            fields["Title"] = self._clip_metadata(title)
-        if author:
-            fields["Author"] = self._clip_metadata(author)
-        if site and site != urlparse(resolved_url).hostname:
-            fields["Site"] = self._clip_metadata(site)
-        if language:
-            fields["Language"] = self._clip_metadata(language)
-        if published:
-            fields["Published"] = self._clip_metadata(published)
-
-        # ── Strip base64 from content (always) ─────────────────────────
+        # ── Content: strip base64, then apply the defensive hard cap ────
         # Base64-encoded images/videos are pure token waste — the LLM
-        # cannot render them. Replace with empty-image Markdown.
-        # Then measure: ``Size`` is what the model actually receives, so it
-        # must be computed after the strip (it used to overstate pages with
-        # inline data URIs).
+        # cannot render them. Then measure: ``Size`` is what the model
+        # actually receives, so it must be computed after the strip (it used
+        # to overstate pages with inline data URIs).
         #
-        # Defensive final ceiling: every ``_execute_fetch`` path already
-        # calls ``_prepare_content``, but ``_format_output`` is also used
-        # by error/blocked paths and tests. A result must never exceed the
-        # hard limit, even if a future caller forgets to prepare it.
+        # Every ``_execute_fetch`` path already calls ``_prepare_content``,
+        # but ``_format_output`` is also used by error/blocked paths and
+        # tests. A result must never exceed the hard limit, even if a future
+        # caller forgets to prepare it.
         if content and not error:
             content = _strip_base64(content)
             if len(content) > MAX_OUTPUT_CHARS:
                 total_chars = max(total_chars or 0, len(content))
                 content = content[:MAX_OUTPUT_CHARS]
-            fields["Size"] = self._size_field(len(content), total_chars)
-        if note:
-            fields["Note"] = note
+            body = content
+        else:
+            body = ""
+        if body and total_chars is None:
+            # Direct callers (error/blocked paths, tests) may not have gone
+            # through ``_prepare_content``; the marker still needs a total.
+            total_chars = len(body)
 
-        # ── JSON ───────────────────────────────────────────────────────
-        if format == "json":
-            result = dict(fields)
-            result["content"] = content if content and not error else ""
-            return json.dumps(result, indent=2, ensure_ascii=False)
+        # ── Build metadata dict (ordered, for consistent text output) ──
+        # ``Note`` is added by the renderer *after* ``Size`` so the header
+        # keeps its documented order without mutating shared state.
+        headers: dict[str, str] = {"Status": status}
 
-        # ── Text-based formats ─────────────────────────────────────────
-        return self._build_metadata_block(fields, content if content and not error else "")
+        resolved_url = final_url or url
+        headers["URL"] = self._clip_metadata(resolved_url, MAX_URL_CHARS)
+        if title:
+            headers["Title"] = self._clip_metadata(title)
+        if author:
+            headers["Author"] = self._clip_metadata(author)
+        if site and site != urlparse(resolved_url).hostname:
+            headers["Site"] = self._clip_metadata(site)
+        if language:
+            headers["Language"] = self._clip_metadata(language)
+        if published:
+            headers["Published"] = self._clip_metadata(published)
+
+        def render(rendered_body: str, output_limited: bool) -> str:
+            fields = dict(headers)
+            if rendered_body:
+                fields["Size"] = self._size_field(
+                    len(rendered_body), total_chars, output_limited
+                )
+            if note:
+                fields["Note"] = note
+            if format == "json":
+                return json.dumps(
+                    {**fields, "content": rendered_body},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            return self._build_metadata_block(fields, rendered_body)
+
+        return self._fit(render, body)
 
     @staticmethod
     def _clip_metadata(value: str, limit: int = MAX_METADATA_FIELD_CHARS) -> str:
@@ -2257,14 +2286,73 @@ class Tools:
         return value[: limit - 1].rstrip() + "…"
 
     @staticmethod
-    def _size_field(returned: int, total_chars: Optional[int]) -> str:
+    def _fit(render: Any, body: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+        """Render ``body`` so the returned *string* stays inside ``limit``.
+
+        ``render(body, output_limited) -> str`` renders one candidate. The cap
+        must be enforced here, on the rendered result: JSON escaping turns
+        ``\\t`` into two characters and a control character into six, so a
+        content-only cut can still return 50 % (or 6x) more than the ceiling
+        — and text formats add the header on top (ISSUES.md #4).
+
+        Passes (bounded):
+
+        1. render → measure the real expansion of this body;
+        2. proportional cut (``len(body) * limit / len(out)``) → render;
+        3. exact cut of the remaining excess → render. Cutting ``N`` content
+           characters removes at least ``N`` output characters, so this pass
+           is guaranteed for both renderers; the loop is bounded anyway.
+
+        ``output_limited=True`` is passed from pass 2 onwards so the marker
+        stops advertising a retry (it cannot help) and so the ``Size`` string
+        cannot change variant between passes.
+
+        Cost at the ceiling: ~0,4 ms per render (``json.dumps`` of 65 kB).
+        The extra passes run on *smaller* content, so they do not raise the
+        memory peak, which is set by pass 1 — the same allocation a
+        single-pass cut would make.
+        """
+        out = render(body, False)
+        for attempt in range(3):
+            if len(out) <= limit:
+                break
+            over = len(out) - limit
+            if attempt == 0:
+                keep = int(len(body) * limit / len(out))
+            else:
+                keep = len(body) - over
+            # Strictly decreasing: a pass that keeps everything cannot help.
+            keep = max(0, min(keep, len(body) - 1))
+            body = body[:keep]
+            out = render(body, True)
+        return out
+
+    @staticmethod
+    def _size_field(
+        returned: int,
+        total_chars: Optional[int],
+        output_limited: bool = False,
+    ) -> str:
         """Render the ``Size`` header value, including the truncation hint.
 
         The hint never invites the agent to request more than
         :data:`MAX_OUTPUT_CHARS`: past that point a retry cannot return the
         full text, so saying ``max_chars=<total>`` would be both impossible
         and a context-window hazard (ISSUES.md #4).
+
+        ``output_limited`` means the *rendering* (escaping + header) cut the
+        body below what ``max_chars`` allowed. Then no retry can return more,
+        so the marker does not name a ``max_chars`` at all — suggesting one
+        would re-create the retry loop ISSUES.md #3 was about.
         """
+        if output_limited:
+            hint = (
+                f"truncated — {MAX_OUTPUT_CHARS:,}-char output limit; "
+                f"a larger max_chars cannot return more"
+            )
+            if total_chars and total_chars > returned:
+                return f"{returned} of {total_chars} ({hint})"
+            return f"{returned} ({hint})"
         if total_chars is None or total_chars <= returned:
             return str(returned)
         if total_chars > MAX_OUTPUT_CHARS:
@@ -2312,13 +2400,19 @@ class Tools:
         content, total_chars = self._prepare_content(raw_html, max_chars)
         status = self._status_line(None, status_code)
 
-        fields = {
+        headers = {
             "Status": status,
-            "URL": final_url,
-            "Content-Type": content_type,
-            "Size": self._size_field(len(content), total_chars),
+            "URL": self._clip_metadata(final_url, MAX_URL_CHARS),
+            "Content-Type": self._clip_metadata(content_type),
         }
-        return self._build_metadata_block(fields, content)
+
+        def render(body: str, output_limited: bool) -> str:
+            fields = dict(headers)
+            if body:
+                fields["Size"] = self._size_field(len(body), total_chars, output_limited)
+            return self._build_metadata_block(fields, body)
+
+        return self._fit(render, content)
 
     # ──────────────────────────────────────────────
     #  Internal: HTML metadata helpers

@@ -335,8 +335,8 @@ def test_model_cannot_raise_the_hard_output_ceiling():
     """Asking for a million chars must still be capped."""
     tools = _RecordingTools(html=_LONG_TEXT * 100)
     out = _call(["https://example.com/a"], max_chars=1_000_000, tools=tools)
-    assert len(out) <= sf.MAX_OUTPUT_CHARS + 1_000
-    assert f"hard limit {sf.MAX_OUTPUT_CHARS:,} chars" in out
+    assert len(out) <= sf.MAX_OUTPUT_CHARS
+    assert "output limit" in out
 
 
 def test_format_output_is_a_final_safety_net():
@@ -348,9 +348,141 @@ def test_format_output_is_a_final_safety_net():
     """
     content = "x" * (sf.MAX_OUTPUT_CHARS + 10_000)
     out = _out(content=content)
-    assert len(out) <= sf.MAX_OUTPUT_CHARS + 1_000
+    assert len(out) <= sf.MAX_OUTPUT_CHARS
     assert "(truncated" in out
-    assert f"hard limit {sf.MAX_OUTPUT_CHARS:,} chars" in out
+    assert "output limit" in out
+
+
+def test_fit_is_bounded_and_exact():
+    """``_fit`` converges on any expansion factor within its pass budget."""
+    calls: list[tuple[int, bool]] = []
+
+    def render(body, limited):
+        calls.append((len(body), limited))
+        return body + "h" * 100  # 1:1 content + fixed header
+
+    out = Tools._fit(render, "x" * 70_000)
+    assert len(out) <= sf.MAX_OUTPUT_CHARS
+    assert len(calls) <= 4, "measure + 3 corrections"
+    assert calls[0][1] is False, "the marker only switches after a cut"
+    assert calls[-1][1] is True
+
+    def render_6x(body, limited):
+        return body.replace("x", "xxxxxx") + "h" * 100  # like \\x01 -> \\u0001
+
+    out = Tools._fit(render_6x, "x" * 65_535)
+    assert len(out) <= sf.MAX_OUTPUT_CHARS
+
+    # Nothing to do below the cap: one render, no marker change.
+    calls.clear()
+    assert Tools._fit(render, "x" * 10) == "x" * 10 + "h" * 100
+    assert len(calls) == 1 and calls[0][1] is False
+
+
+def test_text_output_never_exceeds_the_cap():
+    """The header counts: content at the ceiling still overflows by ~70 chars."""
+    out = _out(content="x" * sf.MAX_OUTPUT_CHARS, total_chars=sf.MAX_OUTPUT_CHARS)
+    assert len(out) <= sf.MAX_OUTPUT_CHARS
+    assert "> Size: " in out
+
+
+def test_json_output_never_exceeds_the_cap():
+    """Escaping multiplies the content: 2x (tabs) and 6x (control chars)."""
+    for content in ("\t" * sf.MAX_OUTPUT_CHARS, "\x01" * sf.MAX_OUTPUT_CHARS):
+        out = _out(content=content, format="json", total_chars=sf.MAX_OUTPUT_CHARS)
+        assert len(out) <= sf.MAX_OUTPUT_CHARS
+        assert "output limit" in out
+        # The body really was cut to fit, not just the marker.
+        assert len(json.loads(out)["content"]) < sf.MAX_OUTPUT_CHARS
+
+
+def test_json_escaping_is_caught_below_the_ceiling():
+    """40 kB of tabs is *under* max_chars but renders to 80 kB.
+
+    Before the rendered-string cap this returned 80.109 chars with a bare
+    ``Size: 40000`` — no marker at all, so the agent believed the page was
+    complete.
+    """
+    content = "\t" * 40_000
+    out = _out(content=content, format="json", total_chars=len(content))
+    assert len(out) <= sf.MAX_OUTPUT_CHARS
+    size = json.loads(out)["Size"]
+    assert "output limit" in size
+    assert size.startswith(f"{len(json.loads(out)['content'])} of 40000")
+
+
+def test_raw_output_never_exceeds_the_cap():
+    raw = "<p>" + "x" * (sf.MAX_OUTPUT_CHARS * 2) + "</p>"
+    out = Tools()._build_raw_response(
+        url="https://example.com/a",
+        final_url="https://example.com/a",
+        raw_html=raw,
+        status_code=200,
+        content_type="text/html",
+        max_chars=0,
+    )
+    assert len(out) <= sf.MAX_OUTPUT_CHARS
+    assert "output limit" in out
+
+
+def test_output_limited_marker_has_no_retry_hint():
+    """When the render was the limit, a retry cannot help — say nothing."""
+    out = _out(content="\t" * sf.MAX_OUTPUT_CHARS, format="json")
+    assert "max_chars=" not in out
+    assert "cannot return more" in out
+
+
+def test_long_url_is_clipped():
+    """A URL long enough to starve the body is the only one touched.
+
+    16 kB is past any server's request-target limit, so this is a redirect
+    artifact, not a resource identity.
+    """
+    url = "https://example.com/" + "u" * 40_000
+    out = _out(url=url, final_url=url, content="x" * 100)
+    header = next(line for line in out.splitlines() if line.startswith("> URL: "))
+    assert len(header) <= len("> URL: ") + sf.MAX_URL_CHARS
+    assert header.endswith("…")
+    assert len(out) < sf.MAX_URL_CHARS + 2_000
+
+
+def test_realistic_signed_url_is_not_clipped():
+    """Presigned URLs (S3/GCS/Azure) live at 2-4 kB and must survive intact.
+
+    A clipped URL is a *wrong* URL: the signature is in the query string, so
+    the agent could neither re-fetch nor cite it.
+    """
+    url = (
+        "https://bucket.s3.amazonaws.com/report.pdf"
+        "?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+        "&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260101%2Fus-east-1%2Fs3%2Faws4_request"
+        "&X-Amz-Date=20260101T000000Z&X-Amz-Expires=3600"
+        "&X-Amz-SignedHeaders=host&X-Amz-Signature=" + "f" * 4000
+    )
+    assert len(url) > 4_000
+    out = _out(url=url, final_url=url, content="x" * 100)
+    assert f"> URL: {url}\n" in out, "the URL is emitted verbatim"
+
+
+def test_header_alone_cannot_break_the_ceiling():
+    """``_fit`` can only cut the body — the header must never exceed the cap.
+
+    The fixed part of the header (five metadata fields at 500, ``Size``) plus
+    a clipped URL has to stay far below the ceiling, or the invariant becomes
+    unreachable (``body = ""`` still returns more than 65.535).
+    """
+    worst_url = "https://example.com/" + "u" * 200_000
+    out = _out(
+        url=worst_url,
+        final_url=worst_url,
+        title="T" * 5_000,
+        author="A" * 5_000,
+        language="L" * 5_000,
+        published="P" * 5_000,
+        content="x" * sf.MAX_OUTPUT_CHARS,
+        total_chars=sf.MAX_OUTPUT_CHARS,
+    )
+    assert len(out) <= sf.MAX_OUTPUT_CHARS
 
 
 def test_marker_never_recommends_more_than_the_hard_ceiling():

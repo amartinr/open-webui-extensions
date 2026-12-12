@@ -193,6 +193,20 @@ memory low. Under CPython reference counting these are immediate frees.
   of what the caller/valve asks for; the marker never recommends a retry
   above that ceiling. `raw` and page-derived metadata obey the same
   protections (`ISSUES.md` #4).
+- **The cap is measured on the rendered string**, not on the content:
+  `_fit()` renders, and if the header plus JSON escaping pushed the result
+  over the ceiling it trims the body and renders again (bounded: measure →
+  proportional cut → exact cut; ≤3 corrections). A content-only cut allowed
+  80 kB (tabs) or 390 kB (control characters) through for a
+  65,535-character body. The marker then reads
+  `truncated — 65,535-char output limit; a larger max_chars cannot return
+  more`, naming no `max_chars` because no retry can help. The URL is bounded
+  at `MAX_URL_CHARS = 16384`: `_fit` can only cut the body, so a header that
+  alone exceeded the ceiling would make the invariant unreachable (a 70 kB
+  redirect target returned 70.055 characters). The bound is deliberately far
+  above real usage — presigned S3/GCS/Azure URLs run 2-4 kB and a clipped URL
+  is a wrong URL — and past 16 kB no server accepts the request target (414)
+  anyway.
 - **`0` means "do not cut"** and resolves to the ceiling (`MAX_OUTPUT_CHARS`),
   which is how the pre-v0.11.7 `max_chars = 0` ("return everything") keeps its
   meaning. There is no way past the ceiling. "Not specified" is a different
@@ -204,7 +218,7 @@ memory low. Under CPython reference counting these are immediate frees.
 
 ## 5. Testing
 
-Tracked suite in `test/` (125 tests, `pytest test/`):
+Tracked suite in `test/` (132 tests, `pytest test/`):
 
 - `test_detect_content_type.py`, `test_extract_content.py` — content-type
   routing and extraction behavior (21 tests).
@@ -224,8 +238,10 @@ Tracked suite in `test/` (125 tests, `pytest test/`):
   blocks, no duplicate citation, `[i/N]` labels preserved.
 - `test_truncation.py` — the `Size` marker in text/JSON output, its absence
   when nothing was cut, the strip-then-measure-then-cut order, all three
-  truncation sites, the named omissions of the batch cap, the hard ceiling
-  and the character valves (text-box schema, string/blank coercion).
+  truncation sites, the named omissions of the batch cap, the hard ceiling,
+  the rendered-string cap (`_fit` on text/json/raw, the `output limit`
+  wording, the URL clip) and the character valves (text-box schema,
+  string/blank coercion, what `0` means).
 
 Run them with the repo virtualenv (`.venv/bin/python -m pytest
 <tool>/test`). Tests that drive `async def` functions directly need

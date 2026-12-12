@@ -295,3 +295,37 @@ nothing. Two rounds settled it:
 
 The model-facing docstring and the README state both halves of the rule.
 Tests: `test_zero_means_the_ceiling`, `test_zero_argument_asks_for_the_ceiling`.
+
+### Follow-up (v0.11.11) — the cap was on the content, not the output
+
+`_format_output()` cut the *content* and then rendered, so the header (+56..71)
+and JSON escaping (`\t` -> 2, `"` -> 2, `\x01` -> 6) could push the returned
+string well past `MAX_OUTPUT_CHARS`: measured 80,109 characters for a
+40,000-character body (which did not even get a marker, `Size: 40000`), 98,410
+for newline-heavy text and 393,319 for control characters.
+
+`_fit()` now enforces the ceiling on the **rendered string**: render, and while
+it is over, trim the body and render again (proportional cut, then the exact
+excess, ≤3 corrections; each pass is ~0,4 ms and works on smaller content, so
+it does not raise the memory peak set by the first render). Three costs are
+accepted and documented:
+
+- in `json`, the delivered content can be smaller than `max_chars` — escaping
+  is what the context actually pays for;
+- the marker gains a third wording that names **no** `max_chars`, because no
+  retry can return more:
+  `truncated — 65,535-char output limit; a larger max_chars cannot return more`;
+- `URL` is bounded at `MAX_URL_CHARS = 16384` (it was emitted verbatim, so a
+  header could reach 70 kB and `_fit` had nothing left to cut — the invariant
+  needs a bounded header). The bound only catches garbage: realistic URLs,
+  presigned ones included, are emitted intact. A first pass used 2048, which
+  would have corrupted signed links — the signature lives in the query
+  string, so a clipped URL cannot be re-fetched or cited.
+
+Tests: `test_text_output_never_exceeds_the_cap`,
+`test_json_output_never_exceeds_the_cap`,
+`test_json_escaping_is_caught_below_the_ceiling`,
+`test_raw_output_never_exceeds_the_cap`,
+`test_output_limited_marker_has_no_retry_hint`, `test_long_url_is_clipped`,
+`test_realistic_signed_url_is_not_clipped`,
+`test_header_alone_cannot_break_the_ceiling`, `test_fit_is_bounded_and_exact`.

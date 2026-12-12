@@ -114,7 +114,7 @@ Full design and implementation plan: [CACHE.md](./CACHE.md). Known issues:
 | `markdown` | Clean text via trafilatura | Articles, blog posts |
 | `html` | Lightly cleaned HTML | When structure matters |
 | `txt` | Plain text, no formatting | Minimal token usage |
-| `json` | Structured output with metadata | Programmatic consumption |
+| `json` | Structured output with metadata (escaping counts toward the 65,535 cap) | Programmatic consumption |
 | `raw` | Full unprocessed server response (still bounded by `max_chars`) | Debugging, passthrough |
 
 ### Truncation marker (`Size`)
@@ -131,16 +131,34 @@ stripped). When `max_chars` cut the content, the total is reported too:
 
 No marker means nothing was cut: the page really is that short and a larger
 `max_chars` will return the same content. This keeps the agent's retry loop
-informed instead of blind.
+informed instead of blind. A third wording covers the other reason for a cut
+— see below.
 
 There is an absolute ceiling of **65,535 characters** per result
 (`MAX_OUTPUT_CHARS`). The method argument, UserValve and Valve can lower it
 but never raise it — this is what stops a huge page (or the model following
 the retry hint) from flooding the context window. `raw` obeys the same cap,
 so it is unprocessed but not unbounded. Page-derived metadata fields
-(title/author/site/…) are clipped to 500 characters. In batch output the
-marker is per result, and results dropped by `max_batch_chars` are named in
-the warning that precedes them.
+(title/author/site/…) are clipped to 500 characters; the `URL` keeps its own,
+much larger bound (16,384) so presigned links survive intact — a clipped URL
+is not shorter, it is *wrong*.
+In batch output the marker is per result, and results dropped by
+`max_batch_chars` are named in the warning that precedes them.
+
+**The cap is on the returned string, not on the content.** The header and —
+for `json` — escaping (`\t` → 2 characters, a control character → 6) grow
+the result, so a content-only cut could still return 80 kB (or 390 kB) for a
+65,535-character payload. The renderer therefore measures what it produced
+and trims the body until the *output* fits:
+
+```
+> Size: 62603 of 374986 (truncated — 65,535-char output limit; a larger max_chars cannot return more)
+```
+
+That third wording names no `max_chars`, because no retry can help: the limit
+is the render, not the request. Suggesting a number there would restart the
+retry loop the marker exists to prevent. In `json` the delivered content can
+therefore be smaller than `max_chars` — escaping is what the context pays for.
 
 In Open WebUI the admin `max_chars` / `max_batch_chars` valves and the user
 `max_chars` valve render as plain **text boxes**, not sliders: a range
