@@ -166,7 +166,16 @@ def test_offset_zero_equals_omitting_the_argument():
     with_zero = _out(content="x" * 100, total_chars=1000, offset=0)
     assert without == with_zero
     assert "> Offset:" not in with_zero
-    assert "> Next: 100" in with_zero
+    assert "> Next:" not in with_zero
+    assert "> EOF:" not in with_zero
+
+
+def test_first_truncated_page_does_not_invite_continuation():
+    out = _out(content="x" * 100, total_chars=1000)
+    assert "> Size: 100 of 1000 (truncated)" in out
+    assert "> Next:" not in out
+    assert "> Offset:" not in out
+    assert "> EOF:" not in out
 
 
 def test_json_offset_fields():
@@ -180,9 +189,14 @@ def test_json_offset_fields():
 
 def test_json_next_uses_the_unescaped_body_length():
     payload = json.loads(
-        _out(content="\t" * sf.MAX_OUTPUT_CHARS, total_chars=100_000, format="json")
+        _out(
+            content="\t" * sf.MAX_OUTPUT_CHARS,
+            total_chars=100_000,
+            offset=100,
+            format="json",
+        )
     )
-    assert payload["Next"] == str(len(payload["content"]))
+    assert payload["Next"] == str(100 + len(payload["content"]))
     assert len(payload["content"]) < sf.MAX_OUTPUT_CHARS
 
 
@@ -194,7 +208,8 @@ def test_html_does_not_advertise_an_unsupported_cursor():
 
 
 def test_no_progress_is_reported_instead_of_looping():
-    out = _out(content="", total_chars=100, offset=0)
+    out = _out(content="", total_chars=100, offset=10)
+    assert "> Offset: 10" in out
     assert "> EOF: false" in out
     assert "> Note: content could not be returned at this offset" in out
     assert "> Next:" not in out
@@ -203,19 +218,19 @@ def test_no_progress_is_reported_instead_of_looping():
 def test_next_uses_the_rendered_body_not_max_chars():
     """``_fit`` trims the body for the header; Next must follow the body."""
     content = "x" * sf.MAX_OUTPUT_CHARS
-    out = _out(content=content, total_chars=sf.MAX_OUTPUT_CHARS * 2)
+    out = _out(content=content, total_chars=sf.MAX_OUTPUT_CHARS * 2, offset=100)
     body = _body(out)
     next_offset = _next(out)
     assert len(body) < sf.MAX_OUTPUT_CHARS
-    assert next_offset == len(body), (next_offset, len(body))
-    assert next_offset != sf.MAX_OUTPUT_CHARS
+    assert next_offset == 100 + len(body), (next_offset, len(body))
+    assert next_offset != 100 + sf.MAX_OUTPUT_CHARS
 
 
 # ── end-to-end: pages concatenate back to the full text ───────────────
 
 
 def _paginate(fmt: str, *, page_size: int = 300) -> list[str]:
-    """Read a fixture to EOF through the public offset interface."""
+    """Read a fixture to EOF through the public, opt-in offset interface."""
     pages: list[str] = []
     offset = 0
     for _ in range(50):
@@ -223,10 +238,18 @@ def _paginate(fmt: str, *, page_size: int = 300) -> list[str]:
             ["https://example.com/a"], fmt=fmt, max_chars=page_size, offset=offset
         )
         pages.append(_body(page))
-        match = re.search(r"^> Next: (\d+)$", page, re.MULTILINE)
-        if not match:
+        header = page.split("\n\n", 1)[0]
+        if "(truncated)" not in header:
             return pages
-        offset = int(match.group(1))
+        if offset == 0:
+            # Pagination is opt-in: the first response has no Next. The
+            # delivered count in Size is the safe starting offset.
+            offset = int(re.search(r"^> Size: (\d+)", page, re.MULTILINE).group(1))
+        else:
+            match = re.search(r"^> Next: (\d+)$", page, re.MULTILINE)
+            if not match:
+                return pages
+            offset = int(match.group(1))
     raise AssertionError("pagination did not reach EOF")
 
 

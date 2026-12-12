@@ -192,11 +192,13 @@ memory low. Under CPython reference counting these are immediate frees.
   named in the warning that precedes the blocks.
 - **Offset pagination** continues a truncated text result with an absolute
   character offset (`skimmd`, `markdown`, `txt`, `json`; single URL only).
-  The `Next` cursor is computed from the rendered body after `_fit`, not
-  from `max_chars`, so it never skips characters the header or JSON escaping
-  displaced. `html` and `raw` reject offsets because a character cut can
-  split tags/entities; batches do not advertise a cursor because `offset` is
-  a single-URL feature.
+  It is opt-in: offset 0 emits no cursor, so a normal truncated result does
+  not invite a follow-up call; `Next`/`EOF` appear only once the caller
+  supplies a non-zero offset. The `Next` cursor is computed from the rendered
+  body after `_fit`, not from `max_chars`, so it never skips characters the
+  header or JSON escaping displaced. `html` and `raw` reject offsets because
+  a character cut can split tags/entities; batches do not advertise a cursor
+  because `offset` is a single-URL feature.
 - **The output is hard-capped** (`MAX_OUTPUT_CHARS = 65535`) independently
   of what the caller/valve asks for; the marker never recommends a retry
   above that ceiling. `raw` and page-derived metadata obey the same
@@ -225,7 +227,7 @@ memory low. Under CPython reference counting these are immediate frees.
 
 ## 5. Testing
 
-Tracked suite in `test/` (151 tests, `pytest test/`):
+Tracked suite in `test/` (152 tests, `pytest test/`):
 
 - `test_detect_content_type.py`, `test_extract_content.py` — content-type
   routing and extraction behavior (21 tests).
