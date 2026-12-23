@@ -88,6 +88,7 @@ Build the index once at deployment time:
 
 ```bash
 # inside the Open WebUI container, or any host with Python 3 and httpx
+# (boe_corpus.json must sit next to build_index.py)
 python build_index.py --dest /app/backend/data/cache/tools/<tool_id>
 ```
 
