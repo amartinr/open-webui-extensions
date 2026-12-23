@@ -357,10 +357,10 @@ description on a single line.
 |---|---|---|
 | `max_chars` | 8000 | Default per-result output cap (hard ceiling 32768) |
 | `refresh_ttl_hours` | 0 | 0 = refresh only when explicitly asked; >0 = inline check after TTL |
-| `verbose` | true | Progress/status events |
+| `verbose` | true | Progress/status events (admin only; users cannot change it) |
 | `timeout_ms` | 15000 | HTTP timeout for BOE requests |
 
-`UserValves`: `max_chars`, `verbose`.
+`UserValves`: `max_chars` only (admin-only settings: `verbose`, `refresh_ttl_hours`, `timeout_ms`).
 
 ---
 

@@ -95,10 +95,10 @@ the instance's SQLite lacks FTS5, a pure-Python BM25 fallback is used.
 |---|---|---|
 | `max_chars` | 8000 | Default output cap (hard ceiling 32768; `0` means the ceiling) |
 | `refresh_ttl_hours` | 0 | `0` = check BOE metadata only on `refresh_index()`; >0 = inline check after the TTL |
-| `verbose` | true | Progress status events |
+| `verbose` | true | Progress status events (admin only) |
 | `timeout_ms` | 15000 | HTTP timeout for BOE requests |
 
-Per-user valves (chat session): `max_chars`, `verbose`. Precedence:
+Per-user valves (chat session): `max_chars` only. Precedence:
 method argument > user valve > admin valve > default.
 
 ## Data source

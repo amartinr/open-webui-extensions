@@ -143,7 +143,6 @@ class Tools:
             ge=1,
             le=MAX_OUTPUT_CHARS,
         )
-        verbose: Optional[bool] = Field(None, description=_DESC_VERBOSE)
 
     def __init__(self):
         self.valves = self.Valves()
@@ -179,10 +178,9 @@ class Tools:
                     await refresh_index_data(db_path, client)
         return db_path
 
-    def _verbose_enabled(self, __user__: Any) -> bool:
-        """Effective verbose flag: UserValve > admin valve."""
-        value = _user_valve(__user__, "verbose")
-        return bool(self.valves.verbose if value is None else value)
+    def _verbose_enabled(self) -> bool:
+        """Admin-only flag: users cannot change the status events."""
+        return bool(self.valves.verbose)
 
     async def _emit_status(
         self, emitter: Any, description: str, *, verbose: bool, done: bool = False
@@ -212,7 +210,7 @@ class Tools:
         read the local index and never touch the network.
         """
         db_path = _db_path(__id__)
-        verbose = self._verbose_enabled(__user__)
+        verbose = self._verbose_enabled()
         requested_at = time.monotonic()
         await self._emit_status(
             __event_emitter__, "Checking BOE metadata…", verbose=verbose
@@ -289,7 +287,7 @@ class Tools:
                 lim = DEFAULT_LIMIT
             lim = max(1, min(lim, MAX_LIMIT))
             budget = self._budget(max_chars, __user__)
-            verbose = self._verbose_enabled(__user__)
+            verbose = self._verbose_enabled()
             await self._emit_status(
                 __event_emitter__, "Searching the BOE index…", verbose=verbose
             )
@@ -340,7 +338,7 @@ class Tools:
                     f"Valid abbreviations: {valid_abbreviations()}."
                 )
             budget = self._budget(max_chars, __user__)
-            verbose = self._verbose_enabled(__user__)
+            verbose = self._verbose_enabled()
             await self._emit_status(
                 __event_emitter__, f"Looking up {norm.name}…", verbose=verbose
             )

@@ -160,23 +160,30 @@ def test_boe_failure_becomes_plain_error_text(tmp_path, monkeypatch):
     assert "503" in out
 
 
-def test_verbose_valve_gates_status_events(tools):
+def test_verbose_valve_is_admin_only(tools):
     t, _ = tools
-    # user valve off -> no events at all
+    user_fields = getattr(boe_legal.Tools.UserValves, "model_fields", None) or getattr(
+        boe_legal.Tools.UserValves, "__fields__", {}
+    )
+    assert "verbose" not in user_fields
+    assert "verbose" in (getattr(boe_legal.Tools.Valves, "model_fields", None) or
+                         getattr(boe_legal.Tools.Valves, "__fields__", {}))
+    # a user payload trying to flip verbose is ignored
     emitter = Emitter()
     out = run(t.search("mayoria de edad", normas=["CC"],
                        __event_emitter__=emitter, __user__={"valves": {"verbose": False}}))
     assert "La mayoria de edad" in out
-    assert emitter.events == []
-    # admin valve off -> no events
+    assert emitter.events and emitter.events[-1]["data"]["done"] is True
+    # the admin valve disables the events and users cannot re-enable them
     t.valves.verbose = False
-    emitter = Emitter()
-    run(t.get_article("CC", "1", __event_emitter__=emitter))
-    assert emitter.events == []
-    # user valve on overrides the admin valve off
     emitter = Emitter()
     run(t.get_article("CC", "1", __event_emitter__=emitter,
                       __user__={"valves": {"verbose": True}}))
+    assert emitter.events == []
+    # back on at admin level -> events again
+    t.valves.verbose = True
+    emitter = Emitter()
+    run(t.get_article("CC", "1", __event_emitter__=emitter))
     assert {e["type"] for e in emitter.events} == {"status"}
 
 
@@ -195,4 +202,4 @@ def test_refresh_index_emits_progress_when_verbose(tools, monkeypatch):
     assert emitter.events[-1]["data"]["done"] is True
     emitter = Emitter()
     run(t.refresh_index(__event_emitter__=emitter, __user__={"valves": {"verbose": False}}))
-    assert emitter.events == []
+    assert emitter.events  # user attempt to silence verbose is ignored
