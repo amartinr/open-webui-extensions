@@ -70,7 +70,7 @@ def test_valve_schemas_and_defaults():
 
 
 def test_public_methods_are_async_and_accept_injected_params():
-    expected = {"search", "get_article", "get_toc", "search_norms", "refresh_index"}
+    expected = {"boe_search", "boe_get_article", "boe_get_toc", "boe_search_norms", "boe_refresh_index"}
     found = set()
     for name in dir(boe_legal.Tools):
         if name.startswith("_"):

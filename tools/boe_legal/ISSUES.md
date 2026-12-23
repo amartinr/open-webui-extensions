@@ -18,11 +18,11 @@ re-running `build_index.py`.
 
 `buscar/legislacion.php` is HTML without a contract, disallowed by `robots.txt`,
 returns norms without per-article snippets, and its filters do not match the
-in-force predicate (DESIGN §2.2). Norm discovery is covered by `search_norms()`.
+in-force predicate (DESIGN §2.2). Norm discovery is covered by `boe_search_norms()`.
 
 ## 3. Freshness is on demand
 
-The index is updated only by `refresh_index()`, by the optional
+The index is updated only by `boe_refresh_index()`, by the optional
 `refresh_ttl_hours` valve, or by `build_index.py --refresh`. There is no
 background scheduler. Results report the snapshot date (`act. YYYY-MM-DD`).
 

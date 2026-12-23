@@ -66,7 +66,7 @@ SCHEMA_VERSION = "2"
 _DESC_MAX_CHARS = "Maximum characters returned by a lookup (hard-capped at 32,768)."
 _DESC_REFRESH_TTL = (
     "Hours before the index checks BOE metadata again on a call. "
-    "0 = only check when refresh_index() is called."
+    "0 = only check when boe_refresh_index() is called."
 )
 _DESC_VERBOSE = "Emit detailed progress status events."
 _DESC_TIMEOUT = "HTTP timeout in milliseconds for BOE requests."
@@ -153,7 +153,7 @@ class Tools:
             max_chars, _user_valve(__user__, "max_chars"), self.valves.max_chars
         )
 
-    async def refresh_index(
+    async def boe_refresh_index(
         self, __event_emitter__: Any = None, __user__: Any = None, __id__: Any = None
     ) -> str:
         """Check the BOE metadata for every norm of the corpus and update the local index.
@@ -206,7 +206,7 @@ class Tools:
 
     # ── query surface ──────────────────────────────────────────────────
 
-    async def search(
+    async def boe_search(
         self,
         query: Optional[str] = None,
         queries: Optional[list[str]] = None,
@@ -261,15 +261,15 @@ class Tools:
             return format_search_output(sections, infos, max_chars=budget)
         except Exception as exc:  # never raise to the model
             if isinstance(exc, BOEError):
-                logger.warning("boe_legal search failed: %s", exc)
+                logger.warning("boe_legal boe_search failed: %s", exc)
             else:
-                logger.exception("boe_legal search failed")
+                logger.exception("boe_legal boe_search failed")
             await self._emit_status(
                 __event_emitter__, "Search failed", verbose=verbose, done=True
             )
             return f"Error: {exc}"
 
-    async def get_article(
+    async def boe_get_article(
         self,
         norma: str,
         articulo: str,
@@ -307,7 +307,7 @@ class Tools:
                 if block is None:
                     return (
                         f"Error: article '{articulo}' not found in {row['name']} "
-                        f"({row['abbr']}). Use get_toc or search."
+                        f"({row['abbr']}). Use boe_get_toc or boe_search."
                     )
                 out = format_article_block(
                     norm_info_from_row(row),
@@ -325,15 +325,15 @@ class Tools:
             return fit_output(out, budget)
         except Exception as exc:
             if isinstance(exc, BOEError):
-                logger.warning("boe_legal get_article failed: %s", exc)
+                logger.warning("boe_legal boe_get_article failed: %s", exc)
             else:
-                logger.exception("boe_legal get_article failed")
+                logger.exception("boe_legal boe_get_article failed")
             await self._emit_status(
                 __event_emitter__, "Lookup failed", verbose=verbose, done=True
             )
             return f"Error: {exc}"
 
-    async def get_toc(
+    async def boe_get_toc(
         self,
         norma: str,
         max_chars: Optional[int] = None,
@@ -372,12 +372,12 @@ class Tools:
             return fit_output(header + "\n\n" + "\n".join(lines), budget)
         except Exception as exc:
             if isinstance(exc, BOEError):
-                logger.warning("boe_legal get_toc failed: %s", exc)
+                logger.warning("boe_legal boe_get_toc failed: %s", exc)
             else:
-                logger.exception("boe_legal get_toc failed")
+                logger.exception("boe_legal boe_get_toc failed")
             return f"Error: {exc}"
 
-    async def search_norms(
+    async def boe_search_norms(
         self,
         query: str = "",
         __event_emitter__: Any = None,
@@ -413,9 +413,9 @@ class Tools:
             return fit_output(header + "\n" + "\n".join(lines), budget)
         except Exception as exc:
             if isinstance(exc, BOEError):
-                logger.warning("boe_legal search_norms failed: %s", exc)
+                logger.warning("boe_legal boe_search_norms failed: %s", exc)
             else:
-                logger.exception("boe_legal search_norms failed")
+                logger.exception("boe_legal boe_search_norms failed")
             return f"Error: {exc}"
 
 

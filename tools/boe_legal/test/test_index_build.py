@@ -143,9 +143,9 @@ def test_refresh_index_tool_method_returns_summary(tmp_path, monkeypatch):
     fake = FakeBOE()
     build_fixture(tmp_path, monkeypatch, fake)
     tools = boe_legal.Tools()
-    out = asyncio.run(tools.refresh_index())
+    out = asyncio.run(tools.boe_refresh_index())
     assert out.startswith("Checked 25 norms, 0 updated, 0 dropped, 25 unchanged.")
-    out2 = asyncio.run(tools.refresh_index())
+    out2 = asyncio.run(tools.boe_refresh_index())
     assert out2.startswith("Checked 25 norms, 0 updated, 0 dropped, 25 unchanged.")
 
 
@@ -159,7 +159,7 @@ def test_refresh_index_errors_when_the_index_was_not_built(tmp_path, monkeypatch
     db = tmp_path / "boe_index.db"
     monkeypatch.setattr(boe_legal, "_db_path", lambda tool_id=None: db)
     _mock_transport(monkeypatch, handler)
-    out = asyncio.run(boe_legal.Tools().refresh_index())
+    out = asyncio.run(boe_legal.Tools().boe_refresh_index())
     assert out.startswith("Error: BOE index not found")
     assert "build_index.py" in out
     assert calls == []
@@ -177,10 +177,10 @@ def test_tool_lookups_error_when_the_index_was_not_built(tmp_path, monkeypatch):
     _mock_transport(monkeypatch, handler)
     tools = boe_legal.Tools()
     for out in (
-        asyncio.run(tools.search("edad")),
-        asyncio.run(tools.get_article("CC", "1")),
-        asyncio.run(tools.get_toc("CC")),
-        asyncio.run(tools.search_norms("penal")),
+        asyncio.run(tools.boe_search("edad")),
+        asyncio.run(tools.boe_get_article("CC", "1")),
+        asyncio.run(tools.boe_get_toc("CC")),
+        asyncio.run(tools.boe_search_norms("penal")),
     ):
         assert out.startswith("Error: BOE index not found")
         assert "build_index.py" in out
@@ -198,6 +198,6 @@ def test_tool_does_not_recheck_the_corpus_on_every_call(tmp_path, monkeypatch):
         conn.commit()
     finally:
         conn.close()
-    out = asyncio.run(boe_legal.Tools().search("mayoria de edad"))
+    out = asyncio.run(boe_legal.Tools().boe_search("mayoria de edad"))
     assert not out.startswith("Error:")
     assert "vigente · act." in out  # remaining norms still answer

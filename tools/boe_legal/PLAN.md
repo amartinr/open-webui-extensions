@@ -57,7 +57,7 @@ of minors (DESIGN §1).
 
 ### Iteration 2 — Query surface (done, v0.2.0)
 
-- [x] `search`, `get_article`, `get_toc`, `search_norms`.
+- [x] `boe_search`, `boe_get_article`, `boe_get_toc`, `boe_search_norms`.
 - [x] Output format, citations footer, `Size` markers, `max_chars` budget.
 - [x] FTS5 and BM25 search; query relaxation (OR, stopwords, coverage).
 - [x] Error model (plain-text errors, valid-abbreviation listing).
@@ -65,7 +65,7 @@ of minors (DESIGN §1).
 
 ### Iteration 3 — Lifecycle and memory (done, v0.3.0)
 
-- [x] `refresh_index()` with single-flight; metadata diff; norm removal.
+- [x] `boe_refresh_index()` with single-flight; metadata diff; norm removal.
 - [x] Storage hygiene (only `boe_index.db` and `boe_synonyms.json`).
 - [x] Memory tests: 1000 searches, 20 refresh cycles, 50 instances (GC).
 - [x] Live suite (env-gated, 3 requests).

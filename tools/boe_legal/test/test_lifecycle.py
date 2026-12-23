@@ -38,7 +38,7 @@ def test_warm_search_never_touches_the_network(tmp_path, monkeypatch):
     build_index(tmp_path, monkeypatch, fake)
     tools = boe_legal.Tools()
     _forbid_network(monkeypatch)
-    out = run(tools.search("mayoria de edad", normas=["CC"]))
+    out = run(tools.boe_search("mayoria de edad", normas=["CC"]))
     assert "La mayoria de edad" in out
 
 
@@ -47,13 +47,13 @@ def test_storage_hygiene_only_the_database_file(tmp_path, monkeypatch):
     db = build_index(tmp_path, monkeypatch, fake)
     tools = boe_legal.Tools()
     _mock_client(monkeypatch, fake)
-    run(tools.search("mayoria de edad"))
-    run(tools.get_article("CC", "1"))
-    run(tools.get_toc("CC"))
-    run(tools.search_norms("penal"))
-    run(tools.refresh_index())
+    run(tools.boe_search("mayoria de edad"))
+    run(tools.boe_get_article("CC", "1"))
+    run(tools.boe_get_toc("CC"))
+    run(tools.boe_search_norms("penal"))
+    run(tools.boe_refresh_index())
     fake.not_in_force.add("BOE-A-1889-4763")
-    run(tools.refresh_index())
+    run(tools.boe_refresh_index())
     assert sorted(os.listdir(db.parent)) == ["boe_index.db", "boe_synonyms.json"]
 
 
@@ -68,7 +68,7 @@ def test_corrupt_database_is_reported_and_replaced_by_the_deployment_build(
     db.write_bytes(b"this is not a sqlite database")
     tools = boe_legal.Tools()
     _mock_client(monkeypatch, fake)
-    out = run(tools.search("mayoria de edad", normas=["CC"]))
+    out = run(tools.boe_search("mayoria de edad", normas=["CC"]))
     assert out.startswith("Error: ")  # sqlite error surfaced as plain text
     # the deployment builder replaces the corrupt file
     monkeypatch.setattr(
@@ -76,7 +76,7 @@ def test_corrupt_database_is_reported_and_replaced_by_the_deployment_build(
         lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(fake)),
     )
     deploy.build(db.parent)
-    assert "La mayoria de edad" in run(tools.search("mayoria de edad", normas=["CC"]))
+    assert "La mayoria de edad" in run(tools.boe_search("mayoria de edad", normas=["CC"]))
 
 
 def test_missing_index_fails_without_writing_anything(tmp_path, monkeypatch):
@@ -92,7 +92,7 @@ def test_missing_index_fails_without_writing_anything(tmp_path, monkeypatch):
         boe_legal, "_http_client",
         lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
-    out = run(boe_legal.Tools().search("edad"))
+    out = run(boe_legal.Tools().boe_search("edad"))
     assert out.startswith("Error: BOE index not found")
     assert "build_index.py" in out
     assert calls == []
@@ -108,14 +108,14 @@ def test_single_flight_collapses_concurrent_refreshes(tmp_path, monkeypatch):
     fake.requests.clear()
 
     async def both():
-        return await asyncio.gather(tools.refresh_index(), tools.refresh_index())
+        return await asyncio.gather(tools.boe_refresh_index(), tools.boe_refresh_index())
 
     first, second = run(both())
     assert first == second
     assert len(fake.requests) == 25  # one metadata pass, not two
     # a later, sequential refresh does check again
     fake.requests.clear()
-    run(tools.refresh_index())
+    run(tools.boe_refresh_index())
     assert len(fake.requests) == 25
 
 
@@ -127,12 +127,12 @@ def test_1000_searches_do_not_grow_memory(tmp_path, monkeypatch):
 
     async def main():
         for _ in range(20):  # warm-up
-            await tools.search("mayoria de edad arrendamiento", normas=["CC"])
+            await tools.boe_search("mayoria de edad arrendamiento", normas=["CC"])
         tracemalloc.start()
         before = tracemalloc.take_snapshot()
         for i in range(1000):
             query = "mayoria de edad" if i % 2 else "arrendamiento vivienda"
-            await tools.search(query)
+            await tools.boe_search(query)
         gc.collect()
         after = tracemalloc.take_snapshot()
         tracemalloc.stop()
@@ -157,7 +157,7 @@ def test_20_refresh_cycles_keep_rows_and_memory_stable(tmp_path, monkeypatch):
             fake.not_in_force.add("BOE-A-1995-25444")
         else:
             fake.not_in_force.discard("BOE-A-1995-25444")
-        out = run(tools.refresh_index())
+        out = run(tools.boe_refresh_index())
         assert out.startswith("Checked 25 norms")
     gc.collect()
     after = tracemalloc.take_snapshot()
@@ -209,8 +209,8 @@ def test_no_temp_or_wal_files_after_failed_refresh(tmp_path, monkeypatch):
         boe_legal, "_http_client",
         lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(broken)),
     )
-    out = run(tools.refresh_index())
+    out = run(tools.boe_refresh_index())
     assert "25 metadata checks failed" in out
     assert sorted(os.listdir(db.parent)) == ["boe_index.db", "boe_synonyms.json"]
     # existing data still serves afterwards
-    assert "mayoria de edad" in run(tools.search("mayoria de edad", normas=["CC"])).lower()
+    assert "mayoria de edad" in run(tools.boe_search("mayoria de edad", normas=["CC"])).lower()

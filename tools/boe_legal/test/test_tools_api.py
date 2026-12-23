@@ -22,7 +22,7 @@ def run(coro):
 
 def test_search_returns_article_text_and_citation(tools):
     t, _ = tools
-    out = run(t.search("mayoria de edad", normas=["CC"]))
+    out = run(t.boe_search("mayoria de edad", normas=["CC"]))
     assert "**Código Civil (CC) · Articulo 1** (TITULO PRELIMINAR)" in out
     assert "vigente" in out and "act. 2026-11-04" in out
     assert "La mayoria de edad y la capacidad juridica." in out
@@ -32,7 +32,7 @@ def test_search_returns_article_text_and_citation(tools):
 
 def test_search_multi_query_dedupes_hits(tools):
     t, _ = tools
-    out = run(t.search(queries=["mayoria de edad", "capacidad juridica"], normas=["CC"]))
+    out = run(t.boe_search(queries=["mayoria de edad", "capacidad juridica"], normas=["CC"]))
     assert out.count("**Código Civil (CC) · Articulo 1**") == 1
     assert "Query: mayoria de edad" in out
     assert "Query: capacidad juridica" in out
@@ -40,51 +40,51 @@ def test_search_multi_query_dedupes_hits(tools):
 
 def test_search_no_match_and_bad_arguments(tools):
     t, _ = tools
-    assert "No articles found" in run(t.search("zzzz", normas=["CC"]))
-    assert run(t.search()).startswith("Error: provide")
-    bad = run(t.search("edad", normas=["NOPE"]))
+    assert "No articles found" in run(t.boe_search("zzzz", normas=["CC"]))
+    assert run(t.boe_search()).startswith("Error: provide")
+    bad = run(t.boe_search("edad", normas=["NOPE"]))
     assert bad.startswith("Error: unknown norm 'NOPE'")
     assert "CC, CCom, CE" in bad  # abbreviations from the index, sorted
 
 
 def test_search_respects_limit_and_max_chars(tools):
     t, _ = tools
-    out = run(t.search("arrendamiento vivienda", limit=1))
+    out = run(t.boe_search("arrendamiento vivienda", limit=1))
     assert out.count("**") == 2  # one hit header (bold open/close) + no other hit
-    tiny = run(t.search("mayoria de edad", max_chars=120))
+    tiny = run(t.boe_search("mayoria de edad", max_chars=120))
     assert len(tiny) <= 120
     assert tiny.startswith("Size: ")
 
 
 def test_search_accepts_norm_aliases(tools):
     t, _ = tools
-    out = run(t.search("edad", normas=["cc"]))
+    out = run(t.boe_search("edad", normas=["cc"]))
     assert "Código Civil (CC)" in out
-    out = run(t.search("edad", normas=["Código Civil"]))
+    out = run(t.boe_search("edad", normas=["Código Civil"]))
     assert "Código Civil (CC)" in out
 
 
 def test_get_article_by_number_block_id_and_title(tools):
     t, _ = tools
-    by_number = run(t.get_article("CC", "1"))
-    by_block = run(t.get_article("cc", "a1"))
+    by_number = run(t.boe_get_article("CC", "1"))
+    by_block = run(t.boe_get_article("cc", "a1"))
     assert by_number == by_block
     assert "La mayoria de edad" in by_number
-    by_title = run(t.get_article("CC", "Articulo 2"))
+    by_title = run(t.boe_get_article("CC", "Articulo 2"))
     assert "El arrendamiento urbano" in by_title
 
 
 def test_get_article_errors(tools):
     t, _ = tools
-    assert run(t.get_article("NOPE", "1")).startswith("Error: unknown norm 'NOPE'")
-    missing = run(t.get_article("CC", "999"))
+    assert run(t.boe_get_article("NOPE", "1")).startswith("Error: unknown norm 'NOPE'")
+    missing = run(t.boe_get_article("CC", "999"))
     assert missing.startswith("Error: article '999' not found")
     assert "Valid abbreviations" not in missing
 
 
 def test_get_toc_lists_headings_with_counts(tools):
     t, _ = tools
-    out = run(t.get_toc("CC"))
+    out = run(t.boe_get_toc("CC"))
     assert "**Código Civil (CC)** — 2 preceptos" in out
     assert "TITULO PRELIMINAR — 1 preceptos" in out
     assert "TITULO PRELIMINAR › CAPITULO I — 1 preceptos" in out
@@ -93,10 +93,10 @@ def test_get_toc_lists_headings_with_counts(tools):
 
 def test_search_norms_lists_and_filters(tools):
     t, _ = tools
-    out = run(t.search_norms(""))
+    out = run(t.boe_search_norms(""))
     assert "Norms in force (25):" in out
     assert "**Código Civil (CC)**" in out
-    filtered = run(t.search_norms("penal"))
+    filtered = run(t.boe_search_norms("penal"))
     assert "Norms matching 'penal':" in filtered
     assert "**Código Penal (CP)**" in filtered
     assert "Código Civil" not in filtered
@@ -105,23 +105,23 @@ def test_search_norms_lists_and_filters(tools):
 def test_user_valves_and_argument_precedence(tools):
     t, _ = tools
     user = {"valves": {"max_chars": 100}}
-    out = run(t.search("mayoria de edad", normas=["CC"], __user__=user))
+    out = run(t.boe_search("mayoria de edad", normas=["CC"], __user__=user))
     assert len(out) <= 100 and out.startswith("Size: ")
-    out2 = run(t.search("mayoria de edad", normas=["CC"], max_chars=300, __user__=user))
+    out2 = run(t.boe_search("mayoria de edad", normas=["CC"], max_chars=300, __user__=user))
     assert len(out2) <= 300
-    out3 = run(t.search("mayoria de edad", normas=["CC"], max_chars=0, __user__=user))
+    out3 = run(t.boe_search("mayoria de edad", normas=["CC"], max_chars=0, __user__=user))
     assert not out3.startswith("Size: ")
 
 
 def test_status_events_are_emitted_and_failures_tolerated(tools):
     t, _ = tools
     emitter = Emitter()
-    run(t.search("mayoria de edad", normas=["CC"], __event_emitter__=emitter))
+    run(t.boe_search("mayoria de edad", normas=["CC"], __event_emitter__=emitter))
     assert emitter.events
     assert {e["type"] for e in emitter.events} == {"status"}
     assert emitter.events[-1]["data"]["done"] is True
     # a broken emitter never breaks the lookup
-    out = run(t.search("mayoria de edad", normas=["CC"], __event_emitter__=Emitter(fail=True)))
+    out = run(t.boe_search("mayoria de edad", normas=["CC"], __event_emitter__=Emitter(fail=True)))
     assert "La mayoria de edad" in out
 
 
@@ -133,13 +133,13 @@ def test_norm_no_longer_in_force_after_refresh(tools, monkeypatch):
         boe_legal, "_http_client",
         lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(fake)),
     )
-    summary = run(t.refresh_index())
+    summary = run(t.boe_refresh_index())
     assert "1 dropped" in summary
-    out = run(t.get_article("CC", "1"))
+    out = run(t.boe_get_article("CC", "1"))
     assert out == "Error: Código Civil (CC) is no longer in force."
-    assert "No articles found" in run(t.search("edad", normas=["CC"]))
+    assert "No articles found" in run(t.boe_search("edad", normas=["CC"]))
     # the norm still resolves in the catalogue search? no: it is not in force
-    assert "Código Civil" not in run(t.search_norms(""))
+    assert "Código Civil" not in run(t.boe_search_norms(""))
     assert db.exists()
 
 
@@ -155,7 +155,7 @@ def test_missing_index_becomes_a_deployment_error(tmp_path, monkeypatch):
         boe_legal, "_http_client",
         lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(forbidden)),
     )
-    out = run(t.search("edad"))
+    out = run(t.boe_search("edad"))
     assert out.startswith("Error: BOE index not found")
     assert "build_index.py" in out
     assert not db.exists()

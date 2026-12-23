@@ -61,7 +61,7 @@ def test_module_frontmatter():
 
 def test_the_agent_facing_methods_exist():
     names = {f.__name__ for f in public_functions(boe_legal.Tools)}
-    assert {"search", "get_article", "get_toc", "search_norms", "refresh_index"} <= names
+    assert {"boe_search", "boe_get_article", "boe_get_toc", "boe_search_norms", "boe_refresh_index"} <= names
 
 
 def test_every_public_method_documents_exactly_its_params():

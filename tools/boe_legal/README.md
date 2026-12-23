@@ -41,24 +41,24 @@ Código Penal Militar, criminal liability of minors. Identifiers:
 ## Methods
 
 ```
-search(query=None, queries=None, normas=None, limit=3, max_chars=None)
-get_article(norma, articulo, max_chars=None)
-get_toc(norma)
-search_norms(query)
-refresh_index()
+boe_search(query=None, queries=None, normas=None, limit=3, max_chars=None)
+boe_get_article(norma, articulo, max_chars=None)
+boe_get_toc(norma)
+boe_search_norms(query)
+boe_refresh_index()
 ```
 
-- `search` — up to `limit` articles with their text. `normas` restricts by
+- `boe_search` — up to `limit` articles with their text. `normas` restricts by
   abbreviation (`["CC", "CP"]`), BOE id or name. `queries` resolves several
   queries in one call with deduplicated hits. Strict all-terms matching is
   followed by a relaxed OR search (non-stopword terms, Spanish stemmer, synonym
   lexicon, coverage re-ranking) when strict results are insufficient.
-- `get_article` — one article by number (`12`), block id (`a12`) or provision
+- `boe_get_article` — one article by number (`12`), block id (`a12`) or provision
   title.
-- `get_toc` — headings with article counts, without text.
-- `search_norms` — local catalogue search (abbreviation, name, title, rango);
+- `boe_get_toc` — headings with article counts, without text.
+- `boe_search_norms` — local catalogue search (abbreviation, name, title, rango);
   empty query lists all norms.
-- `refresh_index` — metadata check; re-indexes changed norms and drops norms no
+- `boe_refresh_index` — metadata check; re-indexes changed norms and drops norms no
   longer in force.
 
 ### Output
@@ -120,7 +120,7 @@ If the build host has no access to the BOE, build elsewhere and copy
 The index is a snapshot of AEBOE consolidated texts; updates are on demand.
 Each hit header shows the snapshot date (`vigente · act. YYYY-MM-DD`).
 
-- `refresh_index()` — 25 `/metadatos` requests (~21 kB, ~2 s); re-indexes norms
+- `boe_refresh_index()` — 25 `/metadatos` requests (~21 kB, ~2 s); re-indexes norms
   whose `fecha_actualizacion` or in-force state changed and drops norms no
   longer in force. Returns `Checked 25 norms, N updated, M dropped, K unchanged.`
 - `refresh_ttl_hours` valve (admin, default `0` = off) — when enabled, the first
@@ -145,7 +145,7 @@ Verification query with the tool enabled:
 
 > "¿Qué dice el Código Civil sobre el usufructo de bienes fungibles?"
 
-Expected: one `search` call returning arts. 337, 1545 and 482 CC with citation
+Expected: one `boe_search` call returning arts. 337, 1545 and 482 CC with citation
 `BOE-A-1889-4763`.
 
 ## Configuration
@@ -153,7 +153,7 @@ Expected: one `search` call returning arts. 337, 1545 and 482 CC with citation
 | Valve | Level | Default | Description |
 |---|---|---|---|
 | `max_chars` | admin + user | `8000` / `None` | Output cap (ceiling 32 768; `0` via argument = ceiling) |
-| `refresh_ttl_hours` | admin | `0` | `0` = refresh only on `refresh_index()` / `build_index.py --refresh`; > 0 = inline check after TTL |
+| `refresh_ttl_hours` | admin | `0` | `0` = refresh only on `boe_refresh_index()` / `build_index.py --refresh`; > 0 = inline check after TTL |
 | `verbose` | admin | `true` | Status events in the UI (not visible to the model) |
 | `timeout_ms` | admin | `15000` | HTTP timeout for BOE requests |
 

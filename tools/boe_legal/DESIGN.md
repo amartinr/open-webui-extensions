@@ -193,7 +193,7 @@ Design points:
   version is kept and the block records `upcoming` (rendered as
   `nueva versión desde <date>`).
 - Articles whose text contains `(Derogad…)` are stored with `derogado=1`,
-  excluded from `search`, and returned by `get_article` marked `[derogado]`.
+  excluded from `boe_search`, and returned by `boe_get_article` marked `[derogado]`.
 - Preamble, headings and signature blocks are stored without text.
 
 ### 4.4 In-force filter
@@ -219,9 +219,9 @@ lookups return `Error: <norm> is no longer in force`. Every hit carries
 |---|---|---|
 | Deployment build (`build_index.py`) | Rebuilds the database from scratch from `boe_corpus.json`: one `/id/{id}` request per norm (metadatos + texto), in-memory parse, index; seeds `boe_synonyms.json` if absent. Locates `boe_legal.py` via `--module`, script directory, `--dest`, cwd, or `<DATA_DIR>/cache/tools/*/boe_legal.py` | 25 requests, ~4 s |
 | Index file missing | Lookup fails with `Error: BOE index not found at <path>; build it at deployment time with build_index.py`; no request, no file created | 0 |
-| Lookup (`search`, `get_article`, `get_toc`, `search_norms`) | Read-only SQLite query; the only index check is that the file exists | < 1 ms local query |
-| `refresh_index()` | 25 `/metadatos` requests; re-indexes norms whose `fecha_actualizacion` or in-force state changed; drops norms no longer in force | ~2 s sequential, ~0.6 s at concurrency 4; +0.5 s per changed norm |
-| `refresh_ttl_hours` (default `0`) | If > 0, the first lookup after the TTL runs the `refresh_index()` check inline | as above, once per TTL |
+| Lookup (`boe_search`, `boe_get_article`, `boe_get_toc`, `boe_search_norms`) | Read-only SQLite query; the only index check is that the file exists | < 1 ms local query |
+| `boe_refresh_index()` | 25 `/metadatos` requests; re-indexes norms whose `fecha_actualizacion` or in-force state changed; drops norms no longer in force | ~2 s sequential, ~0.6 s at concurrency 4; +0.5 s per changed norm |
+| `refresh_ttl_hours` (default `0`) | If > 0, the first lookup after the TTL runs the `boe_refresh_index()` check inline | as above, once per TTL |
 | `build_index.py --refresh` | Same incremental check from the CLI; keeps the database in place | ~2 s |
 | BOE unreachable during refresh | Existing database keeps serving; failures are reported in the refresh summary | 0 |
 
@@ -230,14 +230,14 @@ lookups return `Error: <norm> is no longer in force`. Every hit carries
   as plain `Error: …` text and resolved by re-running `build_index.py`.
 - Refresh is single-flight per process (`asyncio.Lock`).
 - Writes are per-norm transactions (`DELETE` + `INSERT`); `journal_mode=DELETE`.
-- `refresh_index()` returns `Checked 25 norms, N updated, M dropped, K unchanged.`
+- `boe_refresh_index()` returns `Checked 25 norms, N updated, M dropped, K unchanged.`
 
 ## 6. Tool API
 
 All methods are async. Docstrings follow the Open WebUI contract: reST
 `:param name:` directives, one per parameter, single-line descriptions.
 
-### `search(query=None, queries=None, normas=None, limit=3, max_chars=None)`
+### `boe_search(query=None, queries=None, normas=None, limit=3, max_chars=None)`
 
 - Returns up to `limit` articles with their text.
 - `queries`: list of queries resolved in one call; hits deduplicated.
@@ -268,21 +268,21 @@ BOE-A-1889-4763 · https://www.boe.es/buscar/act.php?id=BOE-A-1889-4763
   total cap trims the body, the citation footer is preserved. No retry hints or
   cursors are emitted.
 
-### `get_article(norma, articulo, max_chars=None)`
+### `boe_get_article(norma, articulo, max_chars=None)`
 
 Article number (`12`), block id (`a12`) or provision title. Derogated articles
 are returned marked `[derogado]`.
 
-### `get_toc(norma)`
+### `boe_get_toc(norma)`
 
 Table of contents: headings with their precepto counts, no article text.
 
-### `search_norms(query)`
+### `boe_search_norms(query)`
 
 Local search over the 25-norm catalogue (abbreviation, name, title, rango).
 Empty query lists all norms.
 
-### `refresh_index()`
+### `boe_refresh_index()`
 
 Metadata check described in §5. Returns a one-line summary. Returns a
 deployment error if the database is missing.
@@ -296,8 +296,8 @@ deployment error if the database is missing.
 | `verbose` | admin | `true` | admin |
 | `timeout_ms` | admin | `15000` | admin |
 
-`verbose` gates the status events (`status` type) emitted during `search`,
-`get_article` and `refresh_index`. Events are UI-only.
+`verbose` gates the status events (`status` type) emitted during `boe_search`,
+`boe_get_article` and `boe_refresh_index`. Events are UI-only.
 
 ## 7. Memory and resource rules
 
