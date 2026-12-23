@@ -18,6 +18,7 @@ import math
 import os
 import re
 import sqlite3
+import time
 import unicodedata
 import xml.etree.ElementTree as ET
 from contextlib import closing
@@ -143,9 +144,12 @@ class Tools:
 
     def __init__(self):
         self.valves = self.Valves()
-        # Serialises explicit refresh / cold start calls inside this process
-        # (single-flight): two concurrent calls do one metadata pass, not two.
+        # Serialises explicit refresh / cold start calls inside this process.
         self._index_lock = asyncio.Lock()
+        # Single-flight: a call that waited for another refresh reuses its
+        # result instead of doing a second metadata pass.
+        self._last_refresh_at: Optional[float] = None
+        self._last_refresh_line: Optional[str] = None
 
     # ── index lifecycle ────────────────────────────────────────────────
 
@@ -199,8 +203,15 @@ class Tools:
         """
         del __event_emitter__, __user__  # injected by Open WebUI, unused here
         db_path = _db_path(__id__)
+        requested_at = time.monotonic()
         try:
             async with self._index_lock:
+                if (
+                    self._last_refresh_line is not None
+                    and self._last_refresh_at is not None
+                    and self._last_refresh_at >= requested_at
+                ):
+                    return self._last_refresh_line
                 async with _http_client(self.valves.timeout_ms) as client:
                     cold = not index_is_ready(db_path) or not corpus_in_sync(db_path)
                     await ensure_index(db_path, client)
@@ -223,6 +234,8 @@ class Tools:
         line = ", ".join(parts) + "."
         if summary["errors"]:
             line += f" {len(summary['errors'])} metadata checks failed."
+        self._last_refresh_at = time.monotonic()
+        self._last_refresh_line = line
         return line
 
 
@@ -757,7 +770,7 @@ def reset_index(conn: sqlite3.Connection) -> None:
 def get_meta(conn: sqlite3.Connection) -> dict[str, str]:
     try:
         return {row["key"]: row["value"] for row in conn.execute("SELECT key, value FROM meta")}
-    except sqlite3.OperationalError:
+    except sqlite3.Error:
         return {}
 
 
@@ -978,32 +991,58 @@ async def _reconcile_corpus(
     return summary
 
 
+def _remove_db_files(db_path: Path) -> None:
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        candidate = Path(str(db_path) + suffix)
+        if candidate.exists():
+            candidate.unlink()
+
+
+def _safe_ready(conn: sqlite3.Connection) -> bool:
+    try:
+        return index_ready(conn)
+    except sqlite3.Error:
+        return False
+
+
 async def ensure_index(
     db_path: Path, client: httpx.AsyncClient, *, today: Optional[date] = None
 ) -> dict[str, Any]:
     """Make sure the index exists and matches CORPUS.
 
     Cold start (no valid DB) builds inline and removes the file if it fails,
-    so no partial database is ever left behind. With a valid DB this only
-    reconciles the corpus list and never touches the network when the corpus
-    is unchanged.
+    so no partial database is ever left behind. A corrupt or stale DB file is
+    replaced from scratch. With a valid DB this only reconciles the corpus
+    list and never touches the network when the corpus is unchanged.
     """
     db_path.parent.mkdir(parents=True, exist_ok=True)
     fresh = not db_path.exists()
-    conn = _connect(db_path)
     try:
-        if fresh or not index_ready(conn):
+        conn = _connect(db_path)
+    except sqlite3.DatabaseError:
+        # Corrupt file: PRAGMAs fail before any schema check can run.
+        _remove_db_files(db_path)
+        fresh = True
+        conn = _connect(db_path)
+    try:
+        if not _safe_ready(conn):
+            if not fresh:
+                # Corrupt or stale schema: start from a clean file.
+                conn.close()
+                _remove_db_files(db_path)
+                fresh = True
+                conn = _connect(db_path)
             reset_index(conn)
             init_index(conn)
             return await _full_build(conn, client, today=today)
         return await _reconcile_corpus(conn, client, today=today)
     except Exception:
-        conn.close()
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
         if fresh:
-            for suffix in ("", "-journal", "-wal", "-shm"):
-                candidate = Path(str(db_path) + suffix)
-                if candidate.exists():
-                    candidate.unlink()
+            _remove_db_files(db_path)
         raise
     finally:
         try:
@@ -1066,11 +1105,14 @@ def metadata_check_expired(db_path: Path, ttl_hours: int) -> bool:
         return False
     if not db_path.exists():
         return True
-    conn = _connect(db_path)
     try:
-        last = get_meta(conn).get("last_metadata_check_at")
-    finally:
-        conn.close()
+        conn = _connect(db_path)
+        try:
+            last = get_meta(conn).get("last_metadata_check_at")
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return True
     if not last:
         return True
     try:
@@ -1550,7 +1592,10 @@ def index_is_ready(db_path: Path) -> bool:
     """True when the DB exists and has the current schema."""
     if not db_path.exists():
         return False
-    conn = _connect(db_path)
+    try:
+        conn = _connect(db_path)
+    except sqlite3.Error:
+        return False
     try:
         return index_ready(conn)
     except sqlite3.Error:
@@ -1563,7 +1608,10 @@ def corpus_in_sync(db_path: Path) -> bool:
     """True when the stored norm list matches CORPUS (abbr and id)."""
     if not db_path.exists():
         return False
-    conn = _connect(db_path)
+    try:
+        conn = _connect(db_path)
+    except sqlite3.Error:
+        return False
     try:
         stored = load_norms(conn)
     except sqlite3.Error:
