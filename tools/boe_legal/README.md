@@ -62,7 +62,7 @@ refresh_index()
 ### Example result
 
 ```
-**Código Civil (CC) · art. 231** — vigente · act. 2026-09-07
+**Código Civil (CC) · Art 231** (TÍTULO IV › CAPÍTULO I) — vigente · act. 2026-09-07
 Artículo 231.
 ...
 

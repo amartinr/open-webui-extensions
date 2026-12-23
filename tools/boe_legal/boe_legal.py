@@ -7,7 +7,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Answers questions about Spanish basic legislation in force using the consolidated legislation published by the AEBOE. Returns the text of the relevant article (not the whole law) with its citation, and one call can resolve several queries at once.
 required_open_webui_version: 0.9.0
 requirements: httpx
-version: 0.1.0
+version: 0.2.0
 licence: MIT
 """
 
@@ -47,7 +47,7 @@ MAX_QUERIES = 8
 METADATA_CONCURRENCY = 4
 
 USER_AGENT = (
-    "open-webui-boe-legal/0.1.0 "
+    "open-webui-boe-legal/0.2.0 "
     "(+https://github.com/amartinr/open-webui-extensions)"
 )
 

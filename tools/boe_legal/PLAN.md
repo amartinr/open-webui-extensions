@@ -5,7 +5,7 @@ a time. Guiding rule: **every iteration ends with a working, testable,
 committable product** — never a half-wired feature.
 
 **Branch:** `feat/boe_legal_tool`
-**Status:** Iterations 0–1 **done**. Iterations 2–4 pending.
+**Status:** Iterations 0–2 **done**. Iterations 3–4 pending.
 
 ---
 
@@ -105,24 +105,24 @@ Goal: build and refresh the index from the API, with no queries exposed yet. ✅
 
 ### Iteration 2 — Query surface (the agent's four methods)
 
-Goal: answer questions in one call from the local index.
+Goal: answer questions in one call from the local index. ✅ DONE (v0.2.0)
 
-- [ ] `search(query=None, queries=None, normas=None, limit=5, max_chars=None)`:
+- [x] `search(query=None, queries=None, normas=None, limit=5, max_chars=None)`:
       FTS5 BM25 (weights over text/title), `derogado=0` by default, `normas`
       filter, multi-query dedupe, top-k **full article text** in the response,
       one shared citation line per norm (BOE id + consolidated HTML URL),
       header `**<Norm> · art. N** — vigente · act. YYYY-MM-DD`.
-- [ ] `get_article(norma, articulo, max_chars=None)`: number or block id,
+- [x] `get_article(norma, articulo, max_chars=None)`: number or block id,
       `[derogado]` marking, `en vigor desde` when applicable.
-- [ ] `get_toc(norma)`: structure without text.
-- [ ] `search_norms(query)`: local catalog search by title/abbreviation/rango.
-- [ ] Output budget: `max_chars` default 8000, hard ceiling
+- [x] `get_toc(norma)`: structure without text.
+- [x] `search_norms(query)`: local catalog search by title/abbreviation/rango.
+- [x] Output budget: `max_chars` default 8000, hard ceiling
       `MAX_OUTPUT_CHARS = 32768` (argument/valve can only lower it),
       `Size: X of Y (truncated)` marker, no retry hints, no cursor fields.
-- [ ] Error model (DESIGN §8): plain-text `Error: …` results, valid-abbrev
+- [x] Error model (DESIGN §8): plain-text `Error: …` results, valid-abbrev
       listing, unknown article, norm no longer in force.
-- [ ] Progress events behind the `verbose` valve; never `chat:message:error`.
-- [ ] Tests: ranking, accents/prefixes, filters, dedupe, truncation, error
+- [x] Progress events behind the `verbose` valve; never `chat:message:error`.
+- [x] Tests: ranking, accents/prefixes, filters, dedupe, truncation, error
       paths, determinism, output compactness.
 
 *Commit:* `feat(boe_legal): add search, get_article, get_toc and search_norms (v0.2.0)`
