@@ -141,7 +141,8 @@ It keeps a **local, per-article index** in SQLite and answers from it.
 ### 4.1 Where the database lives
 
 ```
-<DATA_DIR>/cache/tools/<tool_id>/boe_index.db
+<DATA_DIR>/cache/tools/<tool_id>/boe_index.db       # the per-article index
+<DATA_DIR>/cache/tools/<tool_id>/boe_synonyms.json  # editable synonym lexicon
 ```
 
 Resolved exactly like `smart_fetch_url`'s cache: `from open_webui.config import
@@ -287,13 +288,21 @@ description on a single line.
 - `normas` restricts to a subset by abbreviation (`["CC", "CP"]`).
 - **Query relaxation and expansion**: strict all-terms matching first; if that
   does not fill `limit`, the query is relaxed to an OR over its non-stopword
-  terms, expanded with a light Spanish stemmer (`consumirlas` → `consum`) and a
-  legal synonym lexicon (`alquiler` → `arrendamiento`, `sueldo` → `salario`,
-  `coche` → `vehículo`, …), and candidates are re-ranked by how many query
-  concepts they cover (strict hits first). Expansion is **internal**: it changes
-  which articles are retrieved, never the number of output tokens. It keeps
-  natural-language questions (e.g. "usufructo sobre bienes fungibles") from
-  coming back empty or buried when the norm words the concept differently.
+  terms, expanded with a light Spanish stemmer (`consumirlas` → `consum`) and
+  the synonym lexicon (`boe_synonyms.json`, e.g. `alquiler` → `arrendamiento`,
+  `sueldo` → `salario`, `coche` → `vehículo`), and candidates are re-ranked by
+  how many query concepts they cover (strict hits first). Expansion is
+  **internal**: it changes which articles are retrieved, never the number of
+  output tokens. It keeps natural-language questions (e.g. "usufructo sobre
+  bienes fungibles") from coming back empty or buried when the norm words the
+  concept differently.
+
+  The lexicon is a structured JSON file (`{"version": 1, "synonyms":
+  {"alquiler": ["arrendamiento", "arrendar"], …}}`) that lives **next to the
+  database** and is seeded from the module copy on cold start; editing it takes
+  effect on the next search (no reindex, no restart). If the file is missing
+  the stemmer and OR relaxation still apply; if it is malformed it is ignored
+  with a log warning.
 - Each hit:
 
 ```
@@ -369,7 +378,7 @@ Hard rules; the tool must stay flat in memory across thousands of calls.
 | Bounded concurrency for metadata checks (`asyncio.Semaphore(4)` / 25 small tasks) | Bounded tasks, polite to BOE |
 | No `atexit.register` (it pinned instances in `smart_fetch_url`); if a persistent resource ever appears, `weakref.finalize(self, ..., weakref.ref(self))` | Instances stay collectable by GC |
 | No threads, no executors, no background tasks | Nothing outlives the call |
-| Rebuild/update in-place in one transaction; journal mode `DELETE`; no temp files or `.tmp` renames | Single artifact: `boe_index.db`. A hot journal after a crash is recovered and removed automatically by SQLite on next open |
+| Rebuild/update in-place in one transaction; journal mode `DELETE`; no temp files or `.tmp` renames. One process reads `boe_synonyms.json` per relaxed search (no RAM cache) | Two artifacts only: `boe_index.db` and the seeded `boe_synonyms.json`. A hot journal after a crash is recovered and removed automatically by SQLite on next open |
 | Nothing downloaded is ever written to disk | Downloads are indexed straight from memory; deleting the DB is the only file operation, and it self-heals |
 
 Measured budget (local run, 2026-12): CC parse 0.05 s, index 17 ms, DB 1.7 MB,

@@ -109,6 +109,10 @@ method argument > user valve > admin valve > default.
 - The per-article index lives in
   `<DATA_DIR>/cache/tools/<tool_id>/boe_index.db`; it is rebuilt automatically
   if missing.
+- Next to it lives **`boe_synonyms.json`**, the editable synonym lexicon used
+  by query relaxation (`{"version": 1, "synonyms": {"alquiler":
+  ["arrendamiento"]}}`). It is seeded on first build and can be edited in
+  place: changes apply on the next search, no reindex needed.
 - The BOE's HTML search page is **not** used (not an API, disallowed by
   `robots.txt`, returns whole norms without snippets).
 
