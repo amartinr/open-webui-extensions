@@ -40,6 +40,21 @@ def test_repo_lexicon_file_parses():
     assert all(isinstance(v, tuple) and v for v in synonyms.values())
 
 
+def test_repo_lexicon_covers_cadastre_and_colloquial_terms(tmp_path):
+    raw = (MODULE_DIR / "boe_synonyms.json").read_text(encoding="utf-8")
+    synonyms = boe_legal.parse_synonyms(raw)
+    assert "vivienda" in synonyms["casa"]
+    assert "propietario" in synonyms["dueno"]
+    assert "parcela" in synonyms["terreno"]
+    assert "catastral" in synonyms["catastro"]
+    conn = _db_with_text(tmp_path, "La vivienda y la parcela catastral.")
+    try:
+        hits = boe_legal.search_articles(conn, "casa")
+        assert [h.block_id for h in hits] == ["a1"]
+    finally:
+        conn.close()
+
+
 def test_parse_synonyms_accepts_wrapper_and_flat_shapes():
     wrapped = json.dumps({"version": 1, "synonyms": {"Alquiler": ["Arrendamiento"]}})
     assert boe_legal.parse_synonyms(wrapped) == {"alquiler": ("arrendamiento",)}

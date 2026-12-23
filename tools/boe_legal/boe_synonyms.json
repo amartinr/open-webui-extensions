@@ -13,6 +13,10 @@
       "arrendamiento",
       "arrendar"
     ],
+    "ampliacion": [
+      "construccion",
+      "obra"
+    ],
     "arrendaticio": [
       "arrendamiento"
     ],
@@ -29,8 +33,36 @@
     "boda": [
       "matrimonio"
     ],
+    "cambiar": [
+      "transmitir",
+      "modificar"
+    ],
+    "cambio": [
+      "transmision",
+      "modificacion"
+    ],
+    "casa": [
+      "vivienda",
+      "inmueble",
+      "edificio"
+    ],
+    "casas": [
+      "vivienda",
+      "inmueble",
+      "edificio"
+    ],
+    "catastral": [
+      "catastro"
+    ],
+    "catastro": [
+      "catastral"
+    ],
     "coche": [
       "vehiculo"
+    ],
+    "compraventa": [
+      "transmision",
+      "venta"
     ],
     "consumible": [
       "fungible",
@@ -52,9 +84,19 @@
       "perjuicio",
       "indemnizacion"
     ],
+    "demolicion": [
+      "derribo"
+    ],
+    "derribo": [
+      "demolicion"
+    ],
     "desahucio": [
       "desalojo",
       "arrendamiento"
+    ],
+    "deslinde": [
+      "linde",
+      "lindero"
     ],
     "despedir": [
       "despido",
@@ -72,6 +114,21 @@
       "disolucion",
       "separacion",
       "matrimonio"
+    ],
+    "donacion": [
+      "transmision"
+    ],
+    "duena": [
+      "propietario",
+      "titular"
+    ],
+    "dueno": [
+      "propietario",
+      "titular"
+    ],
+    "duenos": [
+      "propietario",
+      "titular"
     ],
     "empresa": [
       "empresario",
@@ -97,6 +154,11 @@
       "garantia",
       "caucion"
     ],
+    "finca": [
+      "parcela",
+      "inmueble",
+      "suelo"
+    ],
     "fungible": [
       "consumible",
       "consumir"
@@ -104,6 +166,10 @@
     "fungibles": [
       "consumible",
       "consumir"
+    ],
+    "garaje": [
+      "construccion",
+      "inmueble"
     ],
     "heredar": [
       "sucesion",
@@ -130,6 +196,10 @@
       "hurto",
       "sustraer"
     ],
+    "ibi": [
+      "impuesto",
+      "inmuebles"
+    ],
     "incumplimiento": [
       "resolucion",
       "indemnizacion"
@@ -137,6 +207,19 @@
     "jefe": [
       "empresario",
       "empleador"
+    ],
+    "linde": [
+      "lindero",
+      "deslinde",
+      "limite"
+    ],
+    "lindero": [
+      "linde",
+      "deslinde",
+      "limite"
+    ],
+    "local": [
+      "inmueble"
     ],
     "matar": [
       "homicidio",
@@ -153,6 +236,20 @@
     ],
     "mutuo": [
       "prestamo"
+    ],
+    "nave": [
+      "inmueble",
+      "construccion"
+    ],
+    "obra": [
+      "construccion",
+      "reforma",
+      "edificacion"
+    ],
+    "obras": [
+      "construccion",
+      "reforma",
+      "edificacion"
     ],
     "okupar": [
       "usurpacion",
@@ -180,12 +277,48 @@
       "alimentos",
       "compensatoria"
     ],
+    "piscina": [
+      "construccion",
+      "instalacion"
+    ],
+    "piso": [
+      "vivienda",
+      "inmueble"
+    ],
+    "plano": [
+      "cartografia",
+      "grafico",
+      "representacion"
+    ],
     "prestamo": [
       "mutuo"
+    ],
+    "propietario": [
+      "dueno",
+      "titular"
+    ],
+    "reforma": [
+      "rehabilitacion",
+      "construccion",
+      "obra"
     ],
     "robo": [
       "hurto",
       "sustraccion"
+    ],
+    "rural": [
+      "rustico",
+      "agrario"
+    ],
+    "rustica": [
+      "rural",
+      "agrario",
+      "rustico"
+    ],
+    "rustico": [
+      "rural",
+      "agrario",
+      "rustica"
     ],
     "salario": [
       "retribucion"
@@ -206,18 +339,47 @@
       "mercantil",
       "socios"
     ],
+    "solar": [
+      "parcela",
+      "suelo",
+      "inmueble"
+    ],
     "sueldo": [
       "salario",
       "retribucion"
+    ],
+    "suelo": [
+      "parcela",
+      "terreno",
+      "inmueble"
+    ],
+    "terreno": [
+      "parcela",
+      "suelo",
+      "inmueble",
+      "finca"
+    ],
+    "terrenos": [
+      "parcela",
+      "suelo",
+      "inmueble",
+      "finca"
     ],
     "testamento": [
       "sucesion",
       "legado",
       "heredero"
     ],
+    "titularidad": [
+      "titular"
+    ],
     "trabajador": [
       "empleado",
       "asalariado"
+    ],
+    "trastero": [
+      "construccion",
+      "inmueble"
     ],
     "usufructo": [
       "usufructuario",
@@ -227,6 +389,10 @@
       "vacacion",
       "descanso"
     ],
+    "venta": [
+      "transmision",
+      "compraventa"
+    ],
     "viuda": [
       "viudo",
       "conyuge"
@@ -234,6 +400,10 @@
     "viudo": [
       "viuda",
       "conyuge"
+    ],
+    "vivienda": [
+      "casa",
+      "inmueble"
     ]
   }
 }
