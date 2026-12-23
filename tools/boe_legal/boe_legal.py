@@ -255,3 +255,131 @@ def parse_metadatos(xml_bytes: bytes, abbr: str) -> NormMeta:
         estatus_derogacion=_elem_text(md, "estatus_derogacion"),
         estatus_anulacion=_elem_text(md, "estatus_anulacion"),
     )
+
+
+# ──────────────────────────────────────────────
+#  Consolidated text: blocks
+# ──────────────────────────────────────────────
+
+
+class Block(NamedTuple):
+    """One consolidated block (article, heading, preamble, ...)."""
+
+    block_id: str
+    tipo: str
+    title: str
+    hierarchy: str
+    text: str
+    derogado: int
+    fecha_vigencia: str
+    upcoming: str  # fecha_vigencia of a newer version not yet in force
+
+
+DEROGADO_RE = re.compile(r"\(\s*derogad", re.IGNORECASE)
+
+
+def _collect_version_text(elem: ET.Element, out: list[str]) -> None:
+    """Collect text of a <version>, dropping editorial notes (nota_pie)."""
+    if elem.tag == "blockquote":
+        return
+    if "nota_pie" in (elem.get("class") or ""):
+        return
+    if elem.text:
+        out.append(elem.text)
+    for child in elem:
+        _collect_version_text(child, out)
+        if child.tail:
+            out.append(child.tail)
+
+
+def _version_text(version: ET.Element) -> str:
+    parts: list[str] = []
+    _collect_version_text(version, parts)
+    return " ".join("".join(parts).split())
+
+
+def _hierarchy_label(parts: dict[str, str]) -> str:
+    return " › ".join(v for v in parts.values() if v)
+
+
+def _parse_bloque(
+    elem: ET.Element, today_str: str, hierarchy: dict[str, str]
+) -> Optional[Block]:
+    block_id = (elem.get("id") or "").strip()
+    if not block_id:
+        return None
+    tipo = (elem.get("tipo") or "").strip().lower()
+    title = (elem.get("titulo") or "").strip()
+
+    if tipo in ("encabezado", "cabecera"):
+        up = title.upper()
+        if up.startswith(("TÍTULO", "TITULO")):
+            hierarchy["titulo"] = title
+            hierarchy["capitulo"] = ""
+            hierarchy["seccion"] = ""
+        elif up.startswith(("CAPÍTULO", "CAPITULO")):
+            hierarchy["capitulo"] = title
+            hierarchy["seccion"] = ""
+        elif up.startswith(("SECCIÓN", "SECCION")):
+            hierarchy["seccion"] = title
+        return Block(block_id, tipo, title, _hierarchy_label(hierarchy), "", 0, "", "")
+
+    layout = _hierarchy_label(hierarchy)
+    if tipo != "precepto":
+        # Preamble, initial note, signature: structure only, no text stored.
+        return Block(block_id, tipo, title, layout, "", 0, "", "")
+
+    versions = [child for child in elem if child.tag == "version"]
+    if not versions:
+        return Block(block_id, tipo, title, layout, "", 0, "", "")
+
+    def _vig(v: ET.Element) -> str:
+        return v.get("fecha_vigencia") or ""
+
+    latest = max(versions, key=_vig)
+    upcoming = ""
+    chosen = latest
+    if _vig(latest) and _vig(latest) > today_str:
+        # Vacatio legis: a newer version is published but not yet in force.
+        in_force_versions = [v for v in versions if _vig(v) <= today_str]
+        if in_force_versions:
+            chosen = max(in_force_versions, key=_vig)
+            upcoming = _vig(latest)
+
+    text = _version_text(chosen)
+    derogado = 1 if DEROGADO_RE.search(text) else 0
+    return Block(
+        block_id=block_id,
+        tipo=tipo,
+        title=title,
+        hierarchy=layout,
+        text=text,
+        derogado=derogado,
+        fecha_vigencia=_vig(chosen),
+        upcoming=upcoming,
+    )
+
+
+def parse_texto(xml_bytes: bytes, *, today: Optional[date] = None) -> list[Block]:
+    """Parse a BOE ``/texto`` (or block) response into :class:`Block` rows.
+
+    Streaming parse: each ``<bloque>`` is processed and cleared as soon as it
+    ends, so peak memory stays a few MB regardless of the law size.
+    """
+    today_str = (today or date.today()).strftime("%Y%m%d")
+    blocks: list[Block] = []
+    hierarchy = {"titulo": "", "capitulo": "", "seccion": ""}
+    try:
+        stream = io.BytesIO(xml_bytes)
+        for event, elem in ET.iterparse(stream, events=("end",)):
+            if event != "end" or elem.tag != "bloque":
+                continue
+            parsed = _parse_bloque(elem, today_str, hierarchy)
+            if parsed is not None:
+                blocks.append(parsed)
+            elem.clear()
+    except ET.ParseError as exc:
+        raise BOEError(f"invalid text XML: {exc}") from exc
+    if not blocks:
+        raise BOEError("BOE text response has no bloques")
+    return blocks
