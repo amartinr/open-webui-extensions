@@ -4,7 +4,7 @@ Open WebUI tool for querying Spanish basic legislation in force from the
 consolidated texts published by the Agencia Estatal Boletín Oficial del Estado
 (AEBOE).
 
-Version 1.5.0. Design: [DESIGN.md](./DESIGN.md). Implementation record:
+Version 1.6.0. Design: [DESIGN.md](./DESIGN.md). Implementation record:
 [PLAN.md](./PLAN.md).
 
 ## Function
@@ -20,6 +20,9 @@ Version 1.5.0. Design: [DESIGN.md](./DESIGN.md). Implementation record:
   can also fetch an unindexed BOE id on demand from the BOE open-data API,
   validated as consolidated and in force, and cached in memory with LRU
   eviction (no disk writes).
+- Opt-in `offset` pagination (`Offset`/`Size`/`EOF` markers, no `Next`
+  cursor) reads long articles, tables of contents and truncated search
+  results in character windows.
 - No background activity; two files on disk (`boe_index.db`,
   `boe_synonyms.json`).
 
@@ -46,9 +49,9 @@ Código Penal Militar, criminal liability of minors. Identifiers:
 ## Methods
 
 ```
-boe_search(query=None, queries=None, norms=None, limit=3, max_chars=None)
-boe_get_article(norm, article, max_chars=None)
-boe_get_toc(norm)
+boe_search(query=None, queries=None, norms=None, limit=3, max_chars=None, offset=0)
+boe_get_article(norm, article, max_chars=None, offset=0)
+boe_get_toc(norm, max_chars=None, offset=0)
 boe_search_norms(query)
 boe_refresh_index()
 ```
@@ -58,13 +61,16 @@ boe_refresh_index()
   searched in memory with the same matching rules. `queries` resolves several
   queries in one call with deduplicated hits. Strict all-terms matching is
   followed by a relaxed OR search (non-stopword terms, Spanish stemmer, synonym
-  lexicon, coverage re-ranking) when strict results are insufficient.
+  lexicon, coverage re-ranking) when strict results are insufficient. `offset`
+  pages through the rendered result body.
 - `boe_get_article` — one article by the identifier shown after `·` in
   `boe_search` (e.g. `460`, `artículo veintidós`), block id (`a12`) or provision
-  title. An unindexed BOE id is fetched on demand.
+  title. An unindexed BOE id is fetched on demand. `offset` pages through the
+  article text.
 - `boe_get_toc` — chapter/title headings with article counts, without text; it
   does not list article titles (use `boe_search` to find an article identifier).
-  An unindexed BOE id is fetched on demand.
+  An unindexed BOE id is fetched on demand. `offset` pages through the
+  headings.
 - `boe_search_norms` — local catalogue search (abbreviation, name, title, rango);
   empty query lists all norms.
 - `boe_refresh_index` — metadata check; re-indexes changed norms and drops norms no
@@ -94,10 +100,24 @@ Artículo 231.
 BOE-A-1889-4763 · https://www.boe.es/buscar/act.php?id=BOE-A-1889-4763
 ```
 
-Budget: `limit` defaults to 3; each article is clipped at 2 000 characters with
-a `Size: X of Y (truncated)` marker; total output is capped by `max_chars`
-(8 000 default, 32 768 ceiling). The citation footer is preserved when the body
-is trimmed. No retry hints or cursors.
+Budget: `limit` defaults to 3; in `boe_search` each hit is clipped at 2 000
+characters with a `Size: X of Y (truncated)` marker; total output is capped by
+`max_chars` (8 000 default, 32 768 ceiling). The citation footer is preserved
+when the body is trimmed. No retry hints or `Next` cursors.
+
+### Offset pagination
+
+Pagination is opt-in. When a result is cut, pass the delivered count from the
+first number of `Size: X of Y (truncated)` as `offset` to read the next window;
+`X` counts characters of the content body (article text, TOC headings or
+rendered search body), not of the header/markers/footer. With a non-zero
+`offset` the output starts with `Offset: N` and `Size: X of Y (truncated)` (or
+`Total: Y` when the window is empty), `EOF: true` marks the last window and
+there is deliberately no `Next` cursor. An offset at or past the end returns an
+empty body with `EOF: true`, not an error. `offset=0` (or an invalid/negative
+value) is the normal first page and emits no `Offset`/`EOF` fields. Headers are
+repeated on every page and the search citation footer is kept on every page;
+the offset space excludes both.
 
 ## Deployment
 

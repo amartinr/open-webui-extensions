@@ -1,7 +1,7 @@
 # Implementation Plan — boe_legal
 
 Branch: `feat/boe_legal_tool`
-Status: delivered (v1.5.0). Design: [DESIGN.md](./DESIGN.md). Usage:
+Status: delivered (v1.6.0). Design: [DESIGN.md](./DESIGN.md). Usage:
 [README.md](./README.md).
 
 ## 1. Conventions
@@ -111,6 +111,13 @@ of minors (DESIGN §1).
 - [x] Shared BM25 ranking between the index fallback and on-demand blocks; searches without unindexed ids in `norms` never fetch.
 - [x] Tests for on-demand search, cache reuse across search/article/TOC, mixed indexed + unindexed filters, remote-id cap, error propagation and block/index parity.
 - [x] Documentation updates (`DESIGN.md`, `README.md`).
+
+### Iteration 9 — Offset pagination for long results (done, v1.6.0)
+
+- [x] Opt-in `offset` pagination on `boe_search`, `boe_get_article` and `boe_get_toc`: absolute character windows over the content body, `Offset`/`Size`/`EOF` markers and no `Next` cursor (same semantics as `smart_fetch_url`).
+- [x] First-page (`offset=0`) cuts report content-based `Size: X of Y (truncated)`, so `X` continues directly as `offset`; headers/citation footer stay outside the offset space and are kept on every page.
+- [x] `boe_get_article` now returns the full article text up to `max_chars` (2000-char clip remains search-hit only) and pages it with `offset`.
+- [x] Tests for offset normalization, windowing/EOF/rebuild, page composition and method-level pagination (indexed and on demand); documentation updates.
 
 ## 5. Out of scope
 

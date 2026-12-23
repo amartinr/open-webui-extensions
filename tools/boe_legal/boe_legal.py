@@ -7,7 +7,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Answers questions about Spanish basic legislation in force using the consolidated legislation published by the AEBOE. Returns the text of the relevant article (not the whole law) with its citation, and one call can resolve several queries at once.
 required_open_webui_version: 0.9.0
 requirements: httpx
-version: 1.5.0
+version: 1.6.0
 licence: MIT
 """
 
@@ -212,7 +212,7 @@ class Tools:
         return meta, blocks
 
     async def _remote_article(
-        self, boe_id: str, article: str, budget: int
+        self, boe_id: str, article: str, budget: int, offset: int = 0
     ) -> str:
         meta, blocks = await self._fetch_remote_norm(boe_id)
         info = norm_info_from_meta(meta)
@@ -224,17 +224,18 @@ class Tools:
             return unknown_article_error_message(
                 info.name, info.abbr, samples, article
             )
-        out = format_article_block(
+        return format_article_output(
             info,
             block.title,
             block.hierarchy,
             block.text,
             derogado=bool(block.derogado),
             upcoming=block.upcoming,
+            max_chars=budget,
+            offset=offset,
         )
-        return fit_output(out, budget)
 
-    async def _remote_toc(self, boe_id: str, budget: int) -> str:
+    async def _remote_toc(self, boe_id: str, budget: int, offset: int = 0) -> str:
         meta, blocks = await self._fetch_remote_norm(boe_id)
         info = norm_info_from_meta(meta)
         total, lines = build_toc_lines_from_blocks(blocks)
@@ -242,7 +243,12 @@ class Tools:
             f"**{info.name} ({info.abbr})** — {total} preceptos · vigente"
             f" · act. {info.updated or 'desconocida'}"
         )
-        return fit_output(header + "\n\n" + "\n".join(lines), budget)
+        body = "\n".join(lines)
+        if _requested_offset(offset) > 0:
+            return fit_paged(
+                body, budget, offset=offset, prefix=header, separator="\n\n"
+            )
+        return fit_content(body, budget, prefix=header, separator="\n\n")
 
     async def boe_refresh_index(
         self, __event_emitter__: Any = None, __user__: Any = None, __id__: Any = None
@@ -304,6 +310,7 @@ class Tools:
         norms: Optional[list[str]] = None,
         limit: int = DEFAULT_LIMIT,
         max_chars: Optional[int] = None,
+        offset: int = 0,
         __event_emitter__: Any = None,
         __user__: Any = None,
         __id__: Any = None,
@@ -317,6 +324,7 @@ class Tools:
         :param norms: Optional norm identifiers to restrict the search: abbreviations (e.g. ["CC", "CP"]), BOE ids (unindexed ones are fetched on demand) or display names.
         :param limit: Maximum articles returned per query (1-10, default 3).
         :param max_chars: Maximum characters in the result (capped at 32768).
+        :param offset: Character offset into the rendered result body to continue a truncated result (default 0).
         """
         try:
             terms = _collect_queries(query, queries)
@@ -328,6 +336,7 @@ class Tools:
                 lim = DEFAULT_LIMIT
             lim = max(1, min(lim, MAX_LIMIT))
             budget = self._budget(max_chars, __user__)
+            offset = _requested_offset(offset)
             verbose = self._verbose_enabled()
             await self._emit_status(
                 __event_emitter__, "Searching the BOE index…", verbose=verbose
@@ -392,7 +401,9 @@ class Tools:
             await self._emit_status(
                 __event_emitter__, "Search complete", verbose=verbose, done=True
             )
-            return format_search_output(sections, infos, max_chars=budget)
+            return format_search_output(
+                sections, infos, max_chars=budget, offset=offset
+            )
         except Exception as exc:  # never raise to the model
             if isinstance(exc, BOEError):
                 logger.warning("boe_legal boe_search failed: %s", exc)
@@ -408,6 +419,7 @@ class Tools:
         norm: str,
         article: str,
         max_chars: Optional[int] = None,
+        offset: int = 0,
         __event_emitter__: Any = None,
         __user__: Any = None,
         __id__: Any = None,
@@ -419,10 +431,12 @@ class Tools:
         :param norm: Norm abbreviation (e.g. "CC"), BOE id (e.g. "BOE-A-YYYY-NNNNN", fetched on demand if unindexed) or display name.
         :param article: Article identifier as shown after "·" in boe_search (e.g. "460", "artículo veintidós"), block id ("a12") or provision title.
         :param max_chars: Maximum characters in the result (capped at 32768).
+        :param offset: Character offset into the article text to continue a truncated article (default 0).
         """
         verbose = self._verbose_enabled()
         try:
             budget = self._budget(max_chars, __user__)
+            offset = _requested_offset(offset)
             await self._emit_status(
                 __event_emitter__, f"Looking up {norm}…", verbose=verbose
             )
@@ -444,22 +458,22 @@ class Tools:
                     block = find_article(conn, row["id"], article)
                     if block is None:
                         return unknown_article_error(conn, row, article)
-                    out = format_article_block(
+                    out = format_article_output(
                         norm_info_from_row(row),
                         block.title,
                         block.hierarchy,
                         block.text,
                         derogado=bool(block.derogado),
                         upcoming=block.upcoming,
+                        max_chars=budget,
+                        offset=offset,
                     )
             finally:
                 conn.close()
             if remote_id is not None:
-                out = await self._remote_article(remote_id, article, budget)
+                out = await self._remote_article(remote_id, article, budget, offset)
                 if out.startswith("Error: "):
                     return out
-            else:
-                out = fit_output(out, budget)
             await self._emit_status(
                 __event_emitter__, "Lookup complete", verbose=verbose, done=True
             )
@@ -478,6 +492,7 @@ class Tools:
         self,
         norm: str,
         max_chars: Optional[int] = None,
+        offset: int = 0,
         __event_emitter__: Any = None,
         __user__: Any = None,
         __id__: Any = None,
@@ -488,9 +503,11 @@ class Tools:
 
         :param norm: Norm abbreviation (e.g. "CC"), BOE id (e.g. "BOE-A-YYYY-NNNNN", fetched on demand if unindexed) or display name.
         :param max_chars: Maximum characters in the result (capped at 32768).
+        :param offset: Character offset into the table of contents to continue a truncated result (default 0).
         """
         try:
             budget = self._budget(max_chars, __user__)
+            offset = _requested_offset(offset)
             db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             remote_id: Optional[str] = None
@@ -511,12 +528,17 @@ class Tools:
             finally:
                 conn.close()
             if remote_id is not None:
-                return await self._remote_toc(remote_id, budget)
+                return await self._remote_toc(remote_id, budget, offset)
             header = (
                 f"**{info.name} ({info.abbr})** — {total} preceptos · vigente"
                 f" · act. {info.updated or 'desconocida'}"
             )
-            return fit_output(header + "\n\n" + "\n".join(lines), budget)
+            body = "\n".join(lines)
+            if offset > 0:
+                return fit_paged(
+                    body, budget, offset=offset, prefix=header, separator="\n\n"
+                )
+            return fit_content(body, budget, prefix=header, separator="\n\n")
         except Exception as exc:
             if isinstance(exc, BOEError):
                 logger.warning("boe_legal boe_get_toc failed: %s", exc)
@@ -1757,6 +1779,160 @@ def fit_output(text: str, max_chars: int, *, keep_tail: int = 0) -> str:
     return (out + tail)[:max_chars]
 
 
+def _requested_offset(value: Any) -> int:
+    """Normalize a caller-supplied pagination offset.
+
+    Offsets are absolute character indices into the content being read. A
+    missing, blank, non-numeric or negative value means "start at the
+    beginning" rather than an error; ``bool`` is rejected (``True`` would
+    otherwise mean offset 1).
+    """
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, number)
+
+
+def _windowed_output(
+    content: str,
+    max_chars: int,
+    *,
+    offset: int,
+    paged: bool,
+    prefix: str,
+    suffix: str,
+    separator: str,
+) -> str:
+    """Shared content-window renderer for :func:`fit_content` / :func:`fit_paged`."""
+    if max_chars <= 0:
+        max_chars = MAX_OUTPUT_CHARS
+    total = len(content)
+    suffix = suffix or ""
+
+    def render(window: str, eof: bool) -> str:
+        if paged:
+            markers = [f"Offset: {offset}"]
+            if window:
+                markers.append(f"Size: {len(window)} of {total} (truncated)")
+            else:
+                markers.append(f"Total: {total}")
+            if eof:
+                markers.append("EOF: true")
+            elif not window:
+                markers.append("EOF: false")
+            head = "\n".join(markers) + "\n"
+        else:
+            head = f"Size: {len(window)} of {total} (truncated)\n"
+        if prefix and window:
+            body = prefix + separator + window
+        elif prefix:
+            body = prefix
+        else:
+            body = window
+        return head + body + suffix
+
+    if not paged:
+        if prefix and content:
+            full = prefix + separator + content
+        elif prefix:
+            full = prefix
+        else:
+            full = content
+        full += suffix
+        if len(full) <= max_chars:
+            return full
+    if paged and offset >= total:
+        return render("", True)[:max_chars]
+
+    start = 0 if not paged else offset
+    remaining = total - start
+    base_len = len(render("", False)) + (
+        len(separator) if prefix and remaining > 0 else 0
+    )
+    window_len = min(remaining, max(0, max_chars - base_len))
+    for _ in range(4):
+        window = content[start : start + window_len]
+        eof = start + len(window) >= total
+        text = render(window, eof)
+        overflow = len(text) - max_chars
+        if overflow <= 0:
+            return text
+        window_len = max(0, window_len - overflow)
+    window = content[start : start + window_len]
+    eof = start + len(window) >= total
+    return render(window, eof)[:max_chars]
+
+
+def fit_content(
+    content: str,
+    max_chars: int,
+    *,
+    prefix: str = "",
+    suffix: str = "",
+    separator: str = "\n",
+) -> str:
+    """Fit ``content`` into ``max_chars``; a cut reports content chars delivered.
+
+    The ``Size: X of Y (truncated)`` marker counts characters of ``content``
+    (not of the rendered header/markers), so ``X`` can be passed as the
+    ``offset`` of the next call. ``prefix``/``suffix`` stay outside that offset
+    space; without a cut no marker is added.
+    """
+    return _windowed_output(
+        content,
+        max_chars,
+        offset=0,
+        paged=False,
+        prefix=prefix,
+        suffix=suffix,
+        separator=separator,
+    )
+
+
+def fit_paged(
+    content: str,
+    max_chars: int,
+    *,
+    offset: int = 0,
+    prefix: str = "",
+    suffix: str = "",
+    separator: str = "\n",
+) -> str:
+    """Return the ``offset`` window of ``content`` so the result fits ``max_chars``.
+
+    ``offset`` is an absolute character index into ``content``, not into the
+    rendered result: ``prefix`` (citation/TOC header) and ``suffix``
+    (citations footer) are repeated on every page and stay outside the offset
+    space. With ``offset > 0`` the output starts with ``Offset`` and
+    ``Size``/``Total`` markers and reports ``EOF: true`` on the last window;
+    there is deliberately no ``Next`` cursor — the caller continues by adding
+    the delivered ``Size`` count to the current offset. An offset at or past
+    the end returns an empty body with ``EOF: true``, not an error. With
+    ``offset == 0`` it behaves like :func:`fit_content`.
+    """
+    offset = _requested_offset(offset)
+    if offset <= 0:
+        return fit_content(
+            content, max_chars, prefix=prefix, suffix=suffix, separator=separator
+        )
+    return _windowed_output(
+        content,
+        max_chars,
+        offset=offset,
+        paged=True,
+        prefix=prefix,
+        suffix=suffix,
+        separator=separator,
+    )
+
+
 class NormInfo(NamedTuple):
     """Display data for one norm, taken from the stored index."""
 
@@ -1841,17 +2017,36 @@ def format_article_block(
     return f"{header}\n{body}" if body else header
 
 
-def format_search_output(
+def format_article_output(
+    info: NormInfo,
+    title: str,
+    hierarchy: str,
+    text: str,
+    *,
+    derogado: bool = False,
+    upcoming: str = "",
+    max_chars: Optional[int] = None,
+    offset: int = 0,
+) -> str:
+    """Format one article; a positive ``offset`` paginates its full text."""
+    offset = _requested_offset(offset)
+    clean = (text or "").strip()
+    header = format_article_block(
+        info, title, hierarchy, "", derogado=derogado, upcoming=upcoming
+    )
+    budget = max_chars if max_chars is not None else MAX_OUTPUT_CHARS
+    if offset > 0:
+        return fit_paged(clean, budget, offset=offset, prefix=header)
+    if not clean:
+        return header
+    return fit_content(clean, budget, prefix=header)
+
+
+def _render_search_parts(
     sections: list[tuple[str, list[ArticleHit]]],
     infos: dict[str, NormInfo],
-    *,
-    max_chars: Optional[int] = None,
-) -> str:
-    """Render one or more query sections with deduplicated hits and citations.
-
-    With ``max_chars`` the citations footer is kept intact: the body is what
-    gets trimmed and the ``Size`` marker reports the cut.
-    """
+) -> Optional[tuple[str, str]]:
+    """Build the search body and citations footer (None when nothing matched)."""
     seen: set[tuple[str, str]] = set()
     used: list[str] = []
     chunks: list[str] = []
@@ -1887,7 +2082,7 @@ def format_search_output(
         chunks.append("")
 
     if not any_hit:
-        return "No articles found in the searched legislation."
+        return None
 
     body = "\n".join(chunks).strip()
     footer = ""
@@ -1899,10 +2094,39 @@ def format_search_output(
         ]
         if sources:
             footer = "---\n" + "\n".join(sources)
-    combined = body + ("\n" + footer if footer else "")
+    return body, footer
+
+
+def format_search_output(
+    sections: list[tuple[str, list[ArticleHit]]],
+    infos: dict[str, NormInfo],
+    *,
+    max_chars: Optional[int] = None,
+    offset: int = 0,
+) -> str:
+    """Render one or more query sections with deduplicated hits and citations.
+
+    With ``max_chars`` the citations footer is kept intact: the body is what
+    gets trimmed and the ``Size`` marker reports the cut. A positive
+    ``offset`` paginates the rendered body (footer kept on every page).
+    """
+    parts = _render_search_parts(sections, infos)
+    if parts is None:
+        return "No articles found in the searched legislation."
+    body, footer = parts
+    suffix = "\n" + footer if footer else ""
+    offset = _requested_offset(offset)
+    if offset > 0:
+        return fit_paged(
+            body,
+            max_chars if max_chars is not None else MAX_OUTPUT_CHARS,
+            offset=offset,
+            suffix=suffix,
+        )
+    combined = body + suffix
     if max_chars is None:
         return combined
-    return fit_output(combined, max_chars, keep_tail=len(footer))
+    return fit_content(body, max_chars, suffix=suffix)
 
 
 # ──────────────────────────────────────────────

@@ -225,6 +225,7 @@ lookups return `Error: <norm> is no longer in force`. Every hit carries
 
 | Event | Behaviour | Cost |
 |---|---|---|
+| Paginated lookup (`offset > 0`) | Same lookup/search as offset 0, then a character window of the content body; headers and citations footer are repeated; markers report `Offset`/`Size`/`EOF` | Same local/remote cost as the call (no extra requests) |
 | Deployment build (`build_index.py`) | Rebuilds the database from scratch from `boe_corpus.json`: one `/id/{id}` request per norm (metadatos + texto), in-memory parse, index; seeds `boe_synonyms.json` if absent. Locates `boe_legal.py` via `--module`, script directory, `--dest`, cwd, or `<DATA_DIR>/cache/tools/*/boe_legal.py` | 27 requests, ~4 s |
 | Index file missing | Lookup fails with `Error: BOE index not found at <path>; build it at deployment time with build_index.py`; no request, no file created | 0 |
 | Lookup (`boe_search`, `boe_get_article`, `boe_get_toc`, `boe_search_norms`) | Read-only SQLite query; the only index check is that the file exists | < 1 ms local query |
@@ -247,7 +248,7 @@ lookups return `Error: <norm> is no longer in force`. Every hit carries
 All methods are async. Docstrings follow the Open WebUI contract: reST
 `:param name:` directives, one per parameter, single-line descriptions.
 
-### `boe_search(query=None, queries=None, norms=None, limit=3, max_chars=None)`
+### `boe_search(query=None, queries=None, norms=None, limit=3, max_chars=None, offset=0)`
 
 - Returns up to `limit` articles with their text.
 - `queries`: list of queries resolved in one call; hits deduplicated.
@@ -281,16 +282,42 @@ BOE-A-1889-4763 · https://www.boe.es/buscar/act.php?id=BOE-A-1889-4763
   total output capped by `max_chars` (default 8000, ceiling
   `MAX_OUTPUT_CHARS = 32768`; `0` or negative means the ceiling). When the
   total cap trims the body, the citation footer is preserved. No retry hints or
-  cursors are emitted.
+  `Next` cursors are emitted; pagination is opt-in via `offset` (see below).
 
-### `boe_get_article(norm, article, max_chars=None)`
+### Offset pagination (`offset`)
+
+`boe_search`, `boe_get_article` and `boe_get_toc` accept an opt-in `offset`
+(default 0): an absolute character index into the **content body** — the full
+article text, the TOC headings text, or the rendered search body — not into
+the rendered result. The header (citation/TOC line) is repeated on every page
+and the search citations footer is kept on every page; neither belongs to the
+offset space. `max_chars` bounds the whole rendered result.
+
+- `offset == 0` (or a missing/blank/non-numeric/negative/`bool` value, which
+  normalizes to 0) is the normal first page and emits no `Offset`/`EOF`
+  fields. When its body is cut, the leading `Size: X of Y (truncated)` marker
+  counts **content** characters, so `X` is directly the next `offset`.
+- With `offset > 0` the output starts with `Offset: N` and
+  `Size: X of Y (truncated)` (or `Total: Y` when the window is empty), plus
+  `EOF: true` on the window that reaches the end, and `EOF: false` when a
+  tiny budget leaves no room for content. There is deliberately no `Next`
+  cursor: the caller continues by adding the delivered `X` to the current
+  offset. An offset at or past the end returns an empty body with `EOF: true`,
+  not an error.
+- `boe_get_article` returns the full article text up to `max_chars` (no 2000
+  character clip; that clip applies to search hits only) and pages it with
+  `offset`. `boe_get_toc` pages the headings body. `boe_search` pages the
+  rendered multi-hit body; per-hit article text is still clipped to 2000
+  characters, and `boe_get_article` reads the full text of one hit.
+
+### `boe_get_article(norm, article, max_chars=None, offset=0)`
 
 Article identifier as shown after `·` in `boe_search` results (e.g. `460`,
 `artículo veintidós`), block id (`a12`) or provision title. Derogated articles
 are returned marked `[derogado]`. An unindexed BOE id is fetched on demand
 from `/id/{id}`, checked as in force, and cached in memory.
 
-### `boe_get_toc(norm)`
+### `boe_get_toc(norm, max_chars=None, offset=0)`
 
 Table of contents: headings with their precepto counts, no article text and no
 individual article titles. An unindexed BOE id is fetched on demand from
@@ -377,6 +404,11 @@ Offline suite (`pytest tools/boe_legal/test/`), HTTP via `httpx.MockTransport`.
   block search parity with the indexed BM25 path, cap of 4 remote ids per
   search, LRU/entry/byte eviction, clear fetch and not-in-force errors,
   `httpx.MockTransport` only.
+- Pagination: offset normalization, absolute windows, `Offset`/`Size`/`EOF`
+  markers without `Next`, offset past end, no-progress `EOF: false`, pages
+  reconstructing the full content, content-based first-page `Size` marker,
+  header/footer preserved on every page, and offsets through
+  `boe_search`/`boe_get_article`/`boe_get_toc` (indexed and on demand).
 - Corpus file: 27 unique entries, required fields, duplicates and malformed
   entries rejected; the runtime module contains no BOE identifiers or corpus
   constant.
