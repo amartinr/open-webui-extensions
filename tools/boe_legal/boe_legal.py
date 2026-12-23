@@ -167,3 +167,91 @@ def _cache_root(tool_id: Optional[str] = None) -> Path:
 def _db_path(tool_id: Optional[str] = None) -> Path:
     """Path of the SQLite index file."""
     return _cache_root(tool_id) / INDEX_FILENAME
+
+
+# ──────────────────────────────────────────────
+#  BOE metadata
+# ──────────────────────────────────────────────
+
+
+class BOEError(Exception):
+    """Any failure talking to the BOE API or parsing its response."""
+
+
+class NormMeta(NamedTuple):
+    """Norm metadata as returned by ``/id/{id}/metadatos``."""
+
+    boe_id: str
+    abbr: str
+    title: str
+    rango: str
+    fecha_actualizacion: str
+    url_eli: str
+    url_html: str
+    estado_consolidacion: str
+    vigencia_agotada: str
+    estatus_derogacion: str
+    estatus_anulacion: str
+
+    @property
+    def in_force(self) -> bool:
+        """True only for norms the index must contain (DESIGN §4.4)."""
+        return (
+            self.vigencia_agotada == "N"
+            and self.estatus_derogacion == "N"
+            and self.estatus_anulacion == "N"
+            and self.estado_consolidacion == "3"
+        )
+
+    @property
+    def updated_iso(self) -> str:
+        """``fecha_actualizacion`` as YYYY-MM-DD (empty when unknown)."""
+        raw = self.fecha_actualizacion[:8]
+        if len(raw) == 8 and raw.isdigit():
+            return f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
+        return ""
+
+
+def _elem_text(elem: Optional[ET.Element], path: str) -> str:
+    if elem is None:
+        return ""
+    node = elem.find(path)
+    return (node.text or "").strip() if node is not None and node.text else ""
+
+
+def parse_metadatos(xml_bytes: bytes, abbr: str) -> NormMeta:
+    """Parse a BOE ``/metadatos`` response into a :class:`NormMeta`."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as exc:
+        raise BOEError(f"invalid metadata XML: {exc}") from exc
+
+    status = _elem_text(root, "status/code")
+    if status != "200":
+        detail = _elem_text(root, "status/text") or "unexpected response"
+        raise BOEError(f"BOE metadata request failed ({status}): {detail}")
+
+    md = root.find(".//metadatos")
+    if md is None:
+        raise BOEError("BOE metadata response has no <metadatos>")
+
+    estado = md.find("estado_consolidacion")
+    estado_code = (estado.get("codigo") or "") if estado is not None else ""
+
+    boe_id = _elem_text(md, "identificador")
+    if not boe_id:
+        raise BOEError("BOE metadata response has no identificador")
+
+    return NormMeta(
+        boe_id=boe_id,
+        abbr=abbr,
+        title=_elem_text(md, "titulo"),
+        rango=_elem_text(md, "rango"),
+        fecha_actualizacion=_elem_text(md, "fecha_actualizacion"),
+        url_eli=_elem_text(md, "url_eli"),
+        url_html=_elem_text(md, "url_html_consolidada"),
+        estado_consolidacion=estado_code,
+        vigencia_agotada=_elem_text(md, "vigencia_agotada"),
+        estatus_derogacion=_elem_text(md, "estatus_derogacion"),
+        estatus_anulacion=_elem_text(md, "estatus_anulacion"),
+    )
