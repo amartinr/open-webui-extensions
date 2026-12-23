@@ -80,6 +80,29 @@ characters (with its own `Size: X of Y (truncated)` line) and the whole output
 is capped by `max_chars` (8 000 by default; the citations footer is kept when
 the body has to be trimmed). No retry hint or cursor is ever added.
 
+## Deployment (pre-build the index)
+
+The tool can build its index on first use (~5 s, 25 requests) as a fallback,
+but in production build it **once at deployment time** so the agent starts
+warm:
+
+```bash
+# inside the Open WebUI container (or any host with Python 3 + httpx)
+python build_index.py --dest /app/backend/data/cache/tools/<tool_id>
+```
+
+`build_index.py` (next to the tool) writes `boe_index.db` and
+`boe_synonyms.json` into `--dest` and prints `built 25 norms (25 in force)`.
+`<tool_id>` is the folder Open WebUI uses for the tool under
+`<DATA_DIR>/cache/tools/` (its `id`, by default `boe_legal`).
+
+Alternative if the build host has no access to the BOE: build anywhere with the
+script and copy the two files (`boe_index.db`, `boe_synonyms.json`) into
+`<DATA_DIR>/cache/tools/<tool_id>/`.
+
+Alternative without shell access: install the tool and call `refresh_index()`
+once from a chat with the tool enabled — that builds the index too.
+
 ## Install in Open WebUI
 
 1. **Workspace → Tools → +** and paste `boe_legal.py` (the module is
@@ -88,17 +111,11 @@ the body has to be trimmed). No retry hint or cursor is ever added.
 2. Save. Open WebUI creates `<DATA_DIR>/cache/tools/<tool_id>/` on first use.
 3. Enable the tool for the model (**Workspace → Models → Edit → Tools**) or
    toggle it in the chat's tool selector.
-4. Optional: copy `boe_synonyms.json` next to the database
-   (`<DATA_DIR>/cache/tools/<tool_id>/boe_synonyms.json`) to get synonym
-   expansion (`alquiler → arrendamiento`, `sueldo → salario`, …). Without the
-   file the stemmer and OR relaxation still work; the format is documented in
-   the file itself.
-5. First call builds the index inline: one bundled request per norm (25), ~5-15 s;
-   the UI shows "Building the BOE index (first run…)…" when `verbose` is on.
-   Later calls never touch the network. If the first build fails, only an empty
-   schema is kept and the next attempts within 10 minutes fail fast without
-   calling the BOE (`refresh_index()` forces a retry); if only some norms fail,
-   the tool already answers from the partial index and fills the rest later.
+4. Run the pre-build above (recommended), or just let the first agent call
+   build the index inline (~5 s; the status line says "Building the BOE index
+   (first run…)…"). Keep `boe_synonyms.json` next to the database for synonym
+   expansion (`alquiler → arrendamiento`, `sueldo → salario`, …); without it
+   the stemmer and OR relaxation still work.
 
 Quick agent check after wiring it up — ask:
 
