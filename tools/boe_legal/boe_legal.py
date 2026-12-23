@@ -383,3 +383,198 @@ def parse_texto(xml_bytes: bytes, *, today: Optional[date] = None) -> list[Block
     if not blocks:
         raise BOEError("BOE text response has no bloques")
     return blocks
+
+
+# ──────────────────────────────────────────────
+#  SQLite index
+# ──────────────────────────────────────────────
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS norms (
+    id                  TEXT PRIMARY KEY,
+    abbr                TEXT NOT NULL,
+    title               TEXT NOT NULL DEFAULT '',
+    rango               TEXT NOT NULL DEFAULT '',
+    fecha_actualizacion TEXT NOT NULL DEFAULT '',
+    url_eli             TEXT NOT NULL DEFAULT '',
+    url_html            TEXT NOT NULL DEFAULT '',
+    vigente             INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS blocks (
+    rid            INTEGER PRIMARY KEY,
+    norm_id        TEXT NOT NULL,
+    ord            INTEGER NOT NULL,
+    block_id       TEXT NOT NULL,
+    tipo           TEXT NOT NULL DEFAULT '',
+    title          TEXT NOT NULL DEFAULT '',
+    hierarchy      TEXT NOT NULL DEFAULT '',
+    text           TEXT NOT NULL DEFAULT '',
+    derogado       INTEGER NOT NULL DEFAULT 0,
+    fecha_vigencia TEXT NOT NULL DEFAULT '',
+    upcoming       TEXT NOT NULL DEFAULT '',
+    UNIQUE (norm_id, block_id)
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+FTS_SQL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS articles_fts USING fts5(
+    text, title,
+    norm_id UNINDEXED, block_id UNINDEXED,
+    content='blocks', content_rowid='rid',
+    tokenize="unicode61 remove_diacritics 1"
+);
+"""
+
+
+def _connect(path: Path) -> sqlite3.Connection:
+    """Open a short-lived connection with bounded, temp-file-free PRAGMAs."""
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA cache_size=-8000")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA mmap_size=0")
+    return conn
+
+
+def fts5_supported(conn: sqlite3.Connection) -> bool:
+    """True when this SQLite build has FTS5 compiled in."""
+    try:
+        conn.execute("CREATE VIRTUAL TABLE temp.fts5_probe USING fts5(x)")
+        conn.execute("DROP TABLE temp.fts5_probe")
+        return True
+    except sqlite3.OperationalError:
+        return False
+
+
+def init_index(conn: sqlite3.Connection, *, use_fts5: Optional[bool] = None) -> None:
+    """Create the schema and record its version and FTS5 capability."""
+    if use_fts5 is None:
+        use_fts5 = fts5_supported(conn)
+    conn.execute("PRAGMA journal_mode=DELETE")
+    conn.executescript(SCHEMA_SQL)
+    if use_fts5:
+        conn.executescript(FTS_SQL)
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+        (SCHEMA_VERSION,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('fts5', ?)",
+        ("1" if use_fts5 else "0",),
+    )
+    conn.commit()
+
+
+def reset_index(conn: sqlite3.Connection) -> None:
+    """Drop every table (used when the schema is stale or corrupt)."""
+    conn.execute("DROP TABLE IF EXISTS articles_fts")
+    conn.execute("DROP TABLE IF EXISTS blocks")
+    conn.execute("DROP TABLE IF EXISTS norms")
+    conn.execute("DROP TABLE IF EXISTS meta")
+    conn.commit()
+
+
+def get_meta(conn: sqlite3.Connection) -> dict[str, str]:
+    try:
+        return {row["key"]: row["value"] for row in conn.execute("SELECT key, value FROM meta")}
+    except sqlite3.OperationalError:
+        return {}
+
+
+def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value)
+    )
+    conn.commit()
+
+
+def index_ready(conn: sqlite3.Connection) -> bool:
+    meta = get_meta(conn)
+    return meta.get("schema_version") == SCHEMA_VERSION and "fts5" in meta
+
+
+def uses_fts5(conn: sqlite3.Connection) -> bool:
+    return get_meta(conn).get("fts5") == "1"
+
+
+def _delete_norm_rows(conn: sqlite3.Connection, norm_id: str, use_fts5: bool) -> None:
+    if use_fts5:
+        conn.execute(
+            "INSERT INTO articles_fts(articles_fts, rowid, text, title, norm_id, block_id) "
+            "SELECT 'delete', rid, text, title, norm_id, block_id "
+            "FROM blocks WHERE norm_id = ? AND tipo = 'precepto'",
+            (norm_id,),
+        )
+    conn.execute("DELETE FROM blocks WHERE norm_id = ?", (norm_id,))
+
+
+def replace_norm(
+    conn: sqlite3.Connection,
+    meta: NormMeta,
+    blocks: list[Block],
+    *,
+    use_fts5: bool,
+) -> None:
+    """Insert/replace one norm and its blocks in a single transaction."""
+    with conn:
+        _delete_norm_rows(conn, meta.boe_id, use_fts5)
+        conn.execute(
+            "INSERT OR REPLACE INTO norms"
+            "(id, abbr, title, rango, fecha_actualizacion, url_eli, url_html, vigente) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                meta.boe_id,
+                meta.abbr,
+                meta.title,
+                meta.rango,
+                meta.fecha_actualizacion,
+                meta.url_eli,
+                meta.url_html,
+                1 if meta.in_force else 0,
+            ),
+        )
+        if not meta.in_force or not blocks:
+            return
+        conn.executemany(
+            "INSERT INTO blocks"
+            "(norm_id, ord, block_id, tipo, title, hierarchy, text, derogado, "
+            " fecha_vigencia, upcoming) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    meta.boe_id,
+                    ord_idx,
+                    b.block_id,
+                    b.tipo,
+                    b.title,
+                    b.hierarchy,
+                    b.text,
+                    b.derogado,
+                    b.fecha_vigencia,
+                    b.upcoming,
+                )
+                for ord_idx, b in enumerate(blocks)
+            ],
+        )
+        if use_fts5:
+            conn.execute(
+                "INSERT INTO articles_fts(rowid, text, title, norm_id, block_id) "
+                "SELECT rid, text, title, norm_id, block_id FROM blocks "
+                "WHERE norm_id = ? AND tipo = 'precepto'",
+                (meta.boe_id,),
+            )
+
+
+def load_norms(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
+    """All stored norms keyed by BOE id."""
+    return {row["id"]: row for row in conn.execute("SELECT * FROM norms")}
+
+
+def get_norm(conn: sqlite3.Connection, norm_id: str) -> Optional[sqlite3.Row]:
+    row = conn.execute("SELECT * FROM norms WHERE id = ?", (norm_id,)).fetchone()
+    return row
