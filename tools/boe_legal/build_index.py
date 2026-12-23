@@ -1,37 +1,132 @@
 #!/usr/bin/env python3
-"""Build the boe_legal index at deployment time.
+"""Build or refresh the boe_legal index at deployment time.
 
 Run it once, inside the Open WebUI container (or any host with Python 3 and
-httpx), pointing at the tool cache directory:
+httpx):
 
     python build_index.py --dest /app/backend/data/cache/tools/<tool_id>
 
 It (re)builds ``boe_index.db`` from the BOE open-data API (one bundled request
-per norm: metadatos + texto) and seeds ``boe_synonyms.json`` next to it when
-absent. With ``--refresh`` it keeps the existing database in place and only
-checks the 25 metadata endpoints, re-indexing the norms whose consolidation
-date changed (cron-friendly). The tool itself never creates the database: it
-presumes the deployment built it and fails with a clear message when the file
-is missing.
+per norm: metadatos + texto) using the corpus in ``boe_corpus.json``, and seeds
+``boe_synonyms.json`` next to it when absent. With ``--refresh`` it keeps the
+existing database in place and only checks the metadata endpoints, re-indexing
+the norms whose consolidation date changed (cron-friendly).
+
+``boe_legal.py`` is located automatically: ``--module`` if given, next to this
+script, in ``--dest``, or in the Open WebUI tool cache directory
+(``<DATA_DIR>/cache/tools/*/boe_legal.py``).
 """
 
 import argparse
 import asyncio
+import importlib.util
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
 from typing import Optional
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import boe_legal
-
+MODULE_FILENAME = "boe_legal.py"
 CORPUS_FILENAME = "boe_corpus.json"
+SYNONYMS_FILENAME = "boe_synonyms.json"
+DEFAULT_OPEN_WEBUI_DATA_DIR = Path("/app/backend/data")
+
+
+def open_webui_data_dirs() -> list[Path]:
+    """Candidate Open WebUI data directories (env, config, default)."""
+    candidates: list[Path] = []
+    env = os.environ.get("DATA_DIR")
+    if env:
+        candidates.append(Path(env))
+    try:
+        from open_webui.config import DATA_DIR  # inside the Open WebUI process
+        candidates.append(Path(DATA_DIR))
+    except Exception:
+        pass
+    candidates.append(DEFAULT_OPEN_WEBUI_DATA_DIR)
+    unique: list[Path] = []
+    for path in candidates:
+        if path not in unique:
+            unique.append(path)
+    return unique
+
+
+def find_boe_legal_module(
+    *,
+    dest: Optional[Path] = None,
+    explicit: Optional[Path] = None,
+    data_dirs: Optional[list[Path]] = None,
+    script_dir: Optional[Path] = None,
+) -> Path:
+    """Locate ``boe_legal.py`` in the supported deployment locations."""
+    candidates: list[Path] = []
+
+    def add(path: Path) -> None:
+        path = path / MODULE_FILENAME if path.is_dir() or not path.suffix else path
+        if path not in candidates:
+            candidates.append(path)
+
+    if explicit is not None:
+        add(Path(explicit))
+    add((script_dir or Path(__file__).resolve().parent))
+    if dest is not None:
+        add(Path(dest))
+    add(Path.cwd())
+    for data_dir in data_dirs if data_dirs is not None else open_webui_data_dirs():
+        add(Path(data_dir) / "cache" / "tools" / "boe_legal")
+        tools_dir = Path(data_dir) / "cache" / "tools"
+        if tools_dir.is_dir():
+            for match in sorted(tools_dir.glob(f"*/{MODULE_FILENAME}")):
+                add(match)
+    for path in candidates:
+        if path.is_file():
+            return path
+    searched = "\n  ".join(str(path) for path in candidates)
+    raise FileNotFoundError(
+        "boe_legal.py not found; pass --module or place it next to "
+        f"build_index.py. Searched:\n  {searched}"
+    )
+
+
+def load_boe_legal(
+    *,
+    dest: Optional[Path] = None,
+    explicit: Optional[Path] = None,
+    data_dirs: Optional[list[Path]] = None,
+    script_dir: Optional[Path] = None,
+):
+    """Import ``boe_legal`` from the located file (or reuse an already
+    imported module pointing at the same file, e.g. in tests)."""
+    path = find_boe_legal_module(
+        dest=dest, explicit=explicit, data_dirs=data_dirs, script_dir=script_dir
+    ).resolve()
+    existing = sys.modules.get("boe_legal")
+    if existing is not None:
+        existing_file = getattr(existing, "__file__", None)
+        if existing_file and Path(existing_file).resolve() == path:
+            return existing
+    name = "boe_legal"
+    if name in sys.modules:
+        # Another copy is already imported: load this one under its own name
+        # without replacing the existing module.
+        name = f"boe_legal_ext_{abs(hash(str(path)))}"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _corpus_path() -> Path:
+    return Path(__file__).resolve().parent / CORPUS_FILENAME
 
 
 def load_corpus(path: Optional[Path] = None) -> list[dict]:
     """Load and validate the corpus list (``boe_corpus.json``)."""
-    corpus_path = path or (Path(__file__).resolve().parent / CORPUS_FILENAME)
+    corpus_path = path or _corpus_path()
     try:
         payload = json.loads(corpus_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -58,18 +153,18 @@ def load_corpus(path: Optional[Path] = None) -> list[dict]:
     return corpus
 
 
-async def _build(db_path: Path, timeout_ms: int, corpus: list[dict]) -> dict:
-    async with boe_legal._http_client(timeout_ms) as client:
-        conn = boe_legal._connect(db_path)
+async def _build(bl, db_path: Path, timeout_ms: int, corpus: list[dict]) -> dict:
+    async with bl._http_client(timeout_ms) as client:
+        conn = bl._connect(db_path)
         try:
-            boe_legal.reset_index(conn)
-            boe_legal.init_index(conn)
-            use_fts5 = boe_legal.uses_fts5(conn)
-            sem = asyncio.Semaphore(boe_legal.METADATA_CONCURRENCY)
+            bl.reset_index(conn)
+            bl.init_index(conn)
+            use_fts5 = bl.uses_fts5(conn)
+            sem = asyncio.Semaphore(bl.METADATA_CONCURRENCY)
             fetched = list(
                 await asyncio.gather(
                     *(
-                        boe_legal.fetch_norm_bundle(
+                        bl.fetch_norm_bundle(
                             client, entry["id"], entry["abbr"],
                             sem=sem, name=entry["name"],
                         )
@@ -79,10 +174,10 @@ async def _build(db_path: Path, timeout_ms: int, corpus: list[dict]) -> dict:
             )
             indexed = 0
             for item, (meta, blocks) in zip(corpus, fetched):
-                boe_legal.replace_norm(conn, meta, blocks, use_fts5=use_fts5)
+                bl.replace_norm(conn, meta, blocks, use_fts5=use_fts5)
                 if meta.in_force:
                     indexed += 1
-            boe_legal.set_meta(conn, "last_metadata_check_at", boe_legal._now_iso())
+            bl.set_meta(conn, "last_metadata_check_at", bl._now_iso())
             return {
                 "built": len(fetched),
                 "indexed": indexed,
@@ -95,40 +190,52 @@ async def _build(db_path: Path, timeout_ms: int, corpus: list[dict]) -> dict:
 def build(
     dest: Path,
     *,
-    timeout_ms: int = boe_legal.DEFAULT_TIMEOUT_MS,
+    timeout_ms: Optional[int] = None,
     corpus: Optional[list[dict]] = None,
+    module_path: Optional[Path] = None,
 ) -> dict:
     """(Re)build the index into ``dest``: database + synonym lexicon."""
+    dest = Path(dest)
+    bl = load_boe_legal(dest=dest, explicit=module_path)
+    timeout_ms = timeout_ms or bl.DEFAULT_TIMEOUT_MS
     corpus = corpus if corpus is not None else load_corpus()
     dest.mkdir(parents=True, exist_ok=True)
-    db_path = dest / boe_legal.INDEX_FILENAME
-    boe_legal._remove_db_files(db_path)
+    db_path = dest / bl.INDEX_FILENAME
+    bl._remove_db_files(db_path)
     try:
-        summary = asyncio.run(_build(db_path, timeout_ms, corpus))
+        summary = asyncio.run(_build(bl, db_path, timeout_ms, corpus))
     except Exception:
-        boe_legal._remove_db_files(db_path)
+        bl._remove_db_files(db_path)
         raise
-    synonyms_src = Path(__file__).resolve().parent / boe_legal.SYNONYMS_FILENAME
-    synonyms_dst = dest / boe_legal.SYNONYMS_FILENAME
+    synonyms_src = Path(__file__).resolve().parent / SYNONYMS_FILENAME
+    synonyms_dst = dest / SYNONYMS_FILENAME
     # Seed the lexicon only when it is absent: never overwrite local edits.
     if synonyms_src.exists() and not synonyms_dst.exists():
         shutil.copyfile(synonyms_src, synonyms_dst)
     return summary
 
 
-async def _refresh(db_path: Path, timeout_ms: int) -> dict:
-    async with boe_legal._http_client(timeout_ms) as client:
-        return await boe_legal.refresh_index_data(db_path, client)
+async def _refresh(bl, db_path: Path, timeout_ms: int) -> dict:
+    async with bl._http_client(timeout_ms) as client:
+        return await bl.refresh_index_data(db_path, client)
 
 
-def refresh(dest: Path, *, timeout_ms: int = boe_legal.DEFAULT_TIMEOUT_MS) -> dict:
-    """Incremental freshness check of an existing index (25 metadata requests)."""
-    db_path = dest / boe_legal.INDEX_FILENAME
+def refresh(
+    dest: Path,
+    *,
+    timeout_ms: Optional[int] = None,
+    module_path: Optional[Path] = None,
+) -> dict:
+    """Incremental freshness check of an existing index (metadata only)."""
+    dest = Path(dest)
+    bl = load_boe_legal(dest=dest, explicit=module_path)
+    timeout_ms = timeout_ms or bl.DEFAULT_TIMEOUT_MS
+    db_path = dest / bl.INDEX_FILENAME
     if not db_path.exists():
         raise FileNotFoundError(
             f"{db_path} not found; run the deployment build first"
         )
-    return asyncio.run(_refresh(db_path, timeout_ms))
+    return asyncio.run(_refresh(bl, db_path, timeout_ms))
 
 
 def main(argv=None) -> int:
@@ -140,8 +247,12 @@ def main(argv=None) -> int:
         help="cache directory, e.g. <DATA_DIR>/cache/tools/<tool_id>",
     )
     parser.add_argument(
-        "--timeout-ms", type=int, default=boe_legal.DEFAULT_TIMEOUT_MS
+        "--module",
+        type=Path,
+        default=None,
+        help="path to boe_legal.py (default: auto-detected)",
     )
+    parser.add_argument("--timeout-ms", type=int, default=None)
     parser.add_argument(
         "--refresh",
         action="store_true",
@@ -150,7 +261,9 @@ def main(argv=None) -> int:
     )
     args = parser.parse_args(argv)
     if args.refresh:
-        summary = refresh(args.dest, timeout_ms=args.timeout_ms)
+        summary = refresh(
+            args.dest, timeout_ms=args.timeout_ms, module_path=args.module
+        )
         print(
             f"checked {summary['checked']} norms: {summary['updated']} updated, "
             f"{summary['dropped']} dropped, {summary['unchanged']} unchanged"
@@ -158,7 +271,7 @@ def main(argv=None) -> int:
                if summary["errors"] else "")
         )
         return 0
-    summary = build(args.dest, timeout_ms=args.timeout_ms)
+    summary = build(args.dest, timeout_ms=args.timeout_ms, module_path=args.module)
     print(
         f"built {summary['built']} norms ({summary['indexed']} in force) "
         f"into {args.dest}"

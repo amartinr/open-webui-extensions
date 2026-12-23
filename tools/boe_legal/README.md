@@ -99,6 +99,18 @@ database from scratch; run it again after editing `boe_corpus.json` or to
 replace a damaged file. A database built with a different schema version must
 also be rebuilt.
 
+`boe_legal.py` is located automatically. Search order: `--module <path>`, the
+directory of `build_index.py`, `--dest`, the current directory, and the Open
+WebUI tool cache (`<DATA_DIR>/cache/tools/boe_legal/boe_legal.py`, then
+`<DATA_DIR>/cache/tools/*/boe_legal.py`; `DATA_DIR` from the environment, from
+`open_webui.config` when importable, or `/app/backend/data`). With the standard
+deployment layout, `build_index.py` and `boe_corpus.json` may live outside the
+cache directory and still find the installed `boe_legal.py`:
+
+```bash
+python /opt/boe_legal/build_index.py --dest /app/backend/data/cache/tools/boe_legal
+```
+
 If the build host has no access to the BOE, build elsewhere and copy
 `boe_index.db` and `boe_synonyms.json` into
 `<DATA_DIR>/cache/tools/<tool_id>/`.
