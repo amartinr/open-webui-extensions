@@ -283,6 +283,10 @@ description on a single line.
   hits are deduplicated across queries (the same article returned once, with
   the queries that matched it).
 - `normas` restricts to a subset by abbreviation (`["CC", "CP"]`).
+- **Query relaxation**: strict all-terms matching first; if that does not fill
+  `limit`, the query is relaxed to an OR over its non-stopword terms (strict
+  hits first), so a natural-language question like "usufructo sobre bienes
+  fungibles" does not come back empty when the law words it differently.
 - Each hit:
 
 ```

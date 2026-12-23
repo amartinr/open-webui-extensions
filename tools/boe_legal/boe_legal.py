@@ -1153,10 +1153,32 @@ def tokenize(text: str) -> list[str]:
     return _TOKEN_RE.findall(strip_accents(text))
 
 
-def build_match_expression(tokens: list[str]) -> str:
-    """FTS5 MATCH expression: implicit AND, prefix on tokens of 4+ chars."""
+# Small Spanish stopword set used only to relax a query that matched nothing
+# with all its terms (natural-language questions carry filler words).
+SPANISH_STOPWORDS = frozenset(
+    """
+    a al algo ante bajo con contra de del desde donde el ella ellas ellos en
+    entre era eran eras eres es esa esas ese eso esos esta estaba estaban
+    estamos estan estas este esto estos ha habia habian han has hasta hay la
+    las le les lo los mas me mi mis mucho muy no nos o os para pero poco por
+    porque que quien se sea sean ser si sin sobre solo son su sus tal tambien
+    te tiene tienen todo tu tus un una uno unos y ya
+    """.split()
+)
+
+
+def relaxed_tokens(tokens: list[str]) -> list[str]:
+    """Query tokens without stopwords (empty when the query is all stopwords)."""
+    return [tok for tok in tokens if tok not in SPANISH_STOPWORDS]
+
+
+def build_match_expression(tokens: list[str], *, any_term: bool = False) -> str:
+    """FTS5 MATCH expression: AND by default, OR for relaxed queries.
+
+    Tokens of 4+ characters get a prefix wildcard so inflection is covered.
+    """
     parts = [f"{tok}*" if len(tok) >= 4 else tok for tok in tokens]
-    return " ".join(parts)
+    return (" OR " if any_term else " ").join(parts)
 
 
 def _row_to_hit(row: sqlite3.Row) -> ArticleHit:
@@ -1184,6 +1206,8 @@ def _search_fts(
     tokens: list[str],
     norm_ids: Optional[list[str]],
     limit: int,
+    *,
+    any_term: bool = False,
 ) -> list[ArticleHit]:
     clause, params = _norm_filter("b.norm_id", norm_ids)
     sql = (
@@ -1194,7 +1218,8 @@ def _search_fts(
         + clause
         + " ORDER BY score DESC, b.norm_id, b.ord LIMIT ?"
     )
-    rows = conn.execute(sql, [build_match_expression(tokens), *params, limit]).fetchall()
+    expression = build_match_expression(tokens, any_term=any_term)
+    rows = conn.execute(sql, [expression, *params, limit]).fetchall()
     return [_row_to_hit(row) for row in rows]
 
 
@@ -1230,38 +1255,52 @@ def _search_bm25(
 
     k1, b = 1.5, 0.75
     avg_len = sum(doc_len) / n_docs
-    query_terms: list[tuple[list[str], float]] = []
+    terms: list[tuple[str, list[str], float]] = []
     for token in tokens:
         prefix = len(token) >= 4
         matched = [
             vocab for vocab in doc_freq
             if vocab == token or (prefix and vocab.startswith(token))
         ]
-        if not matched:
-            # FTS5 evaluates space-separated terms as AND: an unmatched term
-            # yields no results. Mirror that here.
-            return []
-        df = sum(doc_freq[vocab] for vocab in matched)
-        idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
-        query_terms.append((matched, idf))
+        if matched:
+            df = sum(doc_freq[vocab] for vocab in matched)
+            idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+        else:
+            idf = 0.0
+        terms.append((token, matched, idf))
+    strict_possible = all(matched for _, matched, _ in terms)
+    relaxed_keep = set(relaxed_tokens(tokens))
 
-    scored: list[tuple[float, int]] = []
+    strict: list[tuple[float, int]] = []
+    relaxed: list[tuple[int, float, int]] = []
     for idx, counts in enumerate(doc_text):
         score = 0.0
-        matched_all = True
-        for matched, idf in query_terms:
+        matched_all = strict_possible
+        relaxed_hits = 0
+        for token, matched, idf in terms:
+            if not matched:
+                continue
             tf = sum(counts.get(vocab, 0) for vocab in matched)
             if not tf:
                 matched_all = False
-                break
+                continue
+            if token in relaxed_keep:
+                relaxed_hits += 1
             denom = tf + k1 * (1.0 - b + b * doc_len[idx] / avg_len)
             score += idf * (tf * (k1 + 1.0) / denom)
         if matched_all and score > 0:
-            scored.append((score, idx))
-    scored.sort(key=lambda item: (-item[0], rows[item[1]]["norm_id"], rows[item[1]]["ord"]))
+            strict.append((score, idx))
+        elif relaxed_hits and score > 0:
+            relaxed.append((relaxed_hits, score, idx))
+
+    strict.sort(key=lambda item: (-item[0], rows[item[1]]["norm_id"], rows[item[1]]["ord"]))
+    relaxed.sort(
+        key=lambda item: (-item[0], -item[1], rows[item[2]]["norm_id"], rows[item[2]]["ord"])
+    )
+    ordered = strict + [(score, idx) for _, score, idx in relaxed]
 
     hits: list[ArticleHit] = []
-    for score, idx in scored[:limit]:
+    for score, idx in ordered[:limit]:
         row = rows[idx]
         hits.append(
             ArticleHit(
@@ -1286,15 +1325,31 @@ def search_articles(
     limit: int = 5,
     use_fts5: Optional[bool] = None,
 ) -> list[ArticleHit]:
-    """Search the index and return up to ``limit`` article hits for ``query``."""
+    """Search the index and return up to ``limit`` article hits for ``query``.
+
+    Strict all-terms matching comes first. If that does not fill ``limit``,
+    the query is relaxed to an OR over its non-stopword terms (strict hits
+    first) so natural-language questions do not come back empty.
+    """
     tokens = tokenize(query)
-    if not tokens:
+    if not tokens or limit <= 0:
         return []
     if use_fts5 is None:
         use_fts5 = uses_fts5(conn)
-    if use_fts5:
-        return _search_fts(conn, tokens, norm_ids, limit)
-    return _search_bm25(conn, tokens, norm_ids, limit)
+    if not use_fts5:
+        return _search_bm25(conn, tokens, norm_ids, limit)
+    hits = _search_fts(conn, tokens, norm_ids, limit)
+    relaxed = relaxed_tokens(tokens)
+    if len(hits) < limit and len(tokens) > 1 and relaxed:
+        seen = {(hit.norm_id, hit.block_id) for hit in hits}
+        for hit in _search_fts(conn, relaxed, norm_ids, limit + len(hits), any_term=True):
+            if (hit.norm_id, hit.block_id) in seen:
+                continue
+            seen.add((hit.norm_id, hit.block_id))
+            hits.append(hit)
+            if len(hits) >= limit:
+                break
+    return hits
 
 
 # ──────────────────────────────────────────────

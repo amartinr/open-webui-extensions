@@ -137,3 +137,55 @@ def test_fts_and_bm25_handle_empty_store(tmp_path):
             assert boe_legal.search_articles(conn, "mayoria") == []
         finally:
             conn.close()
+
+
+def test_relaxed_query_returns_strict_hits_first_then_fills(tmp_path):
+    conn = _db(tmp_path)
+    try:
+        hits = boe_legal.search_articles(conn, "mayoria de edad responsabilidad")
+        pairs = [(h.norm_id, h.block_id) for h in hits]
+        assert pairs[0] == ("BOE-A-1995-25444", "a1")  # strict match first
+        assert ("BOE-A-1889-4763", "a1") in pairs  # relaxed fill
+        assert "as617" not in [h.block_id for h in hits]
+    finally:
+        conn.close()
+
+
+def test_natural_language_query_does_not_come_back_empty(tmp_path):
+    conn = _db(tmp_path)
+    try:
+        # no single article has both terms; relaxation finds the usufruct-style hit
+        hits = boe_legal.search_articles(conn, "arrendamiento vivienda")
+        assert [(h.norm_id, h.block_id) for h in hits] == [("BOE-A-1889-4763", "a2")]
+    finally:
+        conn.close()
+
+
+def test_all_stopword_query_is_not_relaxed_into_noise(tmp_path):
+    conn = _db(tmp_path)
+    try:
+        assert boe_legal.search_articles(conn, "de la el") == []
+    finally:
+        conn.close()
+
+
+def test_relaxed_search_respects_limit(tmp_path):
+    conn = _db(tmp_path)
+    try:
+        hits = boe_legal.search_articles(conn, "mayoria edad responsabilidad arrendamiento", limit=2)
+        assert len(hits) == 2
+    finally:
+        conn.close()
+
+
+def test_bm25_fallback_matches_fts_on_relaxed_queries(tmp_path):
+    for query in ("mayoria de edad responsabilidad", "arrendamiento vivienda"):
+        conn_fts = _db(tmp_path / "fts2", use_fts5=True)
+        conn_bm = _db(tmp_path / "bm2", use_fts5=False)
+        try:
+            fts = {(h.norm_id, h.block_id) for h in boe_legal.search_articles(conn_fts, query)}
+            bm = {(h.norm_id, h.block_id) for h in boe_legal.search_articles(conn_bm, query)}
+        finally:
+            conn_fts.close()
+            conn_bm.close()
+        assert fts == bm and fts, query

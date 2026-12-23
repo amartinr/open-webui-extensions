@@ -49,7 +49,9 @@ refresh_index()
 
 - `search` — top-k matching articles with their **full text**. `normas` narrows
   to abbreviations (`["CC", "CP"]`); `queries` takes a list to answer several
-  questions in one call (hits deduplicated).
+  questions in one call (hits deduplicated). Strict all-terms matching comes
+  first and relaxes to an OR over the non-stopword terms only when needed, so
+  natural-language questions do not come back empty.
 - `get_article` — one article by number (`12`) or block id (`a12`).
 - `get_toc` — table of contents of a norm (títulos, capítulos, artículos),
   without text.
