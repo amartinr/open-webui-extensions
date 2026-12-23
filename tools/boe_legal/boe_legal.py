@@ -1212,7 +1212,12 @@ def relaxed_tokens(tokens: list[str]) -> list[str]:
 SYNONYMS_FILENAME = "boe_synonyms.json"
 SYNONYMS_VERSION = 1
 
-_MODULE_DIR = Path(__file__).resolve().parent
+# Open WebUI loads a tool by exec()ing its source from the database, so
+# ``__file__`` may not exist there (it does when run from the repo/tests).
+try:
+    _MODULE_DIR: Optional[Path] = Path(__file__).resolve().parent
+except NameError:
+    _MODULE_DIR = None
 
 
 def parse_synonyms(text: str) -> dict[str, tuple[str, ...]]:
@@ -1286,12 +1291,13 @@ def load_synonyms(
     file exists anywhere the lexicon is simply empty (the stemmer and the OR
     relaxation still apply).
     """
-    module_dir = module_dir or _MODULE_DIR
-    module_file = module_dir / SYNONYMS_FILENAME
+    if module_dir is None:
+        module_dir = _MODULE_DIR
+    module_file = (module_dir / SYNONYMS_FILENAME) if module_dir is not None else None
     if db_dir is not None:
         db_file = db_dir / SYNONYMS_FILENAME
         try:
-            if not db_file.exists() and module_file.exists():
+            if not db_file.exists() and module_file is not None and module_file.exists():
                 db_dir.mkdir(parents=True, exist_ok=True)
                 db_file.write_text(
                     module_file.read_text(encoding="utf-8", errors="replace"),
@@ -1304,7 +1310,7 @@ def load_synonyms(
         except ValueError as exc:
             logger.warning("boe_legal ignoring %s: %s", db_file, exc)
             return {}
-    if module_file.exists():
+    if module_file is not None and module_file.exists():
         try:
             return parse_synonyms(module_file.read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
