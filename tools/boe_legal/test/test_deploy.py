@@ -15,21 +15,21 @@ def test_build_writes_database_and_synonyms(tmp_path, monkeypatch):
     )
     dest = tmp_path / "cache" / "tools" / "boe_legal"
     summary = build_index.build(dest)
-    assert summary["indexed"] == 25
+    assert summary["indexed"] == 27
     assert sorted(p.name for p in dest.iterdir()) == [
         "boe_index.db", "boe_synonyms.json",
     ]
     conn = boe_legal._connect(dest / "boe_index.db")
     try:
-        assert conn.execute("SELECT count(*) FROM norms WHERE vigente = 1").fetchone()[0] == 25
-        assert conn.execute("SELECT count(*) FROM blocks").fetchone()[0] == 25 * 4
+        assert conn.execute("SELECT count(*) FROM norms WHERE vigente = 1").fetchone()[0] == 27
+        assert conn.execute("SELECT count(*) FROM blocks").fetchone()[0] == 27 * 4
     finally:
         conn.close()
     # running it again rebuilds the database from scratch
     fake.requests.clear()
     summary2 = build_index.build(dest)
-    assert summary2["built"] == 25
-    assert len(fake.requests) == 25
+    assert summary2["built"] == 27
+    assert len(fake.requests) == 27
 
 
 def test_cli_main_prints_summary(tmp_path, monkeypatch, capsys):
@@ -41,7 +41,7 @@ def test_cli_main_prints_summary(tmp_path, monkeypatch, capsys):
     dest = tmp_path / "dest"
     assert build_index.main(["--dest", str(dest)]) == 0
     out = capsys.readouterr().out
-    assert "built 25 norms (25 in force)" in out
+    assert "built 27 norms (27 in force)" in out
     assert (dest / "boe_index.db").exists()
 
 
@@ -71,7 +71,7 @@ def test_refresh_mode_checks_metadata_and_updates_changed(tmp_path, monkeypatch)
     build_index.build(dest)
     fake.requests.clear()
     summary = build_index.refresh(dest)
-    assert summary["checked"] == 25 and summary["unchanged"] == 25
+    assert summary["checked"] == 27 and summary["unchanged"] == 27
     assert all(u.endswith("/metadatos") for u in fake.requests)
     fake.updates["BOE-A-1889-4763"] = "20261201T000000Z"
     fake.requests.clear()
@@ -99,7 +99,7 @@ def test_cli_refresh_prints_summary(tmp_path, monkeypatch, capsys):
     build_index.build(dest)
     assert build_index.main(["--dest", str(dest), "--refresh"]) == 0
     out = capsys.readouterr().out
-    assert "checked 25 norms: 0 updated, 0 dropped, 25 unchanged" in out
+    assert "checked 27 norms: 0 updated, 0 dropped, 27 unchanged" in out
 
 def test_module_discovery_finds_installed_tool_in_open_webui_cache(tmp_path):
     import shutil
@@ -182,7 +182,7 @@ def test_build_uses_the_tool_module_found_in_dest(tmp_path, monkeypatch):
         lambda **kwargs: loaded if kwargs.get("dest") == dest else original_load(**kwargs),
     )
     summary = build_index.build(dest, corpus=build_index.load_corpus())
-    assert summary["indexed"] == 25
+    assert summary["indexed"] == 27
     assert (dest / "boe_index.db").exists()
 
 
@@ -197,4 +197,4 @@ def test_cli_accepts_explicit_module_path(tmp_path, monkeypatch, capsys):
     dest = tmp_path / "dest"
     module = Path(boe_legal.__file__).resolve()
     assert build_index.main(["--dest", str(dest), "--module", str(module)]) == 0
-    assert "built 25 norms (25 in force)" in capsys.readouterr().out
+    assert "built 27 norms (27 in force)" in capsys.readouterr().out

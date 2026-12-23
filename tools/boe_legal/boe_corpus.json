@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Corpus for the boe_legal index build: the 25 Spanish norms in force that build_index.py downloads from the BOE open-data API. Edit this list and re-run build_index.py to change the indexed corpus.",
+  "description": "Corpus for the boe_legal index build: the 27 Spanish norms in force that build_index.py downloads from the BOE open-data API. Edit this list and re-run build_index.py to change the indexed corpus.",
   "norms": [
     {
       "abbr": "CE",
@@ -101,6 +101,16 @@
       "abbr": "LGT",
       "id": "BOE-A-2003-23186",
       "name": "Ley General Tributaria"
+    },
+    {
+      "abbr": "TRLCI",
+      "id": "BOE-A-2004-4163",
+      "name": "Ley del Catastro Inmobiliario"
+    },
+    {
+      "abbr": "RCI",
+      "id": "BOE-A-2006-7264",
+      "name": "Reglamento del Catastro Inmobiliario"
     },
     {
       "abbr": "ET",

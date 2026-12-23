@@ -74,7 +74,7 @@ The corpus is deployment input: `boe_corpus.json` next to `build_index.py`
 (`{"version": 1, "norms": [{"abbr": "CE", "id": "BOE-A-1978-31229", "name":
 "Constitución Española"}, …]}`). The builder downloads each entry and stores
 `abbr`, `name` and the BOE `title` in the `norms` table; the runtime module has
-no corpus list and resolves norms from the database. All 25 entries verified as
+no corpus list and resolves norms from the database. All 27 entries verified as
 `estado_consolidacion=3` with `vigencia_agotada=N`, `estatus_derogacion=N`,
 `estatus_anulacion=N`.
 
@@ -100,6 +100,8 @@ no corpus list and resolves norms from the database. All 25 entries verified as
 | `LCSP` | Ley 9/2017, Contratos del Sector Público | `BOE-A-2017-12902` |
 | `LRBRL` | Ley 7/1985, Bases del Régimen Local | `BOE-A-1985-5392` |
 | `LGT` | Ley 58/2003, General Tributaria | `BOE-A-2003-23186` |
+| `TRLCI` | RDL 1/2004, texto refundido de la Ley del Catastro Inmobiliario | `BOE-A-2004-4163` |
+| `RCI` | RD 417/2006, Reglamento del Catastro Inmobiliario | `BOE-A-2006-7264` |
 | `ET` | RDL 2/2015, Estatuto de los Trabajadores | `BOE-A-2015-11430` |
 | `LGSS` | RDL 8/2015, Ley General de la Seguridad Social | `BOE-A-2015-11724` |
 | `LPRL` | Ley 31/1995, Prevención de Riesgos Laborales | `BOE-A-1995-24292` |
@@ -217,10 +219,10 @@ lookups return `Error: <norm> is no longer in force`. Every hit carries
 
 | Event | Behaviour | Cost |
 |---|---|---|
-| Deployment build (`build_index.py`) | Rebuilds the database from scratch from `boe_corpus.json`: one `/id/{id}` request per norm (metadatos + texto), in-memory parse, index; seeds `boe_synonyms.json` if absent. Locates `boe_legal.py` via `--module`, script directory, `--dest`, cwd, or `<DATA_DIR>/cache/tools/*/boe_legal.py` | 25 requests, ~4 s |
+| Deployment build (`build_index.py`) | Rebuilds the database from scratch from `boe_corpus.json`: one `/id/{id}` request per norm (metadatos + texto), in-memory parse, index; seeds `boe_synonyms.json` if absent. Locates `boe_legal.py` via `--module`, script directory, `--dest`, cwd, or `<DATA_DIR>/cache/tools/*/boe_legal.py` | 27 requests, ~4 s |
 | Index file missing | Lookup fails with `Error: BOE index not found at <path>; build it at deployment time with build_index.py`; no request, no file created | 0 |
 | Lookup (`boe_search`, `boe_get_article`, `boe_get_toc`, `boe_search_norms`) | Read-only SQLite query; the only index check is that the file exists | < 1 ms local query |
-| `boe_refresh_index()` | 25 `/metadatos` requests; re-indexes norms whose `fecha_actualizacion` or in-force state changed; drops norms no longer in force | ~2 s sequential, ~0.6 s at concurrency 4; +0.5 s per changed norm |
+| `boe_refresh_index()` | 27 `/metadatos` requests; re-indexes norms whose `fecha_actualizacion` or in-force state changed; drops norms no longer in force | ~2 s sequential, ~0.6 s at concurrency 4; +0.5 s per changed norm |
 | `refresh_ttl_hours` (default `0`) | If > 0, the first lookup after the TTL runs the `boe_refresh_index()` check inline | as above, once per TTL |
 | `build_index.py --refresh` | Same incremental check from the CLI; keeps the database in place | ~2 s |
 | BOE unreachable during refresh | Existing database keeps serving; failures are reported in the refresh summary | 0 |
@@ -230,7 +232,7 @@ lookups return `Error: <norm> is no longer in force`. Every hit carries
   as plain `Error: …` text and resolved by re-running `build_index.py`.
 - Refresh is single-flight per process (`asyncio.Lock`).
 - Writes are per-norm transactions (`DELETE` + `INSERT`); `journal_mode=DELETE`.
-- `boe_refresh_index()` returns `Checked 25 norms, N updated, M dropped, K unchanged.`
+- `boe_refresh_index()` returns `Checked 27 norms, N updated, M dropped, K unchanged.`
 
 ## 6. Tool API
 
@@ -281,7 +283,7 @@ Table of contents: headings with their precepto counts, no article text.
 
 ### `boe_search_norms(query)`
 
-Local search over the 25-norm catalogue (abbreviation, name, title, rango).
+Local search over the 27-norm catalogue (abbreviation, name, title, rango).
 Empty query lists all norms.
 
 ### `boe_refresh_index()`
@@ -314,7 +316,7 @@ deployment error if the database is missing.
 | Updates in one transaction; no temporary files | Two files on disk: `boe_index.db`, `boe_synonyms.json` |
 
 Reference values: CC parse 0.05 s, index build 17 ms, FTS query < 1 ms;
-index size ≈ 1.7 MB per norm, ≈ 17 MB for the 25-norm database.
+index size ≈ 1.7 MB per norm, ≈ 18 MB for the 27-norm database.
 
 ## 8. Error model
 
@@ -347,10 +349,10 @@ Offline suite (`pytest tools/boe_legal/test/`), HTTP via `httpx.MockTransport`.
 - Lifecycle: 1000 warm searches and 20 refresh cycles with stable memory
   (`tracemalloc`), 50 `Tools` instances collected (subprocess), single-flight
   refresh, corrupt index handling, missing index errors without network.
-- Corpus file: 25 unique entries, required fields, duplicates and malformed
+- Corpus file: 27 unique entries, required fields, duplicates and malformed
   entries rejected; the runtime module contains no BOE identifiers or corpus
   constant.
-- Deployment: `build_index.py` builds 25 norms from 25 requests, skips norms
+- Deployment: `build_index.py` builds 27 norms from 27 requests, skips norms
   not in force, removes the file on failure, preserves local synonym edits, and
   `--refresh` updates only changed norms.
 - Open WebUI contract: source `exec()` without `__file__`, `CACHE_DIR`

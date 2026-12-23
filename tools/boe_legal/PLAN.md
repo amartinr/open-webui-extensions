@@ -31,9 +31,9 @@ Live checks are opt-in (`BOE_LIVE=1`, 3 requests maximum).
 
 ## 3. Corpus
 
-25 norms defined in `boe_corpus.json` (table in DESIGN §3): CE, LO3/2007, LO1/2004,
+27 norms defined in `boe_corpus.json` (table in DESIGN §3): CE, LO3/2007, LO1/2004,
 L15/2022, LOPDGDD, LO4/2000; CC, LAU, LPH, TRLPI, TRLGDCU; CP; CCom, LSC,
-TRLC; LPAC, LRJSP, LCSP, LRBRL, LGT; ET, LGSS, LPRL, LETA; LSSI.
+TRLC; LPAC, LRJSP, LCSP, LRBRL, LGT; TRLCI, RCI; ET, LGSS, LPRL, LETA; LSSI.
 
 Excluded: foral law, procedural law, Código Penal Militar, criminal liability
 of minors (DESIGN §1).
@@ -85,7 +85,7 @@ of minors (DESIGN §1).
       citation footer preserved under trimming.
 - [x] `verbose` admin-only; `UserValves` exposes `max_chars` only.
 - [x] Deployment model: runtime never builds the database (missing file returns
-      a deployment error); `build_index.py` builds it (25 bundled requests);
+      a deployment error); `build_index.py` builds it (27 bundled requests);
       `--refresh` for incremental cron updates; local synonym edits preserved.
 - [x] DESIGN/README/ISSUES rewritten to match the deployment model.
 
@@ -95,7 +95,7 @@ of minors (DESIGN §1).
       `build_index.py`; `norms` stores `abbr`/`name`/`title` (schema version 2).
 - [x] Runtime resolves norms (`norm`, `norms`, error listings) and refreshes
       from the database; no BOE identifiers remain in `boe_legal.py`.
-- [x] Corpus file validation tests (25 unique entries, malformed/duplicate
+- [x] Corpus file validation tests (27 unique entries, malformed/duplicate
       rejection).
 
 ## 5. Out of scope

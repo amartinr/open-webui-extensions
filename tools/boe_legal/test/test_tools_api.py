@@ -114,7 +114,7 @@ def test_get_toc_lists_headings_with_counts(tools):
 def test_search_norms_lists_and_filters(tools):
     t, _ = tools
     out = run(t.boe_search_norms(""))
-    assert "Norms in force (25):" in out
+    assert "Norms in force (27):" in out
     assert "**Código Civil (CC)**" in out
     filtered = run(t.boe_search_norms("penal"))
     assert "Norms matching 'penal':" in filtered

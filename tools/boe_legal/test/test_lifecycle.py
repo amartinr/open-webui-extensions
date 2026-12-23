@@ -112,11 +112,11 @@ def test_single_flight_collapses_concurrent_refreshes(tmp_path, monkeypatch):
 
     first, second = run(both())
     assert first == second
-    assert len(fake.requests) == 25  # one metadata pass, not two
+    assert len(fake.requests) == 27  # one metadata pass, not two
     # a later, sequential refresh does check again
     fake.requests.clear()
     run(tools.boe_refresh_index())
-    assert len(fake.requests) == 25
+    assert len(fake.requests) == 27
 
 
 def test_1000_searches_do_not_grow_memory(tmp_path, monkeypatch):
@@ -158,7 +158,7 @@ def test_20_refresh_cycles_keep_rows_and_memory_stable(tmp_path, monkeypatch):
         else:
             fake.not_in_force.discard("BOE-A-1995-25444")
         out = run(tools.boe_refresh_index())
-        assert out.startswith("Checked 25 norms")
+        assert out.startswith("Checked 27 norms")
     gc.collect()
     after = tracemalloc.take_snapshot()
     tracemalloc.stop()
@@ -170,8 +170,8 @@ def test_20_refresh_cycles_keep_rows_and_memory_stable(tmp_path, monkeypatch):
         blocks = conn.execute("SELECT count(*) FROM blocks").fetchone()[0]
     finally:
         conn.close()
-    assert norms == 25
-    assert blocks == 25 * 4  # fixture TEXTO_XML has 4 blocks; no duplication
+    assert norms == 27
+    assert blocks == 27 * 4  # fixture TEXTO_XML has 4 blocks; no duplication
 
 
 def test_tool_instances_are_collectable(tmp_path):
@@ -210,7 +210,7 @@ def test_no_temp_or_wal_files_after_failed_refresh(tmp_path, monkeypatch):
         lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(broken)),
     )
     out = run(tools.boe_refresh_index())
-    assert "25 metadata checks failed" in out
+    assert "27 metadata checks failed" in out
     assert sorted(os.listdir(db.parent)) == ["boe_index.db", "boe_synonyms.json"]
     # existing data still serves afterwards
     assert "mayoria de edad" in run(tools.boe_search("mayoria de edad", norms=["CC"])).lower()

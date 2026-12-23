@@ -19,7 +19,7 @@ Version 1.1.2. Design: [DESIGN.md](./DESIGN.md). Implementation record:
 - No background activity; two files on disk (`boe_index.db`,
   `boe_synonyms.json`).
 
-## Corpus (25 norms)
+## Corpus (27 norms)
 
 | Group | Norms |
 |---|---|
@@ -28,6 +28,7 @@ Version 1.1.2. Design: [DESIGN.md](./DESIGN.md). Implementation record:
 | Criminal | Código Penal |
 | Commercial / corporate | Código de Comercio; LSC; TRLC |
 | Administrative / tax | LPAC 39/2015; LRJSP 40/2015; LCSP 9/2017; Ley 7/1985 (LRBRL); Ley 58/2003 (LGT) |
+| Cadastre | TRLCI (RDL 1/2004); RCI (RD 417/2006) |
 | Labour / social security | Estatuto de los Trabajadores; LGSS; Ley 31/1995 (LPRL); Ley 20/2007 (LETA) |
 | Digital | Ley 34/2002 (LSSI) |
 
@@ -94,8 +95,8 @@ python build_index.py --dest /app/backend/data/cache/tools/<tool_id>
 
 `build_index.py` reads the norm list from `boe_corpus.json` (next to the
 script), writes `boe_index.db`, seeds `boe_synonyms.json` if absent (local
-edits are preserved), and prints `built 25 norms (25 in force)`. Build takes
-~4 s and performs 25 requests (one per norm). Re-running it rebuilds the
+edits are preserved), and prints `built 27 norms (27 in force)`. Build takes
+~4 s and performs 27 requests (one per norm). Re-running it rebuilds the
 database from scratch; run it again after editing `boe_corpus.json` or to
 replace a damaged file. A database built with a different schema version must
 also be rebuilt.
@@ -121,9 +122,9 @@ If the build host has no access to the BOE, build elsewhere and copy
 The index is a snapshot of AEBOE consolidated texts; updates are on demand.
 Each hit header shows the snapshot date (`vigente · act. YYYY-MM-DD`).
 
-- `boe_refresh_index()` — 25 `/metadatos` requests (~21 kB, ~2 s); re-indexes norms
+- `boe_refresh_index()` — 27 `/metadatos` requests (~21 kB, ~2 s); re-indexes norms
   whose `fecha_actualizacion` or in-force state changed and drops norms no
-  longer in force. Returns `Checked 25 norms, N updated, M dropped, K unchanged.`
+  longer in force. Returns `Checked 27 norms, N updated, M dropped, K unchanged.`
 - `refresh_ttl_hours` valve (admin, default `0` = off) — when enabled, the first
   lookup after the TTL runs the same check inline.
 - CLI, cron-friendly (database stays in place, ~2 s):
@@ -186,7 +187,7 @@ SQLite, search uses a pure-Python BM25 fallback.
 - Requires a pre-built index; a missing file returns a deployment error without
   network access.
 - Returns norm text only; no jurisprudence, EU law or interpretation.
-- Fixed corpus of 25 norms from `boe_corpus.json`; no catalogue crawl.
+- Fixed corpus of 27 norms from `boe_corpus.json`; no catalogue crawl.
 
 ## License
 

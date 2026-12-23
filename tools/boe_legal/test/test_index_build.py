@@ -34,15 +34,15 @@ def test_deployment_build_indexes_all_25_norms(tmp_path, monkeypatch):
     _mock_transport(monkeypatch, fake)
     dest = tmp_path / "cache"
     summary = deploy.build(dest)
-    assert summary["built"] == 25
-    assert summary["indexed"] == 25
+    assert summary["built"] == 27
+    assert summary["indexed"] == 27
     assert summary["not_in_force"] == 0
-    assert len(fake.requests) == 25  # one bundled request per norm
+    assert len(fake.requests) == 27  # one bundled request per norm
     assert sorted(p.name for p in dest.iterdir()) == ["boe_index.db", "boe_synonyms.json"]
     conn = boe_legal._connect(dest / "boe_index.db")
     try:
-        assert conn.execute("SELECT count(*) FROM norms WHERE vigente = 1").fetchone()[0] == 25
-        assert conn.execute("SELECT count(*) FROM blocks").fetchone()[0] == 25 * 4
+        assert conn.execute("SELECT count(*) FROM norms WHERE vigente = 1").fetchone()[0] == 27
+        assert conn.execute("SELECT count(*) FROM blocks").fetchone()[0] == 27 * 4
         hits = list(conn.execute(
             "SELECT block_id FROM articles_fts WHERE articles_fts MATCH 'mayoria' LIMIT 1"
         ))
@@ -56,7 +56,7 @@ def test_build_skips_norms_not_in_force(tmp_path, monkeypatch):
     fake.not_in_force.add("BOE-A-1889-4763")  # CC
     _mock_transport(monkeypatch, fake)
     summary = deploy.build(tmp_path)
-    assert summary["indexed"] == 24
+    assert summary["indexed"] == 26
     assert summary["not_in_force"] == 1
     conn = boe_legal._connect(tmp_path / "boe_index.db")
     try:
@@ -81,10 +81,10 @@ def test_refresh_unchanged_only_checks_metadata(tmp_path, monkeypatch):
     fake.requests.clear()
     summary = run(fake, lambda client: boe_legal.refresh_index_data(
         tmp_path / "boe_index.db", client, today=TODAY))
-    assert summary["checked"] == 25
+    assert summary["checked"] == 27
     assert summary["updated"] == 0
     assert summary["dropped"] == 0
-    assert summary["unchanged"] == 25
+    assert summary["unchanged"] == 27
     assert all(u.endswith("/metadatos") for u in fake.requests)
 
 
@@ -117,7 +117,7 @@ def test_refresh_records_metadata_errors(tmp_path, monkeypatch):
         tmp_path / "boe_index.db", client, today=TODAY))
     assert summary["updated"] == 0
     assert len(summary["errors"]) == 1
-    assert summary["unchanged"] == 24
+    assert summary["unchanged"] == 26
 
 
 def test_ttl_expiry(tmp_path):
@@ -144,9 +144,9 @@ def test_refresh_index_tool_method_returns_summary(tmp_path, monkeypatch):
     build_fixture(tmp_path, monkeypatch, fake)
     tools = boe_legal.Tools()
     out = asyncio.run(tools.boe_refresh_index())
-    assert out.startswith("Checked 25 norms, 0 updated, 0 dropped, 25 unchanged.")
+    assert out.startswith("Checked 27 norms, 0 updated, 0 dropped, 27 unchanged.")
     out2 = asyncio.run(tools.boe_refresh_index())
-    assert out2.startswith("Checked 25 norms, 0 updated, 0 dropped, 25 unchanged.")
+    assert out2.startswith("Checked 27 norms, 0 updated, 0 dropped, 27 unchanged.")
 
 
 def test_refresh_index_errors_when_the_index_was_not_built(tmp_path, monkeypatch):

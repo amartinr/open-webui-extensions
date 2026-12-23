@@ -13,7 +13,7 @@ CORPUS_PATH = Path(build_index.__file__).resolve().parent / "boe_corpus.json"
 
 def test_corpus_file_has_25_unique_norms():
     corpus = build_index.load_corpus()
-    assert len(corpus) == 25
+    assert len(corpus) == 27
     ids = [entry["id"] for entry in corpus]
     abbrs = [entry["abbr"] for entry in corpus]
     assert len(set(ids)) == len(ids)

@@ -90,7 +90,7 @@ class FakeBOE:
 
 
 def build_index(tmp_path, monkeypatch, fake):
-    """Build a full 25-norm fixture index with the deployment builder."""
+    """Build a full 27-norm fixture index with the deployment builder."""
     import build_index as builder
 
     db = tmp_path / "boe_index.db"
