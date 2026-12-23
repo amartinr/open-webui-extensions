@@ -254,7 +254,9 @@ truth. Nothing runs in the background: no threads, no timers, no
 
 | Trigger | What happens | Cost |
 |---|---|---|
-| DB missing / corrupt / schema mismatch / corpus changed | Build inline on that call (`/texto` per norm, in-memory parse, index) | ~3 s once for all 25 norms (measured: CC download 0.44 s, parse 0.05 s, index 17 ms) |
+| DB missing / corrupt / schema mismatch / corpus changed | Build inline on that call: **one bundled request per norm** (`/id/{id}` carries metadatos + texto), in-memory parse, index. Tolerates single-norm failures: the rest is indexed and marked `build_state=partial` | 25 requests once (~5-10 s for the whole corpus; measured: CC download 0.44 s, parse 0.05 s, index 17 ms) |
+| Cold start fails completely | Only an empty schema DB is kept (no law text) recording the attempt; calls within `BUILD_RETRY_SECONDS = 600` fail fast with no network (`Error: the BOE index is unavailable … try again in about N min (or call refresh_index())`) | 0 (within backoff) |
+| Another process is building | Advisory `flock` on the DB file (no extra lock file); the caller waits up to `INDEX_WAIT_SECONDS = 30` for it, then serves the result or a clear "being built right now" error | 0 |
 | Normal `search` / `get_article` / `get_toc` / `search_norms` | Read-only SQLite query | < 1 ms |
 | `refresh_index()` (explicit call) | 25 `/metadatos` (~21 kB total), compare `fecha_actualizacion`; re-index only the norms that changed; drop norms no longer in force | ~2 s sequential / ~0.6 s at concurrency 5; +0.5 s per changed norm |
 | `refresh_ttl_hours` valve (default `0` = off) | On the first call after the TTL, the same check runs inline on that call | same as above, once per TTL |
@@ -262,6 +264,14 @@ truth. Nothing runs in the background: no threads, no timers, no
 
 - **Single-flight**: concurrent refresh requests in one process collapse into
   one check (an `asyncio.Lock`), so two calls cannot double the 25 requests.
+  Across processes an advisory `flock` on the DB file serialises builds.
+- **Agent retry loop safety**: a failed or partial build is remembered for
+  `BUILD_RETRY_SECONDS` (600 s). Within that window no call touches the BOE: a
+  partial index keeps answering (missing norms are filled later) and a missing
+  index returns the fast backoff error. `refresh_index()` bypasses the backoff
+  explicitly.
+- **First-run UX**: while a cold build runs, the status event says "Building
+  the BOE index (first run, may take a few seconds)…".
 - Writes are tiny (`DELETE` + `INSERT` per norm inside one transaction); the
   database is in default `journal_mode=DELETE` (no lingering `-wal`/`-shm`).
 - The response header reports `act. <fecha_actualizacion>` per norm; the tool
@@ -395,9 +405,14 @@ FTS query 0.0–0.7 ms; 25-norm DB ≈ 10–12 MB.
   the article; article derogated → returned marked `[derogado]`; norm no longer
   in force → `Error: <norm> is no longer in force`.
 - BOE unreachable / HTTP non-200 / malformed XML during refresh → the existing
-  DB keeps serving; refresh reports the failure in its summary line. If the DB
-  does not exist yet (cold start) → `Error: could not build the BOE index
-  (reason)`, with no partial DB left behind (transaction rolled back).
+  DB keeps serving; refresh reports the failure in its summary line.
+- Cold start when the BOE is unreachable → `Error: could not build the BOE
+  index: <reason>.` Only an empty schema DB is left (no law text) plus the
+  backoff marker; the next calls inside the backoff window return
+  `Error: the BOE index is unavailable … try again in about N min (or call
+  refresh_index())` without hitting the network. If some norms failed and
+  others succeeded, the tool answers from the partial index and fills the
+  missing norms on the next retry/refresh.
 - Offsets/format validation is not applicable here: there are no offsets and
   only one output format.
 - Missing FTS5 → transparent fallback to pure-Python BM25 (tested).
@@ -428,6 +443,10 @@ suite.
   `refresh_index()` cycles (changed norm, new derogation, timeout, corrupt XML),
   50 `Tools` instances created/discarded in a subprocess — `tracemalloc`/GC
   assertions that nothing grows and instances are collected. No network.
+- Cold start: 25 bundled requests (one per norm), partial build keeps serving
+  and retries only the missing norm after the backoff, total failure leaves no
+  law text and returns the fast backoff error, and a held `flock` makes a
+  second process wait (or time out) without any HTTP request.
 - Error paths: unknown abbreviation, missing article, BOE failure on cold
   start, corrupt DB → rebuild.
 

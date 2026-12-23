@@ -193,15 +193,54 @@ def test_refresh_records_metadata_errors(tmp_path):
     assert summary["unchanged"] == 24
 
 
-def test_failed_cold_start_leaves_no_database(tmp_path):
+def test_partial_cold_start_indexes_what_it_could(tmp_path):
     fake = FakeBOE()
-    fake.fail_text.add("BOE-A-1889-4763")
+    fake.fail_text.add("BOE-A-1889-4763")  # the bundle for CC fails
+    db = tmp_path / "boe_index.db"
+    summary = run(fake, lambda client: boe_legal.ensure_index(db, client, today=TODAY))
+    assert summary["indexed"] == 24
+    assert summary["state"] == "partial"
+    assert len(summary["errors"]) == 1
+    conn = boe_legal._connect(db)
+    try:
+        assert boe_legal.get_meta(conn)["build_state"] == "partial"
+        assert conn.execute("SELECT count(*) FROM norms").fetchone()[0] == 24
+    finally:
+        conn.close()
+    # next ensure within the backoff window does not touch the network
+    fake.requests.clear()
+    skipped = run(fake, lambda client: boe_legal.ensure_index(db, client, today=TODAY))
+    assert skipped.get("skipped") == "backoff"
+    assert fake.requests == []
+
+
+def test_total_cold_start_failure_records_backoff_and_no_law_data(tmp_path):
+    fake = FakeBOE()
+    fake.fail_status.add(next(iter(boe_legal.CORPUS_BY_ID)))  # not enough: fail all
+    class AllFail(FakeBOE):
+        def __call__(self, request):
+            self.requests.append(str(request.url))
+            return httpx.Response(503)
+    fake = AllFail()
     db = tmp_path / "boe_index.db"
     with pytest.raises(boe_legal.BOEError):
         run(fake, lambda client: boe_legal.ensure_index(db, client, today=TODAY))
-    assert not db.exists()
-    leftovers = [p.name for p in tmp_path.iterdir()]
-    assert leftovers == []
+    # an empty schema remains (no law text) recording the failed attempt
+    assert db.exists()
+    conn = boe_legal._connect(db)
+    try:
+        assert conn.execute("SELECT count(*) FROM norms").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM blocks").fetchone()[0] == 0
+        assert boe_legal.get_meta(conn)["build_state"] == "partial"
+    finally:
+        conn.close()
+    assert not (tmp_path / "boe_synonyms.json").exists()
+    # a retry inside the backoff window fails fast without touching the BOE
+    fake.requests.clear()
+    with pytest.raises(boe_legal.BOEError) as excinfo:
+        run(fake, lambda client: boe_legal.ensure_index(db, client, today=TODAY))
+    assert "try again in about" in str(excinfo.value)
+    assert fake.requests == []
 
 
 def test_corpus_reconciliation_drops_removed_norms(tmp_path):

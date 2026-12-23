@@ -48,6 +48,7 @@ class FakeBOE:
         self.requests: list[str] = []
         self.updates: dict[str, str] = {}
         self.not_in_force: set[str] = set()
+        self.fail_bundle: set[str] = set()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -55,6 +56,8 @@ class FakeBOE:
         rest = url.split("/id/", 1)[1]
         boe_id = rest.split("/")[0]
         if "/" not in rest:  # bundle: /id/{boe_id}
+            if boe_id in self.fail_bundle:
+                return httpx.Response(500, text="boom")
             body = meta_xml(
                 boe_id,
                 updated=self.updates.get(boe_id, "20261104T091715Z"),

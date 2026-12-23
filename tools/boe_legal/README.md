@@ -93,9 +93,12 @@ the body has to be trimmed). No retry hint or cursor is ever added.
    expansion (`alquiler → arrendamiento`, `sueldo → salario`, …). Without the
    file the stemmer and OR relaxation still work; the format is documented in
    the file itself.
-5. First call builds the index inline (~25 norms, 5-15 s; the UI shows
-   "Searching the BOE index…" when `verbose` is on). Later calls never touch
-   the network.
+5. First call builds the index inline: one bundled request per norm (25), ~5-15 s;
+   the UI shows "Building the BOE index (first run…)…" when `verbose` is on.
+   Later calls never touch the network. If the first build fails, only an empty
+   schema is kept and the next attempts within 10 minutes fail fast without
+   calling the BOE (`refresh_index()` forces a retry); if only some norms fail,
+   the tool already answers from the partial index and fills the rest later.
 
 Quick agent check after wiring it up — ask:
 

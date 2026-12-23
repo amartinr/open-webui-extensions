@@ -21,6 +21,11 @@ import re
 import sqlite3
 import time
 import unicodedata
+
+try:  # POSIX advisory locks (Open WebUI runs on Linux)
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None
 import xml.etree.ElementTree as ET
 from contextlib import closing
 from datetime import date, datetime, timezone
@@ -49,6 +54,12 @@ MAX_QUERIES = 8
 
 # Bounded concurrency for the BOE metadata checks (etiquette, DESIGN §2.3).
 METADATA_CONCURRENCY = 4
+
+# After a failed or partial index build, do not hit the BOE again for this long
+# (an agent retry loop must not turn into a request storm).
+BUILD_RETRY_SECONDS = 600
+# How long a call waits for another process that is building the index.
+INDEX_WAIT_SECONDS = 30
 
 USER_AGENT = (
     "open-webui-boe-legal/1.0.0 "
@@ -158,23 +169,36 @@ class Tools:
     async def _ensure(self, tool_id: Optional[str] = None) -> Path:
         """Make sure the index is usable: cold start, reconcile or TTL refresh.
 
-        Warm calls do no network I/O: only a missing/stale DB or an expired TTL
-        opens an HTTP client.
+        Warm calls do no network I/O. A failed build is remembered for
+        ``BUILD_RETRY_SECONDS``: within that window the call fails fast (or
+        serves a partial index) instead of retrying the BOE.
         """
         db_path = _db_path(tool_id)
-        if (
-            index_is_ready(db_path)
-            and corpus_in_sync(db_path)
-            and not metadata_check_expired(db_path, self.valves.refresh_ttl_hours)
-        ):
+        ttl = self.valves.refresh_ttl_hours
+        snapshot = index_snapshot(db_path)
+        ttl_expired = metadata_check_expired(db_path, ttl) if snapshot["ready"] else False
+        if snapshot["ready"] and snapshot["complete"] and not ttl_expired:
             return db_path
-        async with self._index_lock:
-            if not index_is_ready(db_path) or not corpus_in_sync(db_path):
-                async with _http_client(self.valves.timeout_ms) as client:
-                    await ensure_index(db_path, client)
+        if snapshot["backoff"] and not snapshot["complete"] and not ttl_expired:
+            if snapshot["usable"]:
                 return db_path
-            if metadata_check_expired(db_path, self.valves.refresh_ttl_hours):
-                async with _http_client(self.valves.timeout_ms) as client:
+            raise _backoff_error(snapshot)
+        async with self._index_lock:
+            snapshot = index_snapshot(db_path)
+            ttl_expired = (
+                metadata_check_expired(db_path, ttl) if snapshot["ready"] else False
+            )
+            need_ensure = not (snapshot["ready"] and snapshot["complete"])
+            if not need_ensure and not ttl_expired:
+                return db_path
+            if need_ensure and snapshot["backoff"] and not ttl_expired:
+                if snapshot["usable"]:
+                    return db_path
+                raise _backoff_error(snapshot)
+            async with _http_client(self.valves.timeout_ms) as client:
+                if need_ensure:
+                    await ensure_index(db_path, client)
+                elif ttl_expired:
                     await refresh_index_data(db_path, client)
         return db_path
 
@@ -193,6 +217,13 @@ class Tools:
             )
         except Exception:  # never let an event failure break a lookup
             logger.debug("boe_legal status event failed", exc_info=True)
+
+    def _index_status_message(self, tool_id: Any, default: str) -> str:
+        """Progress line: warn when the first index build is running."""
+        snapshot = index_snapshot(_db_path(tool_id))
+        if snapshot["ready"] and snapshot["complete"]:
+            return default
+        return "Building the BOE index (first run, may take a few seconds)…"
 
     def _budget(self, max_chars: Any, __user__: Any) -> int:
         return resolve_max_chars(
@@ -225,11 +256,12 @@ class Tools:
                     return self._last_refresh_line
                 async with _http_client(self.valves.timeout_ms) as client:
                     cold = not index_is_ready(db_path) or not corpus_in_sync(db_path)
-                    await ensure_index(db_path, client)
+                    ensured = await ensure_index(db_path, client, force=True)
                     if cold:
                         summary = {
                             "checked": len(CORPUS), "updated": 0, "dropped": 0,
-                            "unchanged": len(CORPUS), "errors": [],
+                            "unchanged": len(CORPUS),
+                            "errors": list(ensured.get("errors", [])),
                         }
                     else:
                         summary = await refresh_index_data(db_path, client)
@@ -289,7 +321,9 @@ class Tools:
             budget = self._budget(max_chars, __user__)
             verbose = self._verbose_enabled()
             await self._emit_status(
-                __event_emitter__, "Searching the BOE index…", verbose=verbose
+                __event_emitter__,
+                self._index_status_message(__id__, "Searching the BOE index…"),
+                verbose=verbose,
             )
             db_path = await self._ensure(__id__)
             conn = _connect(db_path)
@@ -340,7 +374,9 @@ class Tools:
             budget = self._budget(max_chars, __user__)
             verbose = self._verbose_enabled()
             await self._emit_status(
-                __event_emitter__, f"Looking up {norm.name}…", verbose=verbose
+                __event_emitter__,
+                self._index_status_message(__id__, f"Looking up {norm.name}…"),
+                verbose=verbose,
             )
             db_path = await self._ensure(__id__)
             conn = _connect(db_path)
@@ -981,62 +1017,6 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-async def _full_build(
-    conn: sqlite3.Connection, client: httpx.AsyncClient, *, today: Optional[date] = None
-) -> dict[str, Any]:
-    """Cold start: metadata for all norms, text for those in force."""
-    use_fts5 = uses_fts5(conn)
-    sem = asyncio.Semaphore(METADATA_CONCURRENCY)
-    fetched = list(
-        await asyncio.gather(
-            *(fetch_norm_bundle(client, n, sem=sem, today=today) for n in CORPUS)
-        )
-    )
-    indexed = 0
-    for norm, (meta, blocks) in zip(CORPUS, fetched):
-        replace_norm(conn, meta, blocks, use_fts5=use_fts5)
-        if meta.in_force:
-            indexed += 1
-    set_meta(conn, "last_metadata_check_at", _now_iso())
-    return {
-        "built": len(fetched),
-        "indexed": indexed,
-        "not_in_force": len(fetched) - indexed,
-        "updated": 0,
-        "dropped": 0,
-        "checked": len(fetched),
-        "errors": [],
-    }
-
-
-async def _reconcile_corpus(
-    conn: sqlite3.Connection, client: httpx.AsyncClient, *, today: Optional[date] = None
-) -> dict[str, Any]:
-    """Align the stored norms with CORPUS: drop removed, build missing."""
-    use_fts5 = uses_fts5(conn)
-    stored = load_norms(conn)
-    removed = [nid for nid in stored if nid not in CORPUS_BY_ID]
-    for norm_id in removed:
-        with conn:
-            _delete_norm_rows(conn, norm_id, use_fts5)
-            conn.execute("DELETE FROM norms WHERE id = ?", (norm_id,))
-    missing = [norm for norm in CORPUS if norm.boe_id not in stored or stored[norm.boe_id]["abbr"] != norm.abbr]
-    summary: dict[str, Any] = {
-        "built": 0, "updated": 0, "dropped": 0, "checked": 0, "errors": [],
-    }
-    if missing:
-        sem = asyncio.Semaphore(METADATA_CONCURRENCY)
-        fetched = list(
-            await asyncio.gather(
-                *(fetch_norm_bundle(client, n, sem=sem, today=today) for n in missing)
-            )
-        )
-        for norm, (meta, blocks) in zip(missing, fetched):
-            replace_norm(conn, meta, blocks, use_fts5=use_fts5)
-        summary["built"] = len(missing)
-    return summary
-
-
 def _remove_db_files(db_path: Path) -> None:
     for suffix in ("", "-journal", "-wal", "-shm"):
         candidate = Path(str(db_path) + suffix)
@@ -1051,53 +1031,289 @@ def _safe_ready(conn: sqlite3.Connection) -> bool:
         return False
 
 
+def _parse_iso_utc(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _seconds_since(value: Optional[str]) -> Optional[float]:
+    then = _parse_iso_utc(value)
+    if then is None:
+        return None
+    return (datetime.now(timezone.utc) - then).total_seconds()
+
+
+def index_snapshot(db_path: Path) -> dict[str, Any]:
+    """Read-only view of the index state (drives the no-network hot path)."""
+    snapshot: dict[str, Any] = {
+        "exists": db_path.exists(),
+        "ready": False,
+        "usable": False,
+        "complete": False,
+        "backoff": False,
+        "retry_after": 0,
+    }
+    if not snapshot["exists"]:
+        return snapshot
+    try:
+        conn = _connect(db_path)
+    except sqlite3.Error:
+        return snapshot
+    try:
+        meta = get_meta(conn)
+        if meta.get("schema_version") != SCHEMA_VERSION or "fts5" not in meta:
+            return snapshot
+        stored = load_norms(conn)
+        snapshot["ready"] = True
+        snapshot["usable"] = any(bool(row["vigente"]) for row in stored.values())
+        snapshot["complete"] = (
+            meta.get("build_state") == "complete"
+            and set(stored) == set(CORPUS_BY_ID)
+            and all(stored[n.boe_id]["abbr"] == n.abbr for n in CORPUS)
+        )
+        partial_build = meta.get("build_state") != "complete"
+        since = _seconds_since(meta.get("last_build_attempt_at"))
+        if partial_build and since is not None and since < BUILD_RETRY_SECONDS:
+            snapshot["backoff"] = True
+            snapshot["retry_after"] = max(1, int(BUILD_RETRY_SECONDS - since))
+        return snapshot
+    except sqlite3.Error:
+        return snapshot
+    finally:
+        conn.close()
+
+
+def _backoff_error(snapshot: dict[str, Any]) -> BOEError:
+    minutes = max(1, snapshot.get("retry_after", 0) // 60)
+    return BOEError(
+        "the BOE index is unavailable after a failed build; "
+        f"try again in about {minutes} min (or call refresh_index())"
+    )
+
+
+def _corpus_complete(stored: dict[str, sqlite3.Row]) -> bool:
+    return set(stored) == set(CORPUS_BY_ID) and all(
+        stored[norm.boe_id]["abbr"] == norm.abbr for norm in CORPUS
+    )
+
+
+async def _full_build(
+    conn: sqlite3.Connection, client: httpx.AsyncClient, *, today: Optional[date] = None
+) -> dict[str, Any]:
+    """Cold start: one bundled request per norm, tolerant of single failures."""
+    use_fts5 = uses_fts5(conn)
+    sem = asyncio.Semaphore(METADATA_CONCURRENCY)
+    results = list(
+        await asyncio.gather(
+            *(fetch_norm_bundle(client, n, sem=sem, today=today) for n in CORPUS),
+            return_exceptions=True,
+        )
+    )
+    indexed = 0
+    failures: list[str] = []
+    for norm, item in zip(CORPUS, results):
+        if isinstance(item, Exception):
+            failures.append(f"{norm.abbr}: {item}")
+            continue
+        meta, blocks = item
+        replace_norm(conn, meta, blocks, use_fts5=use_fts5)
+        if meta.in_force:
+            indexed += 1
+    now = _now_iso()
+    set_meta(conn, "last_build_attempt_at", now)
+    set_meta(conn, "last_metadata_check_at", now)
+    if indexed == 0:
+        # Nothing could be indexed: leave a clean, empty schema (no law text)
+        # that records the failed attempt so the backoff prevents a storm.
+        reset_index(conn)
+        init_index(conn, use_fts5=use_fts5)
+        set_meta(conn, "build_state", "partial")
+        set_meta(conn, "last_build_attempt_at", now)
+        set_meta(conn, "last_metadata_check_at", now)
+        return {
+            "built": 0, "indexed": 0, "not_in_force": 0, "updated": 0,
+            "dropped": 0, "checked": len(CORPUS), "errors": failures,
+            "state": "partial",
+        }
+    set_meta(conn, "build_state", "complete" if not failures else "partial")
+    return {
+        "built": len(CORPUS) - len(failures),
+        "indexed": indexed,
+        "not_in_force": len(CORPUS) - len(failures) - indexed,
+        "updated": 0,
+        "dropped": 0,
+        "checked": len(CORPUS),
+        "errors": failures,
+        "state": "complete" if not failures else "partial",
+    }
+
+
+async def _reconcile_corpus(
+    conn: sqlite3.Connection, client: httpx.AsyncClient, *, today: Optional[date] = None
+) -> dict[str, Any]:
+    """Align the stored norms with CORPUS: drop removed, build missing."""
+    use_fts5 = uses_fts5(conn)
+    stored = load_norms(conn)
+    removed = [nid for nid in stored if nid not in CORPUS_BY_ID]
+    for norm_id in removed:
+        with conn:
+            _delete_norm_rows(conn, norm_id, use_fts5)
+            conn.execute("DELETE FROM norms WHERE id = ?", (norm_id,))
+    missing = [
+        norm
+        for norm in CORPUS
+        if norm.boe_id not in stored or stored[norm.boe_id]["abbr"] != norm.abbr
+    ]
+    summary: dict[str, Any] = {
+        "built": 0, "updated": 0, "dropped": 0, "checked": 0, "errors": [],
+    }
+    if not missing:
+        set_meta(conn, "build_state", "complete")
+        return summary
+    sem = asyncio.Semaphore(METADATA_CONCURRENCY)
+    results = list(
+        await asyncio.gather(
+            *(fetch_norm_bundle(client, n, sem=sem, today=today) for n in missing),
+            return_exceptions=True,
+        )
+    )
+    failures: list[str] = []
+    for norm, item in zip(missing, results):
+        if isinstance(item, Exception):
+            failures.append(f"{norm.abbr}: {item}")
+            continue
+        meta, blocks = item
+        replace_norm(conn, meta, blocks, use_fts5=use_fts5)
+        summary["built"] += 1
+    summary["errors"] = failures
+    stored = load_norms(conn)
+    set_meta(conn, "last_build_attempt_at", _now_iso())
+    set_meta(conn, "build_state", "complete" if _corpus_complete(stored) else "partial")
+    return summary
+
+
+def _try_flock(handle) -> bool:
+    if fcntl is None:
+        return True
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(handle) -> None:
+    if fcntl is not None:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+
+async def _wait_for_other_process(db_path: Path) -> dict[str, Any]:
+    """Another process holds the build lock: wait for it to finish."""
+    deadline = time.monotonic() + INDEX_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.25)
+        snapshot = index_snapshot(db_path)
+        if snapshot["complete"]:
+            return {
+                "built": 0, "updated": 0, "dropped": 0, "checked": 0,
+                "errors": [], "skipped": "other-process",
+            }
+        if snapshot["backoff"]:
+            if snapshot["usable"]:
+                return {
+                    "built": 0, "updated": 0, "dropped": 0, "checked": 0,
+                    "errors": [], "skipped": "other-process-partial",
+                }
+            raise _backoff_error(snapshot)
+    snapshot = index_snapshot(db_path)
+    if snapshot["usable"]:
+        return {
+            "built": 0, "updated": 0, "dropped": 0, "checked": 0,
+            "errors": [], "skipped": "other-process-timeout",
+        }
+    raise BOEError("the BOE index is being built right now; try again shortly")
+
+
 async def ensure_index(
-    db_path: Path, client: httpx.AsyncClient, *, today: Optional[date] = None
+    db_path: Path,
+    client: httpx.AsyncClient,
+    *,
+    today: Optional[date] = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Make sure the index exists and matches CORPUS.
 
-    Cold start (no valid DB) builds inline and removes the file if it fails,
-    so no partial database is ever left behind. A corrupt or stale DB file is
-    replaced from scratch. With a valid DB this only reconciles the corpus
-    list and never touches the network when the corpus is unchanged.
+    Cold start builds inline (one bundled request per norm, tolerant of single
+    failures). A failed attempt leaves only an empty schema plus a backoff
+    marker so an agent retry loop cannot storm the BOE. A corrupt or stale DB
+    file is replaced from scratch. With a valid DB this only reconciles the
+    corpus list and never touches the network when the corpus is unchanged.
     """
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    snapshot = index_snapshot(db_path)
+    if not force and snapshot["backoff"] and not snapshot["complete"]:
+        if snapshot["usable"]:
+            return {
+                "built": 0, "updated": 0, "dropped": 0, "checked": 0,
+                "errors": [], "skipped": "backoff",
+            }
+        raise _backoff_error(snapshot)
+
     fresh = not db_path.exists()
+    # Advisory lock on the DB file itself (no extra lock file on disk).
+    lock_handle = open(db_path, "a+")
+    locked = _try_flock(lock_handle)
     try:
-        conn = _connect(db_path)
-    except sqlite3.DatabaseError:
-        # Corrupt file: PRAGMAs fail before any schema check can run.
-        _remove_db_files(db_path)
-        fresh = True
-        conn = _connect(db_path)
-    try:
-        if not _safe_ready(conn):
-            if not fresh:
-                # Corrupt or stale schema: start from a clean file.
-                conn.close()
-                _remove_db_files(db_path)
-                fresh = True
-                conn = _connect(db_path)
-            reset_index(conn)
-            init_index(conn)
-            summary = await _full_build(conn, client, today=today)
-            # Seed the editable synonym lexicon next to the fresh database.
-            load_synonyms(db_path.parent)
-            return summary
-        return await _reconcile_corpus(conn, client, today=today)
-    except Exception:
+        if not locked:
+            return await _wait_for_other_process(db_path)
         try:
-            conn.close()
-        except sqlite3.Error:
-            pass
-        if fresh:
+            conn = _connect(db_path)
+        except sqlite3.DatabaseError:
+            # Corrupt file: PRAGMAs fail before any schema check can run.
             _remove_db_files(db_path)
-        raise
-    finally:
+            fresh = True
+            conn = _connect(db_path)
         try:
-            conn.close()
-        except sqlite3.Error:
-            pass
+            if not _safe_ready(conn):
+                if not fresh:
+                    conn.close()
+                    _remove_db_files(db_path)
+                    fresh = True
+                    conn = _connect(db_path)
+                reset_index(conn)
+                init_index(conn)
+                summary = await _full_build(conn, client, today=today)
+                if summary["indexed"] > 0:
+                    load_synonyms(db_path.parent)
+                if summary["indexed"] == 0:
+                    raise BOEError(
+                        "could not build the BOE index: "
+                        + (summary["errors"][0] if summary["errors"] else "no norms")
+                    )
+                return summary
+            return await _reconcile_corpus(conn, client, today=today)
+        except BOEError:
+            raise
+        except Exception:
+            if fresh:
+                _remove_db_files(db_path)
+            raise
+        finally:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    finally:
+        if locked:
+            _unlock(lock_handle)
+        lock_handle.close()
 
 
 async def refresh_index_data(
@@ -1143,6 +1359,12 @@ async def refresh_index_data(
                 if was_in_force:
                     summary["dropped"] += 1
         set_meta(conn, "last_metadata_check_at", _now_iso())
+        stored_after = load_norms(conn)
+        set_meta(
+            conn,
+            "build_state",
+            "complete" if _corpus_complete(stored_after) else "partial",
+        )
         return summary
     finally:
         conn.close()
