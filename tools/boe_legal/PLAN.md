@@ -98,6 +98,13 @@ of minors (DESIGN §1).
 - [x] Corpus file validation tests (27 unique entries, malformed/duplicate
       rejection).
 
+### Iteration 7 — On-demand fallback for unindexed BOE ids (done, v1.4.0)
+
+- [x] `boe_get_article` and `boe_get_toc` fetch unindexed BOE ids from `/id/{id}`, validate the in-force predicate and parse in memory.
+- [x] Bounded per-instance LRU cache (8 entries / 8 MiB estimated) with eviction; oversized entries are not cached; no disk writes.
+- [x] `boe_search` still searches the local index only; clear errors for fetch/parse/not-in-force failures.
+- [x] Offline fallback tests and documentation updates.
+
 ## 5. Out of scope
 
 - Historical versions and `as_of` queries.

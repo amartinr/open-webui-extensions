@@ -16,6 +16,9 @@ Version 1.3.1. Design: [DESIGN.md](./DESIGN.md). Implementation record:
   `estado_consolidacion=3 Finalizado`). No historical versions.
 - Answers from a local per-article SQLite index (FTS5, BM25 fallback); one call
   resolves one or more queries.
+- `boe_get_article` and `boe_get_toc` can also fetch an unindexed BOE id on
+  demand from the BOE open-data API, validated as consolidated and in force,
+  and cached in memory with LRU eviction (no disk writes).
 - No background activity; two files on disk (`boe_index.db`,
   `boe_synonyms.json`).
 
@@ -49,20 +52,32 @@ boe_search_norms(query)
 boe_refresh_index()
 ```
 
-- `boe_search` — up to `limit` articles with their text. `norms` restricts by
-  abbreviation (`["CC", "CP"]`), BOE id or name. `queries` resolves several
-  queries in one call with deduplicated hits. Strict all-terms matching is
-  followed by a relaxed OR search (non-stopword terms, Spanish stemmer, synonym
-  lexicon, coverage re-ranking) when strict results are insufficient.
+- `boe_search` — up to `limit` articles with their text, from the local index
+  only (never fetches unindexed norms). `norms` restricts by abbreviation
+  (`["CC", "CP"]`), BOE id or name. `queries` resolves several queries in one
+  call with deduplicated hits. Strict all-terms matching is followed by a
+  relaxed OR search (non-stopword terms, Spanish stemmer, synonym lexicon,
+  coverage re-ranking) when strict results are insufficient.
 - `boe_get_article` — one article by the identifier shown after `·` in
   `boe_search` (e.g. `460`, `artículo veintidós`), block id (`a12`) or provision
-  title.
+  title. An unindexed BOE id is fetched on demand.
 - `boe_get_toc` — chapter/title headings with article counts, without text; it
   does not list article titles (use `boe_search` to find an article identifier).
+  An unindexed BOE id is fetched on demand.
 - `boe_search_norms` — local catalogue search (abbreviation, name, title, rango);
   empty query lists all norms.
 - `boe_refresh_index` — metadata check; re-indexes changed norms and drops norms no
   longer in force.
+
+### Unindexed BOE ids
+
+`boe_get_article` and `boe_get_toc` accept a BOE id that is not in the local
+index. They request `/id/{id}` from the BOE open-data API, verify the in-force
+predicate, and return the same output format; nothing is written to
+`boe_index.db` and `boe_search` is not affected. Fetched norms are kept in a
+per-instance in-memory LRU cache (max 8 entries and 8 MiB estimated; entries
+over the byte budget are not cached). Fetch, parse, not-in-force and
+not-consolidated failures return plain `Error: …` text.
 
 ### Output
 
@@ -189,7 +204,10 @@ SQLite, search uses a pure-Python BM25 fallback.
 - Requires a pre-built index; a missing file returns a deployment error without
   network access.
 - Returns norm text only; no jurisprudence, EU law or interpretation.
-- Fixed corpus of 27 norms from `boe_corpus.json`; no catalogue crawl.
+- Fixed corpus of 27 norms from `boe_corpus.json` for `boe_search`; no
+  catalogue crawl.
+- Unindexed norms can be consulted only by BOE id (not by unknown abbreviation
+  or name) and require access to the BOE API at lookup time.
 
 ## License
 

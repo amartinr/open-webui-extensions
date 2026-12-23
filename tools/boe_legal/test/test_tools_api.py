@@ -81,7 +81,7 @@ def test_get_article_errors(tools):
     t, _ = tools
     bad = run(t.boe_get_article("NOPE", "1"))
     assert bad.startswith("Error: unknown norm 'NOPE'")
-    assert "indexed BOE ids" in bad and "display names" in bad
+    assert "display names" in bad and "boe_get_article" in bad
     assert "boe_search_norms" in bad
     missing = run(t.boe_get_article("CC", "999"))
     assert missing.startswith("Error: article '999' not found")
@@ -90,18 +90,72 @@ def test_get_article_errors(tools):
     assert "Valid abbreviations" not in missing
 
 
-def test_unknown_boe_id_gets_specific_error(tools):
-    t, _ = tools
-    for out in (
-        run(t.boe_get_article("BOE-A-2004-12676", "7")),
-        run(t.boe_get_toc("BOE-A-2004-12676")),
-        run(t.boe_search("edad", norms=["BOE-A-2004-12676"])),
-    ):
-        assert out.startswith(
-            "Error: BOE id 'BOE-A-2004-12676' is not in the indexed corpus."
-        )
-        assert "boe_search_norms" in out
-        assert "Valid abbreviations" not in out
+def test_unindexed_boe_id_fetches_article_and_toc_on_demand(tools):
+    t, fake = tools
+    unindexed = "BOE-A-2004-12676"
+    fake.requests.clear()
+    article = run(t.boe_get_article(unindexed, "1"))
+    assert "Norma BOE-A-2004-12676" in article
+    assert "La mayoria de edad" in article
+    assert len(fake.requests) == 1
+    toc = run(t.boe_get_toc(unindexed))
+    assert "**Norma BOE-A-2004-12676 (BOE-A-2004-12676)** — 2 preceptos" in toc
+    assert len(fake.requests) == 1  # served from the in-memory cache
+    # The on-demand fetch is memory-only: no DB row is added.
+    search_filter = run(t.boe_search("edad", norms=[unindexed]))
+    assert search_filter.startswith(
+        "Error: BOE id 'BOE-A-2004-12676' is not in the indexed corpus."
+    )
+    assert "boe_get_article" in search_filter and "boe_get_toc" in search_filter
+    assert "Valid abbreviations" not in search_filter
+    conn = boe_legal._connect(boe_legal._db_path())
+    try:
+        assert conn.execute("SELECT count(*) FROM norms").fetchone()[0] == 27
+    finally:
+        conn.close()
+
+
+def test_unindexed_boe_id_fetch_errors_are_clear(tools):
+    t, fake = tools
+    failing = "BOE-A-2004-12677"
+    fake.fail_status.add(failing)
+    out = run(t.boe_get_article(failing, "1"))
+    assert out.startswith(f"Error: could not fetch BOE id '{failing}'")
+    assert "503" in out
+    revoked = "BOE-A-2004-12678"
+    fake.not_in_force.add(revoked)
+    out = run(t.boe_get_toc(revoked))
+    assert out.startswith(f"Error: BOE id '{revoked}' is not consolidated and in force")
+    assert "vigencia_agotada=S" in out
+
+
+def test_remote_cache_is_lru_and_bounded(tools, monkeypatch):
+    t, fake = tools
+    monkeypatch.setattr(boe_legal, "REMOTE_CACHE_MAX_ENTRIES", 2)
+    fake.requests.clear()
+    ids = ["BOE-A-2004-12681", "BOE-A-2004-12682", "BOE-A-2004-12683"]
+    run(t.boe_get_article(ids[0], "1"))
+    run(t.boe_get_article(ids[0], "1"))
+    run(t.boe_get_article(ids[1], "1"))
+    assert len(fake.requests) == 2  # second call for ids[0] hit the cache
+    run(t.boe_get_article(ids[0], "1"))  # touch ids[0], ids[1] is now LRU
+    run(t.boe_get_article(ids[2], "1"))  # evicts ids[1]
+    assert len(fake.requests) == 3
+    run(t.boe_get_article(ids[2], "1"))
+    assert len(fake.requests) == 3
+    run(t.boe_get_article(ids[1], "1"))  # miss again
+    assert len(fake.requests) == 4
+    assert len(t._remote_cache) == 2
+
+
+def test_remote_cache_skips_entries_over_byte_budget(tools, monkeypatch):
+    t, fake = tools
+    monkeypatch.setattr(boe_legal, "REMOTE_CACHE_MAX_BYTES", 1)
+    fake.requests.clear()
+    run(t.boe_get_article("BOE-A-2004-12684", "1"))
+    run(t.boe_get_article("BOE-A-2004-12684", "1"))
+    assert len(fake.requests) == 2
+    assert t._remote_cache_bytes == 0
 
 
 def test_get_toc_lists_headings_with_counts(tools):

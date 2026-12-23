@@ -22,6 +22,7 @@ import sqlite3
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
 from contextlib import closing
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -52,6 +53,10 @@ METADATA_CONCURRENCY = 4
 
 INDEX_FILENAME = "boe_index.db"
 SCHEMA_VERSION = "2"
+
+# Memory-only cache for norms fetched on demand from the BOE API.
+REMOTE_CACHE_MAX_ENTRIES = 8
+REMOTE_CACHE_MAX_BYTES = 8 * 1024 * 1024
 
 
 # ──────────────────────────────────────────────
@@ -105,6 +110,9 @@ class Tools:
         # result instead of doing a second metadata pass.
         self._last_refresh_at: Optional[float] = None
         self._last_refresh_line: Optional[str] = None
+        # Bounded per-instance LRU cache of norms fetched on demand.
+        self._remote_cache = OrderedDict()
+        self._remote_cache_bytes = 0
 
     # ── index lifecycle ────────────────────────────────────────────────
 
@@ -147,6 +155,92 @@ class Tools:
         return resolve_max_chars(
             max_chars, _user_valve(__user__, "max_chars"), self.valves.max_chars
         )
+
+    def _remote_cache_get(self, boe_id: str):
+        """Return a cached remote norm and mark it as most recently used."""
+        entry = self._remote_cache.pop(boe_id, None)
+        if entry is None:
+            return None
+        self._remote_cache[boe_id] = entry
+        return entry[0], entry[1]
+
+    def _remote_cache_put(self, boe_id: str, meta, blocks) -> None:
+        old = self._remote_cache.pop(boe_id, None)
+        if old is not None:
+            self._remote_cache_bytes -= old[2]
+        size = _estimate_remote_norm_bytes(meta, blocks)
+        if size > REMOTE_CACHE_MAX_BYTES:
+            return
+        while self._remote_cache and (
+            self._remote_cache_bytes + size > REMOTE_CACHE_MAX_BYTES
+            or len(self._remote_cache) >= REMOTE_CACHE_MAX_ENTRIES
+        ):
+            _, evicted = self._remote_cache.popitem(last=False)
+            self._remote_cache_bytes -= evicted[2]
+        self._remote_cache[boe_id] = (meta, blocks, size)
+        self._remote_cache_bytes += size
+
+    async def _fetch_remote_norm(self, boe_id: str):
+        """Fetch and cache one in-force norm by BOE id (memory only)."""
+        cached = self._remote_cache_get(boe_id)
+        if cached is not None:
+            return cached
+        try:
+            async with _http_client(self.valves.timeout_ms) as client:
+                meta, blocks = await fetch_norm_bundle(
+                    client, boe_id, "", sem=asyncio.Semaphore(1)
+                )
+        except BOEError as exc:
+            raise BOEError(f"could not fetch BOE id '{boe_id}': {exc}") from exc
+        if not meta.in_force:
+            details = (
+                f"estado_consolidacion={meta.estado_consolidacion or 'desconocido'}, "
+                f"vigencia_agotada={meta.vigencia_agotada or 'desconocido'}, "
+                f"estatus_derogacion={meta.estatus_derogacion or 'desconocido'}, "
+                f"estatus_anulacion={meta.estatus_anulacion or 'desconocido'}"
+            )
+            raise BOEError(
+                f"BOE id '{boe_id}' is not consolidated and in force ({details})"
+            )
+        meta = meta._replace(
+            abbr=meta.abbr or meta.boe_id,
+            name=meta.name or meta.title or meta.boe_id,
+        )
+        self._remote_cache_put(boe_id, meta, blocks)
+        return meta, blocks
+
+    async def _remote_article(
+        self, boe_id: str, article: str, budget: int
+    ) -> str:
+        meta, blocks = await self._fetch_remote_norm(boe_id)
+        info = norm_info_from_meta(meta)
+        block = find_article_in_blocks(blocks, article)
+        if block is None:
+            samples = [
+                b.title for b in blocks if b.tipo == "precepto" and b.title
+            ][:3]
+            return unknown_article_error_message(
+                info.name, info.abbr, samples, article
+            )
+        out = format_article_block(
+            info,
+            block.title,
+            block.hierarchy,
+            block.text,
+            derogado=bool(block.derogado),
+            upcoming=block.upcoming,
+        )
+        return fit_output(out, budget)
+
+    async def _remote_toc(self, boe_id: str, budget: int) -> str:
+        meta, blocks = await self._fetch_remote_norm(boe_id)
+        info = norm_info_from_meta(meta)
+        total, lines = build_toc_lines_from_blocks(blocks)
+        header = (
+            f"**{info.name} ({info.abbr})** — {total} preceptos · vigente"
+            f" · act. {info.updated or 'desconocida'}"
+        )
+        return fit_output(header + "\n\n" + "\n".join(lines), budget)
 
     async def boe_refresh_index(
         self, __event_emitter__: Any = None, __user__: Any = None, __id__: Any = None
@@ -214,7 +308,7 @@ class Tools:
     ) -> str:
         """Search Spanish legislation in force and return the matching articles with their text.
 
-        Each hit header shows the norm and the article identifier after "·"; that identifier is valid for boe_get_article.
+        Each hit header shows the norm and the article identifier after "·"; that identifier is valid for boe_get_article. Searches the local index only; unindexed BOE ids are not fetched.
 
         :param query: A legal question or keywords, in Spanish.
         :param queries: Several queries to resolve in one call; hits are deduplicated.
@@ -277,9 +371,9 @@ class Tools:
     ) -> str:
         """Return the full text of one article of a norm in force.
 
-        Use the article identifier shown after "·" in boe_search headers.
+        Use the article identifier shown after "·" in boe_search headers. A BOE id not present in the local index is fetched on demand from the BOE API.
 
-        :param norm: Norm abbreviation (e.g. "CC"), indexed BOE id (e.g. "BOE-A-YYYY-NNNNN") or display name.
+        :param norm: Norm abbreviation (e.g. "CC"), BOE id (e.g. "BOE-A-YYYY-NNNNN", fetched on demand if unindexed) or display name.
         :param article: Article identifier as shown after "·" in boe_search (e.g. "460", "artículo veintidós"), block id ("a12") or provision title.
         :param max_chars: Maximum characters in the result (capped at 32768).
         """
@@ -291,31 +385,42 @@ class Tools:
             )
             db_path = await self._require_index(__id__)
             conn = _connect(db_path)
+            remote_id: Optional[str] = None
             try:
                 row = resolve_norm(conn, norm)
                 if row is None:
-                    return unknown_norm_error(conn, norm)
-                if not row["vigente"]:
+                    if _BOE_ID_RE.match(str(norm).strip()):
+                        remote_id = str(norm).strip().upper()
+                    else:
+                        return unknown_norm_error(conn, norm)
+                elif not row["vigente"]:
                     return (
                         f"Error: {row['name']} ({row['abbr']}) is no longer in force."
                     )
-                block = find_article(conn, row["id"], article)
-                if block is None:
-                    return unknown_article_error(conn, row, article)
-                out = format_article_block(
-                    norm_info_from_row(row),
-                    block["title"],
-                    block["hierarchy"],
-                    block["text"],
-                    derogado=bool(block["derogado"]),
-                    upcoming=block["upcoming"],
-                )
+                else:
+                    block = find_article(conn, row["id"], article)
+                    if block is None:
+                        return unknown_article_error(conn, row, article)
+                    out = format_article_block(
+                        norm_info_from_row(row),
+                        block.title,
+                        block.hierarchy,
+                        block.text,
+                        derogado=bool(block.derogado),
+                        upcoming=block.upcoming,
+                    )
             finally:
                 conn.close()
+            if remote_id is not None:
+                out = await self._remote_article(remote_id, article, budget)
+                if out.startswith("Error: "):
+                    return out
+            else:
+                out = fit_output(out, budget)
             await self._emit_status(
                 __event_emitter__, "Lookup complete", verbose=verbose, done=True
             )
-            return fit_output(out, budget)
+            return out
         except Exception as exc:
             if isinstance(exc, BOEError):
                 logger.warning("boe_legal boe_get_article failed: %s", exc)
@@ -336,27 +441,34 @@ class Tools:
     ) -> str:
         """Return the table of contents of a norm in force: headings with their article counts.
 
-        It lists chapter/title headings only and does not show individual article titles; use boe_search to find an article identifier.
+        It lists chapter/title headings only and does not show individual article titles; use boe_search to find an article identifier. A BOE id not present in the local index is fetched on demand from the BOE API.
 
-        :param norm: Norm abbreviation (e.g. "CC"), indexed BOE id (e.g. "BOE-A-YYYY-NNNNN") or display name.
+        :param norm: Norm abbreviation (e.g. "CC"), BOE id (e.g. "BOE-A-YYYY-NNNNN", fetched on demand if unindexed) or display name.
         :param max_chars: Maximum characters in the result (capped at 32768).
         """
         try:
             budget = self._budget(max_chars, __user__)
             db_path = await self._require_index(__id__)
             conn = _connect(db_path)
+            remote_id: Optional[str] = None
             try:
                 row = resolve_norm(conn, norm)
                 if row is None:
-                    return unknown_norm_error(conn, norm)
-                if not row["vigente"]:
+                    if _BOE_ID_RE.match(str(norm).strip()):
+                        remote_id = str(norm).strip().upper()
+                    else:
+                        return unknown_norm_error(conn, norm)
+                elif not row["vigente"]:
                     return (
                         f"Error: {row['name']} ({row['abbr']}) is no longer in force."
                     )
-                total, lines = build_toc_lines(conn, row["id"])
-                info = norm_info_from_row(row)
+                else:
+                    total, lines = build_toc_lines(conn, row["id"])
+                    info = norm_info_from_row(row)
             finally:
                 conn.close()
+            if remote_id is not None:
+                return await self._remote_toc(remote_id, budget)
             header = (
                 f"**{info.name} ({info.abbr})** — {total} preceptos · vigente"
                 f" · act. {info.updated or 'desconocida'}"
@@ -1553,6 +1665,31 @@ def norm_info_from_row(row: sqlite3.Row) -> NormInfo:
     )
 
 
+def norm_info_from_meta(meta: NormMeta) -> NormInfo:
+    """Display data for a norm fetched on demand from the BOE API."""
+    return NormInfo(
+        abbr=meta.abbr or meta.boe_id,
+        boe_id=meta.boe_id,
+        name=meta.name or meta.title or meta.boe_id,
+        updated=meta.updated_iso,
+        url_html=meta.url_html,
+    )
+
+
+def _estimate_remote_norm_bytes(meta: NormMeta, blocks: list[Block]) -> int:
+    """Conservative retained-size estimate for the memory-only remote cache."""
+    total = 96
+    for value in meta:
+        if isinstance(value, str):
+            total += len(value) + 49
+    for block in blocks:
+        total += 96
+        for value in block:
+            if isinstance(value, str):
+                total += len(value) + 49
+    return total
+
+
 def clip_article_text(text: str, limit: int = ARTICLE_MAX_CHARS) -> str:
     """Clip one article to ``limit`` characters with a truthful Size marker."""
     if limit <= 0 or len(text) <= limit:
@@ -1700,23 +1837,69 @@ def unknown_norm_error(conn: sqlite3.Connection, key: str) -> str:
     if _BOE_ID_RE.match(raw):
         return (
             f"Error: BOE id '{raw}' is not in the indexed corpus. "
-            "Use boe_search_norms to list the indexed BOE ids, or pass an "
-            'abbreviation (e.g. "CC").'
+            "boe_search only searches indexed norms; use boe_get_article or "
+            "boe_get_toc to fetch it on demand, or boe_search_norms to list "
+            "the indexed BOE ids."
         )
     return (
         f"Error: unknown norm '{raw}'. "
         f"Valid abbreviations: {valid_abbreviations(conn)}; "
-        "indexed BOE ids (format BOE-A-YYYY-NNNNN) and display names are also "
-        "accepted. Use boe_search_norms to list them."
+        "BOE ids (format BOE-A-YYYY-NNNNN) are fetched on demand by "
+        "boe_get_article and boe_get_toc; display names of indexed norms are "
+        "also accepted. Use boe_search_norms to list them."
     )
 
 
 _ARTICLE_RE = re.compile(r"^(?:art(?:iculo|\.)?\s*)?(\d+)(?:\s*(bis|ter|quater))?$")
 
 
+def find_article_in_blocks(
+    blocks: list[Block], article: str
+) -> Optional[Block]:
+    """Resolve an article number, block id or title within parsed blocks."""
+    key = (article or "").strip()
+    if not key:
+        return None
+    for block in blocks:
+        if block.block_id == key:
+            return block
+
+    lowered = strip_accents(key.lower()).strip().rstrip(".")
+    match = _ARTICLE_RE.match(lowered)
+    if match:
+        number, suffix = match.group(1), match.group(2)
+        suffix_re = rf"(?:\s*{suffix})?" if suffix else ""
+        pattern = re.compile(rf"^art(?:iculo|\.)?\s*{number}{suffix_re}\b")
+        for block in blocks:
+            if block.tipo != "precepto":
+                continue
+            title = strip_accents((block.title or "").lower()).strip()
+            if pattern.match(title):
+                return block
+        return None
+    for block in blocks:
+        title = strip_accents((block.title or "").lower()).strip().rstrip(".")
+        if title and title == lowered:
+            return block
+    return None
+
+
+def _row_to_block(row: sqlite3.Row) -> Block:
+    return Block(
+        block_id=row["block_id"],
+        tipo=row["tipo"],
+        title=row["title"],
+        hierarchy=row["hierarchy"],
+        text=row["text"],
+        derogado=row["derogado"],
+        fecha_vigencia=row["fecha_vigencia"],
+        upcoming=row["upcoming"],
+    )
+
+
 def find_article(
     conn: sqlite3.Connection, norm_id: str, article: str
-) -> Optional[sqlite3.Row]:
+) -> Optional[Block]:
     """Resolve an article number, block id or title within one norm."""
     key = (article or "").strip()
     if not key:
@@ -1725,29 +1908,24 @@ def find_article(
         "SELECT * FROM blocks WHERE norm_id = ? AND block_id = ?", (norm_id, key)
     ).fetchone()
     if row is not None:
-        return row
-
-    lowered = strip_accents(key.lower()).strip().rstrip(".")
-    match = _ARTICLE_RE.match(lowered)
+        return _row_to_block(row)
     rows = conn.execute(
         "SELECT * FROM blocks WHERE norm_id = ? ORDER BY ord", (norm_id,)
     ).fetchall()
-    if match:
-        number, suffix = match.group(1), match.group(2)
-        suffix_re = rf"(?:\s*{suffix})?" if suffix else ""
-        pattern = re.compile(rf"^art(?:iculo|\.)?\s*{number}{suffix_re}\b")
-        for row in rows:
-            if row["tipo"] != "precepto":
-                continue
-            title = strip_accents((row["title"] or "").lower()).strip()
-            if pattern.match(title):
-                return row
-        return None
-    for row in rows:
-        title = strip_accents((row["title"] or "").lower()).strip().rstrip(".")
-        if title and title == lowered:
-            return row
-    return None
+    return find_article_in_blocks([_row_to_block(row) for row in rows], article)
+
+
+def unknown_article_error_message(
+    name: str, abbr: str, samples: list[str], article: str
+) -> str:
+    sample_text = ", ".join(f'"{sample}"' for sample in samples if sample)
+    hint = f" Examples: {sample_text}." if sample_text else ""
+    return (
+        f"Error: article '{article}' not found in {name or abbr} ({abbr}). "
+        f"Use the identifier shown after \"·\" in boe_search or a block id."
+        f"{hint} boe_get_toc does not list article titles."
+    )
+
 
 def unknown_article_error(
     conn: sqlite3.Connection, row: sqlite3.Row, article: str
@@ -1757,30 +1935,21 @@ def unknown_article_error(
         "AND title IS NOT NULL AND title != '' ORDER BY ord LIMIT 3",
         (row["id"],),
     ).fetchall()
-    sample_text = ", ".join(f'"{sample["title"]}"' for sample in samples)
-    hint = f" Examples: {sample_text}." if sample_text else ""
-    return (
-        f"Error: article '{article}' not found in {row['name']} ({row['abbr']}). "
-        f"Use the identifier shown after \"·\" in boe_search or a block id."
-        f"{hint} boe_get_toc does not list article titles."
+    return unknown_article_error_message(
+        row["name"], row["abbr"], [sample["title"] for sample in samples], article
     )
 
 
-def build_toc_lines(
-    conn: sqlite3.Connection, norm_id: str
+def _toc_lines_from_rows(
+    rows: list[tuple[str, str, str]]
 ) -> tuple[int, list[str]]:
-    """Compact table of contents: headings with their precepto counts."""
-    rows = conn.execute(
-        "SELECT tipo, title, hierarchy FROM blocks WHERE norm_id = ? ORDER BY ord",
-        (norm_id,),
-    ).fetchall()
-    total_preceptos = sum(1 for row in rows if row["tipo"] == "precepto")
+    total_preceptos = sum(1 for tipo, _title, _hierarchy in rows if tipo == "precepto")
     groups: list[list[Any]] = []
-    for row in rows:
-        if row["tipo"] in ("encabezado", "cabecera"):
-            label = row["hierarchy"] or row["title"] or ""
+    for tipo, title, hierarchy in rows:
+        if tipo in ("encabezado", "cabecera"):
+            label = hierarchy or title or ""
             groups.append([label, 0])
-        elif row["tipo"] == "precepto":
+        elif tipo == "precepto":
             if not groups:
                 groups.append(["", 0])
             groups[-1][1] += 1
@@ -1790,6 +1959,29 @@ def build_toc_lines(
         if count > 0
     ]
     return total_preceptos, lines
+
+
+def build_toc_lines(
+    conn: sqlite3.Connection, norm_id: str
+) -> tuple[int, list[str]]:
+    """Compact table of contents: headings with their precepto counts."""
+    rows = [
+        (row["tipo"] or "", row["title"] or "", row["hierarchy"] or "")
+        for row in conn.execute(
+            "SELECT tipo, title, hierarchy FROM blocks WHERE norm_id = ? ORDER BY ord",
+            (norm_id,),
+        )
+    ]
+    return _toc_lines_from_rows(rows)
+
+
+def build_toc_lines_from_blocks(
+    blocks: list[Block],
+) -> tuple[int, list[str]]:
+    """Compact table of contents for blocks fetched on demand."""
+    return _toc_lines_from_rows(
+        [(b.tipo or "", b.title or "", b.hierarchy or "") for b in blocks]
+    )
 
 
 def search_norms_rows(conn: sqlite3.Connection, query: str) -> list[sqlite3.Row]:
