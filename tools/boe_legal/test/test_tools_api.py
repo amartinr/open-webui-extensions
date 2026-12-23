@@ -62,6 +62,8 @@ def test_search_accepts_norm_aliases(tools):
     assert "Código Civil (CC)" in out
     out = run(t.boe_search("edad", norms=["Código Civil"]))
     assert "Código Civil (CC)" in out
+    out = run(t.boe_search("edad", norms=["BOE-A-1889-4763"]))
+    assert "Código Civil (CC)" in out
 
 
 def test_get_article_by_number_block_id_and_title(tools):
@@ -69,6 +71,7 @@ def test_get_article_by_number_block_id_and_title(tools):
     by_number = run(t.boe_get_article("CC", "1"))
     by_block = run(t.boe_get_article("cc", "a1"))
     assert by_number == by_block
+    assert run(t.boe_get_article("BOE-A-1889-4763", "1")) == by_number
     assert "La mayoria de edad" in by_number
     by_title = run(t.boe_get_article("CC", "Articulo 2"))
     assert "El arrendamiento urbano" in by_title
@@ -76,10 +79,27 @@ def test_get_article_by_number_block_id_and_title(tools):
 
 def test_get_article_errors(tools):
     t, _ = tools
-    assert run(t.boe_get_article("NOPE", "1")).startswith("Error: unknown norm 'NOPE'")
+    bad = run(t.boe_get_article("NOPE", "1"))
+    assert bad.startswith("Error: unknown norm 'NOPE'")
+    assert "indexed BOE ids" in bad and "display names" in bad
+    assert "boe_search_norms" in bad
     missing = run(t.boe_get_article("CC", "999"))
     assert missing.startswith("Error: article '999' not found")
     assert "Valid abbreviations" not in missing
+
+
+def test_unknown_boe_id_gets_specific_error(tools):
+    t, _ = tools
+    for out in (
+        run(t.boe_get_article("BOE-A-2004-12676", "7")),
+        run(t.boe_get_toc("BOE-A-2004-12676")),
+        run(t.boe_search("edad", norms=["BOE-A-2004-12676"])),
+    ):
+        assert out.startswith(
+            "Error: BOE id 'BOE-A-2004-12676' is not in the indexed corpus."
+        )
+        assert "boe_search_norms" in out
+        assert "Valid abbreviations" not in out
 
 
 def test_get_toc_lists_headings_with_counts(tools):

@@ -320,7 +320,9 @@ index size ≈ 1.7 MB per norm, ≈ 17 MB for the 25-norm database.
 
 - All failures are returned as plain-text `Error: …` results. No
   `chat:message:error` events.
-- Unknown norm abbreviation: message listing valid abbreviations.
+- Unknown norm: message listing valid abbreviations and accepted identifier
+  forms; a well-formed but unindexed BOE id gets a specific message pointing
+  to `boe_search_norms`.
 - Unknown article: message naming the norm and the article.
 - Norm removed from the index (no longer in force): `Error: <norm> is no longer
   in force`.

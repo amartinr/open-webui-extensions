@@ -221,7 +221,7 @@ class Tools:
 
         :param query: A legal question or keywords, in Spanish.
         :param queries: Several queries to resolve in one call; hits are deduplicated.
-        :param norms: Optional norm abbreviations to restrict the search (e.g. ["CC", "CP"]).
+        :param norms: Optional norm identifiers to restrict the search: abbreviations (e.g. ["CC", "CP"]), indexed BOE ids or display names.
         :param limit: Maximum articles returned per query (1-10, default 3).
         :param max_chars: Maximum characters in the result (capped at 32768).
         """
@@ -280,7 +280,7 @@ class Tools:
     ) -> str:
         """Return the full text of one article of a norm in force.
 
-        :param norm: Norm abbreviation (e.g. "CE", "CC", "CP") or BOE id.
+        :param norm: Norm abbreviation (e.g. "CC"), indexed BOE id (e.g. "BOE-A-YYYY-NNNNN") or display name.
         :param article: Article number ("12"), block id ("a12") or provision title.
         :param max_chars: Maximum characters in the result (capped at 32768).
         """
@@ -295,10 +295,7 @@ class Tools:
             try:
                 row = resolve_norm(conn, norm)
                 if row is None:
-                    return (
-                        f"Error: unknown norm '{norm}'. "
-                        f"Valid abbreviations: {valid_abbreviations(conn)}."
-                    )
+                    return unknown_norm_error(conn, norm)
                 if not row["vigente"]:
                     return (
                         f"Error: {row['name']} ({row['abbr']}) is no longer in force."
@@ -343,7 +340,7 @@ class Tools:
     ) -> str:
         """Return the table of contents of a norm in force: headings with their article counts.
 
-        :param norm: Norm abbreviation (e.g. "CC") or BOE id.
+        :param norm: Norm abbreviation (e.g. "CC"), indexed BOE id (e.g. "BOE-A-YYYY-NNNNN") or display name.
         :param max_chars: Maximum characters in the result (capped at 32768).
         """
         try:
@@ -353,10 +350,7 @@ class Tools:
             try:
                 row = resolve_norm(conn, norm)
                 if row is None:
-                    return (
-                        f"Error: unknown norm '{norm}'. "
-                        f"Valid abbreviations: {valid_abbreviations(conn)}."
-                    )
+                    return unknown_norm_error(conn, norm)
                 if not row["vigente"]:
                     return (
                         f"Error: {row['name']} ({row['abbr']}) is no longer in force."
@@ -385,6 +379,8 @@ class Tools:
         __id__: Any = None,
     ) -> str:
         """List the norms in the index, or find which ones deal with a topic.
+
+        Returns the name, abbreviation and BOE id accepted by the other methods.
 
         :param query: Topic or keywords (e.g. "despido", "consumo"); empty lists all norms.
         """
@@ -1698,6 +1694,25 @@ def valid_abbreviations(conn: sqlite3.Connection) -> str:
     return ", ".join(row["abbr"] for row in rows)
 
 
+_BOE_ID_RE = re.compile(r"^BOE-[A-Z]-\d{4}-\d+$", re.IGNORECASE)
+
+
+def unknown_norm_error(conn: sqlite3.Connection, key: str) -> str:
+    raw = str(key).strip()
+    if _BOE_ID_RE.match(raw):
+        return (
+            f"Error: BOE id '{raw}' is not in the indexed corpus. "
+            "Use boe_search_norms to list the indexed BOE ids, or pass an "
+            'abbreviation (e.g. "CC").'
+        )
+    return (
+        f"Error: unknown norm '{raw}'. "
+        f"Valid abbreviations: {valid_abbreviations(conn)}; "
+        "indexed BOE ids (format BOE-A-YYYY-NNNNN) and display names are also "
+        "accepted. Use boe_search_norms to list them."
+    )
+
+
 _ARTICLE_RE = re.compile(r"^(?:art(?:iculo|\.)?\s*)?(\d+)(?:\s*(bis|ter|quater))?$")
 
 
@@ -1851,10 +1866,7 @@ def _resolve_norms_filter(
     for item in norms:
         row = resolve_norm(conn, str(item))
         if row is None:
-            return None, (
-                f"Error: unknown norm '{item}'. "
-                f"Valid abbreviations: {valid_abbreviations(conn)}."
-            )
+            return None, unknown_norm_error(conn, str(item))
         if row["id"] not in ids:
             ids.append(row["id"])
     return (ids or None), None
