@@ -50,11 +50,6 @@ MAX_QUERIES = 8
 # Bounded concurrency for the BOE metadata checks (etiquette, DESIGN §2.3).
 METADATA_CONCURRENCY = 4
 
-USER_AGENT = (
-    "open-webui-boe-legal/1.1.1 "
-    "(+https://github.com/amartinr/open-webui-extensions)"
-)
-
 INDEX_FILENAME = "boe_index.db"
 SCHEMA_VERSION = "2"
 
@@ -866,7 +861,7 @@ def load_norms(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
 def _http_client(timeout_ms: int) -> httpx.AsyncClient:
     """One short-lived XML client (closed by ``async with`` at the call site)."""
     return httpx.AsyncClient(
-        headers={"Accept": "application/xml", "User-Agent": USER_AGENT},
+        headers={"Accept": "application/xml"},
         timeout=httpx.Timeout(timeout_ms / 1000.0),
         follow_redirects=True,
     )

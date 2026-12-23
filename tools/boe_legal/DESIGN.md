@@ -64,8 +64,8 @@ It is not used:
 
 - The query path uses the local index only.
 - Metadata checks use bounded concurrency (4).
-- Refresh is single-flight per process; no automatic retries; identifying
-  `User-Agent`.
+- Refresh is single-flight per process; no automatic retries; no custom
+  `User-Agent` (httpx's default Python/httpx user agent is sent).
 - Tests do not use the network except an env-gated live suite (3 requests).
 
 ## 3. Corpus
