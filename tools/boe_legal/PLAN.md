@@ -11,7 +11,7 @@ Status: delivered (v1.0.0). Design: [DESIGN.md](./DESIGN.md). Usage:
 | Commit format | Conventional Commits, scope `boe_legal` |
 | Language | English for code, comments, tests and documentation |
 | Module | `boe_legal.py` (self-contained; pasted into Open WebUI Tools) |
-| Deployment helper | `build_index.py` (builds the SQLite index) |
+| Deployment inputs | `build_index.py`, `boe_corpus.json`, `boe_synonyms.json` |
 | Versioning | `version:` in the module frontmatter, bumped per iteration |
 | Dependencies | stdlib + `httpx`; `pydantic` bundled with Open WebUI |
 | Open WebUI contract | Frontmatter docstring; reST `:param name:` one per parameter, single line; `__event_emitter__`/`__user__`/`__id__` not documented |
@@ -87,6 +87,15 @@ of minors (DESIGN §1).
       a deployment error); `build_index.py` builds it (25 bundled requests);
       `--refresh` for incremental cron updates; local synonym edits preserved.
 - [x] DESIGN/README/ISSUES rewritten to match the deployment model.
+
+### Iteration 6 — Corpus as deployment data (done)
+
+- [x] Corpus moved out of the runtime module to `boe_corpus.json`, loaded by
+      `build_index.py`; `norms` stores `abbr`/`name`/`title` (schema version 2).
+- [x] Runtime resolves norms (`norma`, `normas`, error listings) and refreshes
+      from the database; no BOE identifiers remain in `boe_legal.py`.
+- [x] Corpus file validation tests (25 unique entries, malformed/duplicate
+      rejection).
 
 ## 5. Out of scope
 

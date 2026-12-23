@@ -31,9 +31,12 @@ Version 1.0.0. Design: [DESIGN.md](./DESIGN.md). Implementation record:
 | Labour / social security | Estatuto de los Trabajadores; LGSS; Ley 31/1995 (LPRL); Ley 20/2007 (LETA) |
 | Digital | Ley 34/2002 (LSSI) |
 
-Excluded: foral civil law, procedural law (LEC, LECrim, LOPJ, LJCA, LRJS,
-mediation, LOTC), Código Penal Militar, criminal liability of minors.
-Abbreviations and BOE identifiers: [DESIGN.md](./DESIGN.md) §3.
+The corpus is defined in `boe_corpus.json` (deployment input for
+`build_index.py`: abbreviation, BOE id and short display name per norm); the
+index stores it and the runtime tool has no hardcoded list. Excluded: foral
+civil law, procedural law (LEC, LECrim, LOPJ, LJCA, LRJS, mediation, LOTC),
+Código Penal Militar, criminal liability of minors. Identifiers:
+[DESIGN.md](./DESIGN.md) §3.
 
 ## Methods
 
@@ -88,11 +91,13 @@ Build the index once at deployment time:
 python build_index.py --dest /app/backend/data/cache/tools/<tool_id>
 ```
 
-`build_index.py` writes `boe_index.db`, seeds `boe_synonyms.json` if absent
-(local edits are preserved), and prints `built 25 norms (25 in force)`. Build
-takes ~4 s and performs 25 requests (one per norm). Re-running it rebuilds the
-database from scratch; run it again after editing `CORPUS` in the code or to
-replace a damaged file.
+`build_index.py` reads the norm list from `boe_corpus.json` (next to the
+script), writes `boe_index.db`, seeds `boe_synonyms.json` if absent (local
+edits are preserved), and prints `built 25 norms (25 in force)`. Build takes
+~4 s and performs 25 requests (one per norm). Re-running it rebuilds the
+database from scratch; run it again after editing `boe_corpus.json` or to
+replace a damaged file. A database built with a different schema version must
+also be rebuilt.
 
 If the build host has no access to the BOE, build elsewhere and copy
 `boe_index.db` and `boe_synonyms.json` into
@@ -154,6 +159,8 @@ SQLite, search uses a pure-Python BM25 fallback.
 - AEBOE open data, consolidated legislation API:
   `https://www.boe.es/datosabiertos/api/legislacion-consolidada`, XML only
   (`Accept: application/xml`), subject to the AEBOE reuse conditions.
+- Corpus: `boe_corpus.json` next to `build_index.py` (build-time input; the
+  runtime tool reads norms from the database).
 - Index: `<DATA_DIR>/cache/tools/<tool_id>/boe_index.db`.
 - Synonym lexicon: `<DATA_DIR>/cache/tools/<tool_id>/boe_synonyms.json`
   (`{"version": 1, "synonyms": {"alquiler": ["arrendamiento"]}}`), read on
@@ -166,7 +173,7 @@ SQLite, search uses a pure-Python BM25 fallback.
 - Requires a pre-built index; a missing file returns a deployment error without
   network access.
 - Returns norm text only; no jurisprudence, EU law or interpretation.
-- Fixed corpus of 25 norms defined in code; no catalogue crawl.
+- Fixed corpus of 25 norms from `boe_corpus.json`; no catalogue crawl.
 
 ## License
 

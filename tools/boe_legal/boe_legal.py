@@ -56,49 +56,7 @@ USER_AGENT = (
 )
 
 INDEX_FILENAME = "boe_index.db"
-SCHEMA_VERSION = "1"
-
-
-class Norm(NamedTuple):
-    """A norm of the corpus: abbreviation, BOE id and short display name."""
-
-    abbr: str
-    boe_id: str
-    name: str
-
-
-# The 25 norms of the corpus (DESIGN §3) — all verified live as in force and
-# consolidated (vigencia_agotada=N, derogacion=N, anulacion=N, estado=3).
-CORPUS: tuple[Norm, ...] = (
-    Norm("CE", "BOE-A-1978-31229", "Constitución Española"),
-    Norm("LO3/2007", "BOE-A-2007-6115", "LO 3/2007, igualdad"),
-    Norm("LO1/2004", "BOE-A-2004-21760", "LO 1/2004, violencia de género"),
-    Norm("L15/2022", "BOE-A-2022-11589", "Ley 15/2022, igualdad de trato"),
-    Norm("LOPDGDD", "BOE-A-2018-16673", "LO 3/2018, protección de datos"),
-    Norm("LO4/2000", "BOE-A-2000-544", "LO 4/2000, extranjería"),
-    Norm("CC", "BOE-A-1889-4763", "Código Civil"),
-    Norm("LAU", "BOE-A-1994-26003", "Ley de Arrendamientos Urbanos"),
-    Norm("LPH", "BOE-A-1960-10906", "Ley de Propiedad Horizontal"),
-    Norm("TRLPI", "BOE-A-1996-8930", "Ley de Propiedad Intelectual"),
-    Norm("TRLGDCU", "BOE-A-2007-20555", "Defensa de Consumidores y Usuarios"),
-    Norm("CP", "BOE-A-1995-25444", "Código Penal"),
-    Norm("CCom", "BOE-A-1885-6627", "Código de Comercio"),
-    Norm("LSC", "BOE-A-2010-10544", "Ley de Sociedades de Capital"),
-    Norm("TRLC", "BOE-A-2020-4859", "Ley Concursal"),
-    Norm("LPAC", "BOE-A-2015-10565", "LPAC 39/2015"),
-    Norm("LRJSP", "BOE-A-2015-10566", "LRJSP 40/2015"),
-    Norm("LCSP", "BOE-A-2017-12902", "LCSP 9/2017"),
-    Norm("LRBRL", "BOE-A-1985-5392", "Ley de Bases del Régimen Local"),
-    Norm("LGT", "BOE-A-2003-23186", "Ley General Tributaria"),
-    Norm("ET", "BOE-A-2015-11430", "Estatuto de los Trabajadores"),
-    Norm("LGSS", "BOE-A-2015-11724", "Ley General de la Seguridad Social"),
-    Norm("LPRL", "BOE-A-1995-24292", "Ley de Prevención de Riesgos Laborales"),
-    Norm("LETA", "BOE-A-2007-13409", "Estatuto del trabajo autónomo"),
-    Norm("LSSI", "BOE-A-2002-13758", "Ley LSSI 34/2002"),
-)
-
-CORPUS_BY_ID = {norm.boe_id: norm for norm in CORPUS}
-CORPUS_BY_ABBR = {norm.abbr: norm for norm in CORPUS}
+SCHEMA_VERSION = "2"
 
 
 # ──────────────────────────────────────────────
@@ -271,9 +229,6 @@ class Tools:
             terms = _collect_queries(query, queries)
             if terms is None:
                 return "Error: provide 'query' or a non-empty 'queries' list."
-            norm_ids, filter_error = _resolve_norms_filter(normas)
-            if filter_error:
-                return filter_error
             try:
                 lim = int(limit)
             except (TypeError, ValueError):
@@ -287,6 +242,9 @@ class Tools:
             db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             try:
+                norm_ids, filter_error = _resolve_norms_filter(conn, normas)
+                if filter_error:
+                    return filter_error
                 infos = {
                     row["id"]: norm_info_from_row(row)
                     for row in conn.execute("SELECT * FROM norms")
@@ -326,35 +284,33 @@ class Tools:
         :param articulo: Article number ("12"), block id ("a12") or provision title.
         :param max_chars: Maximum characters in the result (capped at 32768).
         """
+        verbose = self._verbose_enabled()
         try:
-            norm = resolve_norm(norma)
-            if norm is None:
-                return (
-                    f"Error: unknown norm '{norma}'. "
-                    f"Valid abbreviations: {valid_abbreviations()}."
-                )
             budget = self._budget(max_chars, __user__)
-            verbose = self._verbose_enabled()
             await self._emit_status(
-                __event_emitter__, f"Looking up {norm.name}…", verbose=verbose
+                __event_emitter__, f"Looking up {norma}…", verbose=verbose
             )
             db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             try:
-                row = get_norm(conn, norm.boe_id)
+                row = resolve_norm(conn, norma)
                 if row is None:
-                    return f"Error: {norm.name} ({norm.abbr}) is not in the index."
+                    return (
+                        f"Error: unknown norm '{norma}'. "
+                        f"Valid abbreviations: {valid_abbreviations(conn)}."
+                    )
                 if not row["vigente"]:
-                    return f"Error: {norm.name} ({norm.abbr}) is no longer in force."
-                block = find_article(conn, norm.boe_id, articulo)
+                    return (
+                        f"Error: {row['name']} ({row['abbr']}) is no longer in force."
+                    )
+                block = find_article(conn, row["id"], articulo)
                 if block is None:
                     return (
-                        f"Error: article '{articulo}' not found in {norm.name} "
-                        f"({norm.abbr}). Use get_toc or search."
+                        f"Error: article '{articulo}' not found in {row['name']} "
+                        f"({row['abbr']}). Use get_toc or search."
                     )
-                info = norm_info_from_row(row)
                 out = format_article_block(
-                    info,
+                    norm_info_from_row(row),
                     block["title"],
                     block["hierarchy"],
                     block["text"],
@@ -391,22 +347,21 @@ class Tools:
         :param max_chars: Maximum characters in the result (capped at 32768).
         """
         try:
-            norm = resolve_norm(norma)
-            if norm is None:
-                return (
-                    f"Error: unknown norm '{norma}'. "
-                    f"Valid abbreviations: {valid_abbreviations()}."
-                )
             budget = self._budget(max_chars, __user__)
             db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             try:
-                row = get_norm(conn, norm.boe_id)
+                row = resolve_norm(conn, norma)
                 if row is None:
-                    return f"Error: {norm.name} ({norm.abbr}) is not in the index."
+                    return (
+                        f"Error: unknown norm '{norma}'. "
+                        f"Valid abbreviations: {valid_abbreviations(conn)}."
+                    )
                 if not row["vigente"]:
-                    return f"Error: {norm.name} ({norm.abbr}) is no longer in force."
-                total, lines = build_toc_lines(conn, norm.boe_id)
+                    return (
+                        f"Error: {row['name']} ({row['abbr']}) is no longer in force."
+                    )
+                total, lines = build_toc_lines(conn, row["id"])
                 info = norm_info_from_row(row)
             finally:
                 conn.close()
@@ -512,6 +467,7 @@ class NormMeta(NamedTuple):
     vigencia_agotada: str
     estatus_derogacion: str
     estatus_anulacion: str
+    name: str = ""  # short display name from the deployment corpus
 
     @property
     def in_force(self) -> bool:
@@ -539,7 +495,7 @@ def _elem_text(elem: Optional[ET.Element], path: str) -> str:
     return (node.text or "").strip() if node is not None and node.text else ""
 
 
-def parse_metadatos(xml_bytes: bytes, abbr: str) -> NormMeta:
+def parse_metadatos(xml_bytes: bytes, abbr: str, *, name: str = "") -> NormMeta:
     """Parse a BOE ``/metadatos`` response into a :class:`NormMeta`."""
     try:
         root = ET.fromstring(xml_bytes)
@@ -565,6 +521,7 @@ def parse_metadatos(xml_bytes: bytes, abbr: str) -> NormMeta:
     return NormMeta(
         boe_id=boe_id,
         abbr=abbr,
+        name=name,
         title=_elem_text(md, "titulo"),
         rango=_elem_text(md, "rango"),
         fecha_actualizacion=_elem_text(md, "fecha_actualizacion"),
@@ -713,6 +670,7 @@ SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS norms (
     id                  TEXT PRIMARY KEY,
     abbr                TEXT NOT NULL,
+    name                TEXT NOT NULL DEFAULT '',
     title               TEXT NOT NULL DEFAULT '',
     rango               TEXT NOT NULL DEFAULT '',
     fecha_actualizacion TEXT NOT NULL DEFAULT '',
@@ -843,14 +801,23 @@ def replace_norm(
 ) -> None:
     """Insert/replace one norm and its blocks in a single transaction."""
     with conn:
+        existing = conn.execute(
+            "SELECT name FROM norms WHERE id = ?", (meta.boe_id,)
+        ).fetchone()
+        display_name = (
+            meta.name
+            or (existing["name"] if existing is not None else "")
+            or meta.abbr
+        )
         _delete_norm_rows(conn, meta.boe_id, use_fts5)
         conn.execute(
             "INSERT OR REPLACE INTO norms"
-            "(id, abbr, title, rango, fecha_actualizacion, url_eli, url_html, vigente) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "(id, abbr, name, title, rango, fecha_actualizacion, url_eli, url_html, vigente) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 meta.boe_id,
                 meta.abbr,
+                display_name,
                 meta.title,
                 meta.rango,
                 meta.fecha_actualizacion,
@@ -895,11 +862,6 @@ def load_norms(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
     return {row["id"]: row for row in conn.execute("SELECT * FROM norms")}
 
 
-def get_norm(conn: sqlite3.Connection, norm_id: str) -> Optional[sqlite3.Row]:
-    row = conn.execute("SELECT * FROM norms WHERE id = ?", (norm_id,)).fetchone()
-    return row
-
-
 # ──────────────────────────────────────────────
 #  BOE HTTP client
 # ──────────────────────────────────────────────
@@ -942,36 +904,38 @@ async def _get_xml(client: httpx.AsyncClient, url: str) -> bytes:
 
 
 async def fetch_metadatos(
-    client: httpx.AsyncClient, norm: Norm, *, sem: asyncio.Semaphore
-) -> tuple[Norm, NormMeta]:
+    client: httpx.AsyncClient, boe_id: str, abbr: str, *, sem: asyncio.Semaphore
+) -> NormMeta:
     async with sem:
-        raw = await _get_xml(client, metadatos_url(norm.boe_id))
-    return norm, parse_metadatos(raw, norm.abbr)
+        raw = await _get_xml(client, metadatos_url(boe_id))
+    return parse_metadatos(raw, abbr)
 
 
 async def fetch_texto(
     client: httpx.AsyncClient,
-    norm: Norm,
+    boe_id: str,
     *,
     sem: asyncio.Semaphore,
     today: Optional[date] = None,
-) -> tuple[Norm, list[Block]]:
+) -> list[Block]:
     async with sem:
-        raw = await _get_xml(client, texto_url(norm.boe_id))
-    return norm, parse_texto(raw, today=today)
+        raw = await _get_xml(client, texto_url(boe_id))
+    return parse_texto(raw, today=today)
 
 
 async def fetch_norm_bundle(
     client: httpx.AsyncClient,
-    norm: Norm,
+    boe_id: str,
+    abbr: str,
     *,
     sem: asyncio.Semaphore,
+    name: str = "",
     today: Optional[date] = None,
 ) -> tuple[NormMeta, list[Block]]:
     """One request per norm: ``/id/{id}`` carries metadatos and texto together."""
     async with sem:
-        raw = await _get_xml(client, bundle_url(norm.boe_id))
-    meta = parse_metadatos(raw, norm.abbr)
+        raw = await _get_xml(client, bundle_url(boe_id))
+    meta = parse_metadatos(raw, abbr, name=name)
     if not meta.in_force:
         return meta, []
     return meta, parse_texto(raw, today=today)
@@ -996,42 +960,45 @@ def _remove_db_files(db_path: Path) -> None:
 async def refresh_index_data(
     db_path: Path, client: httpx.AsyncClient, *, today: Optional[date] = None
 ) -> dict[str, Any]:
-    """Check metadata for every corpus norm and re-index only what changed."""
+    """Check metadata for every indexed norm and re-index only what changed."""
     conn = _connect(db_path)
     try:
         if not index_ready(conn):
             raise BOEError("index is not initialised")
         use_fts5 = uses_fts5(conn)
-        stored = load_norms(conn)
+        stored = list(load_norms(conn).values())
         sem = asyncio.Semaphore(METADATA_CONCURRENCY)
         results = await asyncio.gather(
-            *(fetch_metadatos(client, n, sem=sem) for n in CORPUS),
+            *(
+                fetch_metadatos(client, row["id"], row["abbr"], sem=sem)
+                for row in stored
+            ),
             return_exceptions=True,
         )
         summary: dict[str, Any] = {
-            "checked": len(CORPUS), "updated": 0, "dropped": 0,
+            "checked": len(stored), "updated": 0, "dropped": 0,
             "unchanged": 0, "errors": [],
         }
-        for item in results:
+        for row, item in zip(stored, results):
             if isinstance(item, Exception):
                 summary["errors"].append(str(item))
                 continue
-            norm, meta = item
-            row = stored.get(norm.boe_id)
+            meta = item
             changed = (
-                row is None
-                or row["fecha_actualizacion"] != meta.fecha_actualizacion
+                row["fecha_actualizacion"] != meta.fecha_actualizacion
                 or bool(row["vigente"]) != meta.in_force
             )
             if not changed:
                 summary["unchanged"] += 1
                 continue
             if meta.in_force:
-                _, blocks = await fetch_texto(client, norm, sem=sem, today=today)
+                blocks = await fetch_texto(
+                    client, row["id"], sem=sem, today=today
+                )
                 replace_norm(conn, meta, blocks, use_fts5=use_fts5)
                 summary["updated"] += 1
             else:
-                was_in_force = bool(row is not None and row["vigente"])
+                was_in_force = bool(row["vigente"])
                 replace_norm(conn, meta, [], use_fts5=use_fts5)
                 if was_in_force:
                     summary["dropped"] += 1
@@ -1583,11 +1550,10 @@ class NormInfo(NamedTuple):
 
 
 def norm_info_from_row(row: sqlite3.Row) -> NormInfo:
-    norm = CORPUS_BY_ID.get(row["id"])
     return NormInfo(
-        abbr=norm.abbr if norm else row["abbr"],
+        abbr=row["abbr"],
         boe_id=row["id"],
-        name=norm.name if norm else row["title"],
+        name=row["name"] or row["abbr"],
         updated=_iso_from_raw(row["fecha_actualizacion"]),
         url_html=row["url_html"],
     )
@@ -1705,24 +1671,31 @@ def _norm_key(text: str) -> str:
     return re.sub(r"[\s_\-]", "", strip_accents(text or "")).lower()
 
 
-def resolve_norm(key: str) -> Optional[Norm]:
-    """Resolve an abbreviation, BOE id or display name to a corpus norm."""
+def resolve_norm(conn: sqlite3.Connection, key: str) -> Optional[sqlite3.Row]:
+    """Resolve an abbreviation, BOE id, display name or title to a norm row."""
     if not key:
         return None
     raw = key.strip()
-    if raw in CORPUS_BY_ID:
-        return CORPUS_BY_ID[raw]
-    if raw.upper() in CORPUS_BY_ID:
-        return CORPUS_BY_ID[raw.upper()]
+    row = conn.execute("SELECT * FROM norms WHERE id = ?", (raw,)).fetchone()
+    if row is not None:
+        return row
+    row = conn.execute("SELECT * FROM norms WHERE id = ?", (raw.upper(),)).fetchone()
+    if row is not None:
+        return row
     wanted = _norm_key(raw)
-    for norm in CORPUS:
-        if _norm_key(norm.abbr) == wanted or _norm_key(norm.name) == wanted:
-            return norm
+    for row in conn.execute("SELECT * FROM norms"):
+        if (
+            _norm_key(row["abbr"]) == wanted
+            or _norm_key(row["name"]) == wanted
+            or _norm_key(row["title"]) == wanted
+        ):
+            return row
     return None
 
 
-def valid_abbreviations() -> str:
-    return ", ".join(norm.abbr for norm in CORPUS)
+def valid_abbreviations(conn: sqlite3.Connection) -> str:
+    rows = conn.execute("SELECT abbr FROM norms ORDER BY abbr").fetchall()
+    return ", ".join(row["abbr"] for row in rows)
 
 
 _ARTICLE_RE = re.compile(r"^(?:art(?:iculo|\.)?\s*)?(\d+)(?:\s*(bis|ter|quater))?$")
@@ -1800,12 +1773,11 @@ def search_norms_rows(conn: sqlite3.Connection, query: str) -> list[sqlite3.Row]
         return list(rows)
 
     def field_tokens(row: sqlite3.Row) -> list[tuple[str, int]]:
-        norm = CORPUS_BY_ID.get(row["id"])
         fields = [
             (row["abbr"], 4),
-            (norm.name if norm else row["title"], 4),
+            (row["name"] or row["title"], 4),
             (row["title"], 3),
-            (row["rango"], 1),
+            (row["rango"] or "", 1),
         ]
         out: list[tuple[str, int]] = []
         for text, weight in fields:
@@ -1868,19 +1840,21 @@ def _collect_queries(query: Any, queries: Any) -> Optional[list[str]]:
     return terms[:MAX_QUERIES]
 
 
-def _resolve_norms_filter(normas: Any) -> tuple[Optional[list[str]], Optional[str]]:
+def _resolve_norms_filter(
+    conn: sqlite3.Connection, normas: Any
+) -> tuple[Optional[list[str]], Optional[str]]:
     if normas is None:
         return None, None
     if isinstance(normas, str):
         normas = [normas]
     ids: list[str] = []
     for item in normas:
-        norm = resolve_norm(str(item))
-        if norm is None:
+        row = resolve_norm(conn, str(item))
+        if row is None:
             return None, (
                 f"Error: unknown norm '{item}'. "
-                f"Valid abbreviations: {valid_abbreviations()}."
+                f"Valid abbreviations: {valid_abbreviations(conn)}."
             )
-        if norm.boe_id not in ids:
-            ids.append(norm.boe_id)
+        if row["id"] not in ids:
+            ids.append(row["id"])
     return (ids or None), None

@@ -44,7 +44,7 @@ def test_search_no_match_and_bad_arguments(tools):
     assert run(t.search()).startswith("Error: provide")
     bad = run(t.search("edad", normas=["NOPE"]))
     assert bad.startswith("Error: unknown norm 'NOPE'")
-    assert "CE, LO3/2007" in bad
+    assert "CC, CCom, CE" in bad  # abbreviations from the index, sorted
 
 
 def test_search_respects_limit_and_max_chars(tools):

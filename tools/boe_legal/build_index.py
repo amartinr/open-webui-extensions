@@ -17,15 +17,48 @@ is missing.
 
 import argparse
 import asyncio
+import json
 import shutil
 import sys
 from pathlib import Path
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boe_legal
 
+CORPUS_FILENAME = "boe_corpus.json"
 
-async def _build(db_path: Path, timeout_ms: int) -> dict:
+
+def load_corpus(path: Optional[Path] = None) -> list[dict]:
+    """Load and validate the corpus list (``boe_corpus.json``)."""
+    corpus_path = path or (Path(__file__).resolve().parent / CORPUS_FILENAME)
+    try:
+        payload = json.loads(corpus_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read corpus {corpus_path}: {exc}") from exc
+    entries = payload.get("norms") if isinstance(payload, dict) else payload
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"corpus {corpus_path} has no norms list")
+    corpus: list[dict] = []
+    seen_ids: set[str] = set()
+    seen_abbrs: set[str] = set()
+    for item in entries:
+        if not isinstance(item, dict):
+            raise ValueError(f"invalid corpus entry: {item!r}")
+        abbr = str(item.get("abbr", "")).strip()
+        boe_id = str(item.get("id", "")).strip()
+        name = str(item.get("name", "")).strip()
+        if not abbr or not boe_id.startswith("BOE-A-") or not name:
+            raise ValueError(f"invalid corpus entry: {item!r}")
+        if boe_id in seen_ids or abbr in seen_abbrs:
+            raise ValueError(f"duplicate corpus entry: {abbr} / {boe_id}")
+        seen_ids.add(boe_id)
+        seen_abbrs.add(abbr)
+        corpus.append({"abbr": abbr, "id": boe_id, "name": name})
+    return corpus
+
+
+async def _build(db_path: Path, timeout_ms: int, corpus: list[dict]) -> dict:
     async with boe_legal._http_client(timeout_ms) as client:
         conn = boe_legal._connect(db_path)
         try:
@@ -36,13 +69,16 @@ async def _build(db_path: Path, timeout_ms: int) -> dict:
             fetched = list(
                 await asyncio.gather(
                     *(
-                        boe_legal.fetch_norm_bundle(client, norm, sem=sem)
-                        for norm in boe_legal.CORPUS
+                        boe_legal.fetch_norm_bundle(
+                            client, entry["id"], entry["abbr"],
+                            sem=sem, name=entry["name"],
+                        )
+                        for entry in corpus
                     )
                 )
             )
             indexed = 0
-            for norm, (meta, blocks) in zip(boe_legal.CORPUS, fetched):
+            for item, (meta, blocks) in zip(corpus, fetched):
                 boe_legal.replace_norm(conn, meta, blocks, use_fts5=use_fts5)
                 if meta.in_force:
                     indexed += 1
@@ -56,13 +92,19 @@ async def _build(db_path: Path, timeout_ms: int) -> dict:
             conn.close()
 
 
-def build(dest: Path, *, timeout_ms: int = boe_legal.DEFAULT_TIMEOUT_MS) -> dict:
+def build(
+    dest: Path,
+    *,
+    timeout_ms: int = boe_legal.DEFAULT_TIMEOUT_MS,
+    corpus: Optional[list[dict]] = None,
+) -> dict:
     """(Re)build the index into ``dest``: database + synonym lexicon."""
+    corpus = corpus if corpus is not None else load_corpus()
     dest.mkdir(parents=True, exist_ok=True)
     db_path = dest / boe_legal.INDEX_FILENAME
     boe_legal._remove_db_files(db_path)
     try:
-        summary = asyncio.run(_build(db_path, timeout_ms))
+        summary = asyncio.run(_build(db_path, timeout_ms, corpus))
     except Exception:
         boe_legal._remove_db_files(db_path)
         raise

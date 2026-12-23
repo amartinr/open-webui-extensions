@@ -70,7 +70,11 @@ It is not used:
 
 ## 3. Corpus
 
-25 norms as a module constant (`CORPUS`). All verified as
+The corpus is deployment input: `boe_corpus.json` next to `build_index.py`
+(`{"version": 1, "norms": [{"abbr": "CE", "id": "BOE-A-1978-31229", "name":
+"Constitución Española"}, …]}`). The builder downloads each entry and stores
+`abbr`, `name` and the BOE `title` in the `norms` table; the runtime module has
+no corpus list and resolves norms from the database. All 25 entries verified as
 `estado_consolidacion=3` with `vigencia_agotada=N`, `estatus_derogacion=N`,
 `estatus_anulacion=N`.
 
@@ -102,8 +106,8 @@ It is not used:
 | `LETA` | Ley 20/2007, Estatuto del trabajo autónomo | `BOE-A-2007-13409` |
 | `LSSI` | Ley 34/2002, Servicios de la Sociedad de la Información y Comercio Electrónico | `BOE-A-2002-13758` |
 
-Changing the corpus is a code change followed by a rebuild with
-`build_index.py`.
+Changing the corpus means editing `boe_corpus.json` and re-running
+`build_index.py`; no runtime code change is required.
 
 Phase-2 candidates: Ley 12/2023 derecho a la vivienda, LO 8/2021 apoyo a
 personas con discapacidad, Ley 60/2003 arbitraje, Ley 3/1991 competencia
@@ -130,6 +134,7 @@ builds it at deployment time.
 CREATE TABLE norms (
     id                   TEXT PRIMARY KEY,   -- BOE-A-…
     abbr                 TEXT NOT NULL,
+    name                 TEXT NOT NULL,      -- short display name (corpus)
     title                TEXT NOT NULL,
     rango                TEXT,
     fecha_actualizacion  TEXT NOT NULL,      -- YYYYMMDDThhmmssZ
@@ -163,6 +168,9 @@ CREATE VIRTUAL TABLE articles_fts USING fts5(
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 -- schema_version, fts5, last_metadata_check_at
 ```
+
+`SCHEMA_VERSION = "2"` (adds `name`). A database built with a different schema
+version must be rebuilt with `build_index.py`.
 
 Design points:
 
@@ -209,7 +217,7 @@ lookups return `Error: <norm> is no longer in force`. Every hit carries
 
 | Event | Behaviour | Cost |
 |---|---|---|
-| Deployment build (`build_index.py`) | Rebuilds the database from scratch: one `/id/{id}` request per norm (metadatos + texto), in-memory parse, index; seeds `boe_synonyms.json` if absent | 25 requests, ~4 s |
+| Deployment build (`build_index.py`) | Rebuilds the database from scratch from `boe_corpus.json`: one `/id/{id}` request per norm (metadatos + texto), in-memory parse, index; seeds `boe_synonyms.json` if absent | 25 requests, ~4 s |
 | Index file missing | Lookup fails with `Error: BOE index not found at <path>; build it at deployment time with build_index.py`; no request, no file created | 0 |
 | Lookup (`search`, `get_article`, `get_toc`, `search_norms`) | Read-only SQLite query; the only index check is that the file exists | < 1 ms local query |
 | `refresh_index()` | 25 `/metadatos` requests; re-indexes norms whose `fecha_actualizacion` or in-force state changed; drops norms no longer in force | ~2 s sequential, ~0.6 s at concurrency 4; +0.5 s per changed norm |
@@ -335,6 +343,9 @@ Offline suite (`pytest tools/boe_legal/test/`), HTTP via `httpx.MockTransport`.
 - Lifecycle: 1000 warm searches and 20 refresh cycles with stable memory
   (`tracemalloc`), 50 `Tools` instances collected (subprocess), single-flight
   refresh, corrupt index handling, missing index errors without network.
+- Corpus file: 25 unique entries, required fields, duplicates and malformed
+  entries rejected; the runtime module contains no BOE identifiers or corpus
+  constant.
 - Deployment: `build_index.py` builds 25 norms from 25 requests, skips norms
   not in force, removes the file on failure, preserves local synonym edits, and
   `--refresh` updates only changed norms.
