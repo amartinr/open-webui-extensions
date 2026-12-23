@@ -122,7 +122,7 @@ of minors (DESIGN §1).
 ### Iteration 10 — Norm discovery and lightweight remote article reads (planned)
 
 - [x] Resolve unindexed norms by title/name via one listing `query` request with the four-condition in-force predicate (`limit=5`, allowlisted fields) and `/metadatos` validation.
-- [ ] Add a best-effort remote title fallback to `boe_search_norms` for non-empty queries with no local hits.
+- [x] Add a best-effort remote title fallback to `boe_search_norms` for non-empty queries with no local hits.
 - [ ] Lightweight `boe_get_article` for unindexed BOE ids: `/metadatos` + `/texto/indice` + `/texto/bloque/{bloque}` with bundle fallback when the article cannot be mapped; no full-norm cache write on the light path.
 - [ ] Offline tests: listing query shape/predicate/allowlist, resolution rules and errors, light path request sequence/fallback/cache, and optional live checks.
 - [x] Documentation corrections: `Accept` matrix (`application/xml` vs `application/json` per endpoint), listing `query`/`from`/`to`/`limit=-1` behaviour, four in-force filters including filter-only `estatus_derogacion`/`estatus_anulacion`, and listing field names (`identificador`, `url_html_consolidada`, nested `{codigo,texto}`).

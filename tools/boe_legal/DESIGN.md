@@ -164,9 +164,10 @@ not a BOE id, the tool issues one listing query:
   returned in the listing payload.
 - The resolved norm is then served on demand like an unindexed BOE id (no
   database write).
-- `boe_search_norms` keeps searching the local catalogue; a best-effort
-  remote title fallback for non-empty queries with no local hits (up to 5
-  matches marked as not indexed) is still *(planned)*.
+- `boe_search_norms` keeps searching the local catalogue; when a non-empty
+  query has no local hits it adds up to 5 remote title matches marked as not
+  indexed (best effort: a listing failure is logged and degrades to the local
+  no-match message).
 
 ## 4. Index
 
@@ -388,8 +389,9 @@ title/name can be resolved via the listing query (§3.1).
 
 Local search over the 27-norm catalogue (abbreviation, name, title, rango).
 Empty query lists all norms. When a non-empty query has no local hits, up to 5
-remote title matches are added, marked as not indexed *(planned, iteration
-10)*.
+remote title matches are added under the header `Norms matching '<query>'
+(BOE listing, not indexed):`; a listing failure is logged and degrades to
+the local no-match message.
 
 ### `boe_refresh_index()`
 
@@ -456,6 +458,8 @@ budget ≤ 8 MiB per tool instance.
 - Damaged index file: SQLite error as plain text; fixed by re-running
   `build_index.py`.
 - Refresh failures do not remove data; they are counted in the summary.
+- A `boe_search_norms` listing fallback failure is logged and degrades to
+  `No norms matched that topic.`
 - Missing FTS5: transparent BM25 fallback.
 
 ## 9. Testing

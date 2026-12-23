@@ -74,7 +74,8 @@ boe_refresh_index()
   An unindexed BOE id or norm title/name is resolved and fetched on demand.
   `offset` pages through the headings.
 - `boe_search_norms` — local catalogue search (abbreviation, name, title, rango);
-  empty query lists all norms.
+  empty query lists all norms. If a non-empty query has no local hits, up to 5
+  BOE listing title matches are added, marked as not indexed.
 - `boe_refresh_index` — metadata check; re-indexes changed norms and drops norms no
   longer in force.
 

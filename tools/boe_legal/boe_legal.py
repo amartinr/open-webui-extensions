@@ -210,35 +210,39 @@ class Tools:
         self._remote_cache_put(boe_id, meta, blocks)
         return meta, blocks
 
+    async def _listing_hits(self, term: str) -> "list[ListingNorm]":
+        """One bounded listing title query with the in-force predicate."""
+        raw = " ".join(str(term).split())
+        if not raw:
+            return []
+        async with _http_client(self.valves.timeout_ms) as client:
+            return await fetch_listing(client, raw, sem=asyncio.Semaphore(1))
+
     async def _resolve_listing_name(self, key: str) -> str:
         """Resolve an unindexed norm title/name to a validated BOE id."""
         raw = " ".join(str(key).split())
         if not raw:
             raise BOEError("no norm in force matches ''")
+        try:
+            hits = await self._listing_hits(raw)
+        except BOEError as exc:
+            raise BOEError(f"could not resolve norm '{raw}': {exc}") from exc
+        match, candidates = choose_listing_match(raw, hits)
+        if match is None:
+            if candidates:
+                shown = "; ".join(
+                    f"{hit.boe_id} — {hit.title}"
+                    for hit in candidates[:3]
+                )
+                raise BOEError(
+                    f"ambiguous norm '{raw}'; candidates: {shown}"
+                )
+            raise BOEError(
+                f"no norm in force matches '{raw}'. Use "
+                "boe_search_norms to find indexed norms, or pass a BOE id "
+                "(BOE-A-YYYY-NNNNN)."
+            )
         async with _http_client(self.valves.timeout_ms) as client:
-            try:
-                hits = await fetch_listing(
-                    client, raw, sem=asyncio.Semaphore(1)
-                )
-            except BOEError as exc:
-                raise BOEError(
-                    f"could not resolve norm '{raw}': {exc}"
-                ) from exc
-            match, candidates = choose_listing_match(raw, hits)
-            if match is None:
-                if candidates:
-                    shown = "; ".join(
-                        f"{hit.boe_id} — {hit.title}"
-                        for hit in candidates[:3]
-                    )
-                    raise BOEError(
-                        f"ambiguous norm '{raw}'; candidates: {shown}"
-                    )
-                raise BOEError(
-                    f"no norm in force matches '{raw}'. Use "
-                    "boe_search_norms to find indexed norms, or pass a BOE id "
-                    "(BOE-A-YYYY-NNNNN)."
-                )
             try:
                 meta = await fetch_metadatos(
                     client, match.boe_id, "", sem=asyncio.Semaphore(1)
@@ -635,7 +639,7 @@ class Tools:
     ) -> str:
         """List the norms in the index, or find which ones deal with a topic.
 
-        Returns the name, abbreviation and BOE id accepted by the other methods.
+        Returns the name, abbreviation and BOE id accepted by the other methods. If no indexed norm matches a non-empty query, a bounded BOE listing title lookup adds up to 5 matches marked as not indexed.
 
         :param query: Topic or keywords (e.g. "despido", "consumo"); empty lists all norms.
         """
@@ -655,12 +659,36 @@ class Tools:
                     )
             finally:
                 conn.close()
+            term = (query or "").strip()
+            remote_section = False
+            if not lines and term:
+                try:
+                    hits = await self._listing_hits(term)
+                except BOEError as exc:
+                    logger.warning(
+                        "boe_legal boe_search_norms listing failed: %s", exc
+                    )
+                    hits = []
+                for hit in hits:
+                    if not hit.advertised_in_force:
+                        continue
+                    if len(lines) >= LISTING_QUERY_LIMIT:
+                        break
+                    rango = hit.rango or "norm"
+                    updated = _iso_from_raw(hit.fecha_actualizacion)
+                    lines.append(
+                        f"**{hit.title}** — {rango} · {hit.boe_id}"
+                        f" · act. {updated or 'desconocida'} · not indexed"
+                    )
+                    remote_section = True
             if not lines:
                 return "No norms matched that topic."
-            header = (
-                f"Norms in force ({len(lines)}):" if not (query or "").strip()
-                else f"Norms matching '{query}':"
-            )
+            if not term:
+                header = f"Norms in force ({len(lines)}):"
+            elif remote_section:
+                header = f"Norms matching '{query}' (BOE listing, not indexed):"
+            else:
+                header = f"Norms matching '{query}':"
             return fit_output(header + "\n" + "\n".join(lines), budget)
         except Exception as exc:
             if isinstance(exc, BOEError):

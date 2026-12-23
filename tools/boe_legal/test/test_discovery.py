@@ -175,3 +175,38 @@ def test_listing_query_is_sent_on_the_wire(tools):
     query = payload["query"]["query_string"]["query"]
     assert query.startswith('titulo:"NOPE" and vigencia_agotada:N')
     assert url.params["limit"] == "5"
+
+
+def test_search_norms_falls_back_to_listing_title_matches(tools):
+    t, fake = tools
+    fake.listing_hits = [
+        ("BOE-A-1862-4073", "Ley del Notariado de 28 de mayo de 1862."),
+        {"id": "BOE-A-9999-1", "title": "Norma derogada", "agotada": "S"},
+    ]
+    fake.requests.clear()
+    out = run(t.boe_search_norms("notariado"))
+    assert out.startswith("Norms matching 'notariado' (BOE listing, not indexed):")
+    assert "**Ley del Notariado de 28 de mayo de 1862.** — Ley · BOE-A-1862-4073" in out
+    assert "not indexed" in out
+    assert "Norma derogada" not in out
+    assert len(fake.requests) == 1
+    url = httpx.URL(fake.requests[0])
+    payload = json.loads(urllib.parse.unquote(url.params["query"]))
+    query = payload["query"]["query_string"]["query"]
+    assert query.startswith('titulo:"notariado" and vigencia_agotada:N')
+
+
+def test_search_norms_local_hits_do_not_hit_listing_and_failures_degrade(tools):
+    t, fake = tools
+    fake.requests.clear()
+    out = run(t.boe_search_norms("penal"))
+    assert "**Código Penal (CP)**" in out
+    assert fake.requests == []
+
+    fake.listing_hits = [("BOE-A-1", f"Ley {n}") for n in range(8)]
+    out = run(t.boe_search_norms("notariado"))
+    assert out.count("· not indexed") == 5
+
+    fake.fail_listing = True
+    out = run(t.boe_search_norms("notariado"))
+    assert out == "No norms matched that topic."
