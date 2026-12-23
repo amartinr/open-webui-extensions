@@ -1,0 +1,94 @@
+"""Shared offline helpers: fake BOE API responses and index builders."""
+
+import asyncio
+from datetime import date
+
+import httpx
+
+import boe_legal
+
+TODAY = date(2026, 12, 23)
+
+TEXTO_XML = b"""<?xml version="1.0" encoding="utf-8"?>
+<response><status><code>200</code><text>ok</text></status><data><texto>
+  <bloque id="tpreliminar" tipo="encabezado" titulo="TITULO PRELIMINAR"/>
+  <bloque id="a1" tipo="precepto" titulo="Articulo 1">
+    <version fecha_vigencia="20000101"><p>La mayoria de edad y la capacidad juridica.</p></version>
+  </bloque>
+  <bloque id="ci" tipo="encabezado" titulo="CAPITULO I"/>
+  <bloque id="a2" tipo="precepto" titulo="Articulo 2">
+    <version fecha_vigencia="20000101"><p>El arrendamiento urbano y la vivienda.</p></version>
+  </bloque>
+</texto></data></response>"""
+
+
+def meta_xml(boe_id, updated="20261104T091715Z", agotada="N", derog="N"):
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<response>
+  <status><code>200</code><text>ok</text></status>
+  <data><metadatos>
+    <fecha_actualizacion>{updated}</fecha_actualizacion>
+    <identificador>{boe_id}</identificador>
+    <rango codigo="1300">Ley</rango>
+    <titulo>Norma {boe_id}</titulo>
+    <estatus_derogacion>{derog}</estatus_derogacion>
+    <estatus_anulacion>N</estatus_anulacion>
+    <vigencia_agotada>{agotada}</vigencia_agotada>
+    <estado_consolidacion codigo="3">x</estado_consolidacion>
+    <url_eli>https://www.boe.es/eli/x</url_eli>
+    <url_html_consolidada>https://www.boe.es/buscar/act.php?id={boe_id}</url_html_consolidada>
+  </metadatos></data>
+</response>""".encode()
+
+
+class FakeBOE:
+    """Configurable BOE API stand-in with a request log."""
+
+    def __init__(self):
+        self.requests: list[str] = []
+        self.updates: dict[str, str] = {}
+        self.not_in_force: set[str] = set()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        self.requests.append(url)
+        boe_id = url.split("/id/", 1)[1].split("/")[0]
+        if url.endswith("/metadatos"):
+            derog = boe_id in self.not_in_force
+            return httpx.Response(
+                200,
+                content=meta_xml(
+                    boe_id,
+                    updated=self.updates.get(boe_id, "20261104T091715Z"),
+                    agotada="S" if derog else "N",
+                    derog="S" if derog else "N",
+                ),
+            )
+        if url.endswith("/texto"):
+            return httpx.Response(200, content=TEXTO_XML)
+        return httpx.Response(404)
+
+
+def build_index(tmp_path, monkeypatch, fake, *, name="boe_index.db"):
+    """Build a full 25-norm fixture index and point the tool at it."""
+    db = tmp_path / name
+    monkeypatch.setattr(boe_legal, "_db_path", lambda tool_id=None: db)
+
+    async def build():
+        transport = httpx.MockTransport(fake)
+        async with httpx.AsyncClient(transport=transport) as client:
+            await boe_legal.ensure_index(db, client, today=TODAY)
+
+    asyncio.run(build())
+    return db
+
+
+class Emitter:
+    def __init__(self, fail=False):
+        self.events = []
+        self.fail = fail
+
+    async def __call__(self, event):
+        if self.fail:
+            raise RuntimeError("emitter down")
+        self.events.append(event)

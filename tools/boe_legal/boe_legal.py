@@ -40,6 +40,8 @@ DEFAULT_MAX_CHARS = 8000
 MAX_OUTPUT_CHARS = 32768
 DEFAULT_TIMEOUT_MS = 15000
 DEFAULT_REFRESH_TTL_HOURS = 0  # 0 = refresh only when explicitly asked
+MAX_LIMIT = 10
+MAX_QUERIES = 8
 
 # Bounded concurrency for the BOE metadata checks (etiquette, DESIGN §2.3).
 METADATA_CONCURRENCY = 4
@@ -147,16 +149,43 @@ class Tools:
 
     # ── index lifecycle ────────────────────────────────────────────────
 
-    async def _ensure(self, tool_id: Optional[str] = None) -> dict[str, Any]:
-        """Cold start / corpus reconciliation / optional TTL refresh."""
+    async def _ensure(self, tool_id: Optional[str] = None) -> Path:
+        """Make sure the index is usable: cold start, reconcile or TTL refresh.
+
+        Warm calls do no network I/O: only a missing/stale DB or an expired TTL
+        opens an HTTP client.
+        """
         db_path = _db_path(tool_id)
+        if (
+            index_is_ready(db_path)
+            and corpus_in_sync(db_path)
+            and not metadata_check_expired(db_path, self.valves.refresh_ttl_hours)
+        ):
+            return db_path
         async with self._index_lock:
-            async with _http_client(self.valves.timeout_ms) as client:
-                summary = await ensure_index(db_path, client)
-                if metadata_check_expired(db_path, self.valves.refresh_ttl_hours):
-                    refreshed = await refresh_index_data(db_path, client)
-                    summary["ttl_refresh"] = refreshed
-            return summary
+            if not index_is_ready(db_path) or not corpus_in_sync(db_path):
+                async with _http_client(self.valves.timeout_ms) as client:
+                    await ensure_index(db_path, client)
+                return db_path
+            if metadata_check_expired(db_path, self.valves.refresh_ttl_hours):
+                async with _http_client(self.valves.timeout_ms) as client:
+                    await refresh_index_data(db_path, client)
+        return db_path
+
+    async def _emit_status(self, emitter: Any, description: str, done: bool = False) -> None:
+        if emitter is None:
+            return
+        try:
+            await emitter(
+                {"type": "status", "data": {"description": description, "done": done}}
+            )
+        except Exception:  # never let an event failure break a lookup
+            logger.debug("boe_legal status event failed", exc_info=True)
+
+    def _budget(self, max_chars: Any, __user__: Any) -> int:
+        return resolve_max_chars(
+            max_chars, _user_valve(__user__, "max_chars"), self.valves.max_chars
+        )
 
     async def refresh_index(
         self, __event_emitter__: Any = None, __user__: Any = None, __id__: Any = None
@@ -173,8 +202,15 @@ class Tools:
         try:
             async with self._index_lock:
                 async with _http_client(self.valves.timeout_ms) as client:
+                    cold = not index_is_ready(db_path) or not corpus_in_sync(db_path)
                     await ensure_index(db_path, client)
-                    summary = await refresh_index_data(db_path, client)
+                    if cold:
+                        summary = {
+                            "checked": len(CORPUS), "updated": 0, "dropped": 0,
+                            "unchanged": len(CORPUS), "errors": [],
+                        }
+                    else:
+                        summary = await refresh_index_data(db_path, client)
         except (BOEError, sqlite3.Error) as exc:
             logger.warning("boe_legal refresh failed: %s", exc)
             return f"Error: {exc}"
@@ -188,6 +224,198 @@ class Tools:
         if summary["errors"]:
             line += f" {len(summary['errors'])} metadata checks failed."
         return line
+
+
+    # ── query surface ──────────────────────────────────────────────────
+
+    async def search(
+        self,
+        query: Optional[str] = None,
+        queries: Optional[list[str]] = None,
+        normas: Optional[list[str]] = None,
+        limit: int = 5,
+        max_chars: Optional[int] = None,
+        __event_emitter__: Any = None,
+        __user__: Any = None,
+        __id__: Any = None,
+    ) -> str:
+        """Search Spanish legislation in force and return the matching articles with their text.
+
+        :param query: A legal question or keywords, in Spanish.
+        :param queries: Several queries to resolve in one call; hits are deduplicated.
+        :param normas: Optional norm abbreviations to restrict the search (e.g. ["CC", "CP"]).
+        :param limit: Maximum articles returned per query (1-10, default 5).
+        :param max_chars: Maximum characters in the result (capped at 32768).
+        """
+        try:
+            terms = _collect_queries(query, queries)
+            if terms is None:
+                return "Error: provide 'query' or a non-empty 'queries' list."
+            norm_ids, filter_error = _resolve_norms_filter(normas)
+            if filter_error:
+                return filter_error
+            try:
+                lim = int(limit)
+            except (TypeError, ValueError):
+                lim = 5
+            lim = max(1, min(lim, MAX_LIMIT))
+            budget = self._budget(max_chars, __user__)
+            await self._emit_status(__event_emitter__, "Searching the BOE index…")
+            db_path = await self._ensure(__id__)
+            conn = _connect(db_path)
+            try:
+                infos = {
+                    row["id"]: norm_info_from_row(row)
+                    for row in conn.execute("SELECT * FROM norms")
+                }
+                sections: list[tuple[str, list[ArticleHit]]] = []
+                for term in terms:
+                    hits = search_articles(conn, term, norm_ids=norm_ids, limit=lim)
+                    sections.append((term if len(terms) > 1 else "", hits))
+            finally:
+                conn.close()
+            await self._emit_status(__event_emitter__, "Search complete", done=True)
+            return fit_output(format_search_output(sections, infos), budget)
+        except Exception as exc:  # never raise to the model
+            logger.exception("boe_legal search failed")
+            await self._emit_status(__event_emitter__, "Search failed", done=True)
+            return f"Error: {exc}"
+
+    async def get_article(
+        self,
+        norma: str,
+        articulo: str,
+        max_chars: Optional[int] = None,
+        __event_emitter__: Any = None,
+        __user__: Any = None,
+        __id__: Any = None,
+    ) -> str:
+        """Return the full text of one article of a norm in force.
+
+        :param norma: Norm abbreviation (e.g. "CE", "CC", "CP") or BOE id.
+        :param articulo: Article number ("12"), block id ("a12") or provision title.
+        :param max_chars: Maximum characters in the result (capped at 32768).
+        """
+        try:
+            norm = resolve_norm(norma)
+            if norm is None:
+                return (
+                    f"Error: unknown norm '{norma}'. "
+                    f"Valid abbreviations: {valid_abbreviations()}."
+                )
+            budget = self._budget(max_chars, __user__)
+            await self._emit_status(__event_emitter__, f"Looking up {norm.name}…")
+            db_path = await self._ensure(__id__)
+            conn = _connect(db_path)
+            try:
+                row = get_norm(conn, norm.boe_id)
+                if row is None:
+                    return f"Error: {norm.name} ({norm.abbr}) is not in the index."
+                if not row["vigente"]:
+                    return f"Error: {norm.name} ({norm.abbr}) is no longer in force."
+                block = find_article(conn, norm.boe_id, articulo)
+                if block is None:
+                    return (
+                        f"Error: article '{articulo}' not found in {norm.name} "
+                        f"({norm.abbr}). Use get_toc or search."
+                    )
+                info = norm_info_from_row(row)
+                out = format_article_block(
+                    info,
+                    block["title"],
+                    block["hierarchy"],
+                    block["text"],
+                    derogado=bool(block["derogado"]),
+                    upcoming=block["upcoming"],
+                )
+            finally:
+                conn.close()
+            await self._emit_status(__event_emitter__, "Lookup complete", done=True)
+            return fit_output(out, budget)
+        except Exception as exc:
+            logger.exception("boe_legal get_article failed")
+            await self._emit_status(__event_emitter__, "Lookup failed", done=True)
+            return f"Error: {exc}"
+
+    async def get_toc(
+        self,
+        norma: str,
+        max_chars: Optional[int] = None,
+        __event_emitter__: Any = None,
+        __user__: Any = None,
+        __id__: Any = None,
+    ) -> str:
+        """Return the table of contents of a norm in force: headings with their article counts.
+
+        :param norma: Norm abbreviation (e.g. "CC") or BOE id.
+        :param max_chars: Maximum characters in the result (capped at 32768).
+        """
+        try:
+            norm = resolve_norm(norma)
+            if norm is None:
+                return (
+                    f"Error: unknown norm '{norma}'. "
+                    f"Valid abbreviations: {valid_abbreviations()}."
+                )
+            budget = self._budget(max_chars, __user__)
+            db_path = await self._ensure(__id__)
+            conn = _connect(db_path)
+            try:
+                row = get_norm(conn, norm.boe_id)
+                if row is None:
+                    return f"Error: {norm.name} ({norm.abbr}) is not in the index."
+                if not row["vigente"]:
+                    return f"Error: {norm.name} ({norm.abbr}) is no longer in force."
+                total, lines = build_toc_lines(conn, norm.boe_id)
+                info = norm_info_from_row(row)
+            finally:
+                conn.close()
+            header = (
+                f"**{info.name} ({info.abbr})** — {total} preceptos · vigente"
+                f" · act. {info.updated or 'desconocida'}"
+            )
+            return fit_output(header + "\n\n" + "\n".join(lines), budget)
+        except Exception as exc:
+            logger.exception("boe_legal get_toc failed")
+            return f"Error: {exc}"
+
+    async def search_norms(
+        self,
+        query: str = "",
+        __event_emitter__: Any = None,
+        __user__: Any = None,
+        __id__: Any = None,
+    ) -> str:
+        """List the norms in the index, or find which ones deal with a topic.
+
+        :param query: Topic or keywords (e.g. "despido", "consumo"); empty lists all norms.
+        """
+        try:
+            budget = self._budget(None, __user__)
+            db_path = await self._ensure(__id__)
+            conn = _connect(db_path)
+            try:
+                rows = search_norms_rows(conn, query or "")
+                lines = []
+                for row in rows:
+                    info = norm_info_from_row(row)
+                    rango = row["rango"] or "norma"
+                    lines.append(
+                        f"**{info.name} ({info.abbr})** — {rango}"
+                        f" · {info.boe_id} · act. {info.updated or 'desconocida'}"
+                    )
+            finally:
+                conn.close()
+            if not lines:
+                return "No norms matched that topic."
+            header = (
+                f"Norms in force ({len(lines)}):" if not (query or "").strip()
+                else f"Norms matching '{query}':"
+            )
+            return fit_output(header + "\n" + "\n".join(lines), budget)
+        except Exception as exc:
+            logger.exception("boe_legal search_norms failed")
+            return f"Error: {exc}"
 
 
 def _cache_root(tool_id: Optional[str] = None) -> Path:
@@ -1178,3 +1406,225 @@ def format_search_output(
             chunks.append("---")
             chunks.extend(sources)
     return "\n".join(chunks).strip()
+
+
+# ──────────────────────────────────────────────
+#  Norm / article / TOC lookups (local)
+# ──────────────────────────────────────────────
+
+
+def _norm_key(text: str) -> str:
+    return re.sub(r"[\s_\-]", "", strip_accents(text or "")).lower()
+
+
+def resolve_norm(key: str) -> Optional[Norm]:
+    """Resolve an abbreviation, BOE id or display name to a corpus norm."""
+    if not key:
+        return None
+    raw = key.strip()
+    if raw in CORPUS_BY_ID:
+        return CORPUS_BY_ID[raw]
+    if raw.upper() in CORPUS_BY_ID:
+        return CORPUS_BY_ID[raw.upper()]
+    wanted = _norm_key(raw)
+    for norm in CORPUS:
+        if _norm_key(norm.abbr) == wanted or _norm_key(norm.name) == wanted:
+            return norm
+    return None
+
+
+def valid_abbreviations() -> str:
+    return ", ".join(norm.abbr for norm in CORPUS)
+
+
+_ARTICLE_RE = re.compile(r"^(?:art(?:iculo|\.)?\s*)?(\d+)(?:\s*(bis|ter|quater))?$")
+
+
+def find_article(
+    conn: sqlite3.Connection, norm_id: str, articulo: str
+) -> Optional[sqlite3.Row]:
+    """Resolve an article number, block id or title within one norm."""
+    key = (articulo or "").strip()
+    if not key:
+        return None
+    row = conn.execute(
+        "SELECT * FROM blocks WHERE norm_id = ? AND block_id = ?", (norm_id, key)
+    ).fetchone()
+    if row is not None:
+        return row
+
+    lowered = strip_accents(key.lower()).strip().rstrip(".")
+    match = _ARTICLE_RE.match(lowered)
+    rows = conn.execute(
+        "SELECT * FROM blocks WHERE norm_id = ? ORDER BY ord", (norm_id,)
+    ).fetchall()
+    if match:
+        number, suffix = match.group(1), match.group(2)
+        suffix_re = rf"(?:\s*{suffix})?" if suffix else ""
+        pattern = re.compile(rf"^art(?:iculo|\.)?\s*{number}{suffix_re}\b")
+        for row in rows:
+            if row["tipo"] != "precepto":
+                continue
+            title = strip_accents((row["title"] or "").lower()).strip()
+            if pattern.match(title):
+                return row
+        return None
+    for row in rows:
+        title = strip_accents((row["title"] or "").lower()).strip().rstrip(".")
+        if title and title == lowered:
+            return row
+    return None
+
+
+def build_toc_lines(
+    conn: sqlite3.Connection, norm_id: str
+) -> tuple[int, list[str]]:
+    """Compact table of contents: headings with their precepto counts."""
+    rows = conn.execute(
+        "SELECT tipo, title, hierarchy FROM blocks WHERE norm_id = ? ORDER BY ord",
+        (norm_id,),
+    ).fetchall()
+    total_preceptos = sum(1 for row in rows if row["tipo"] == "precepto")
+    groups: list[list[Any]] = []
+    for row in rows:
+        if row["tipo"] in ("encabezado", "cabecera"):
+            label = row["hierarchy"] or row["title"] or ""
+            groups.append([label, 0])
+        elif row["tipo"] == "precepto":
+            if not groups:
+                groups.append(["", 0])
+            groups[-1][1] += 1
+    lines = [
+        f"{label} — {count} preceptos" if label else f"{count} preceptos"
+        for label, count in groups
+        if count > 0
+    ]
+    return total_preceptos, lines
+
+
+def search_norms_rows(conn: sqlite3.Connection, query: str) -> list[sqlite3.Row]:
+    """Local catalogue search over the indexed (in-force) norms."""
+    rows = conn.execute(
+        "SELECT * FROM norms WHERE vigente = 1 ORDER BY abbr"
+    ).fetchall()
+    tokens = tokenize(query)
+    if not tokens:
+        return list(rows)
+
+    def field_tokens(row: sqlite3.Row) -> list[tuple[str, int]]:
+        norm = CORPUS_BY_ID.get(row["id"])
+        fields = [
+            (row["abbr"], 4),
+            (norm.name if norm else row["title"], 4),
+            (row["title"], 3),
+            (row["rango"], 1),
+        ]
+        out: list[tuple[str, int]] = []
+        for text, weight in fields:
+            out.extend((tok, weight) for tok in tokenize(text))
+        return out
+
+    scored: list[tuple[float, sqlite3.Row]] = []
+    for row in rows:
+        fields = field_tokens(row)
+        score = 0.0
+        for token in tokens:
+            prefix = len(token) >= 4
+            best = 0
+            for vocab, weight in fields:
+                if vocab == token or (prefix and vocab.startswith(token)):
+                    best = max(best, weight)
+            score += best
+        if score > 0:
+            scored.append((score, row))
+    scored.sort(key=lambda item: (-item[0], item[1]["abbr"]))
+    return [row for _, row in scored]
+
+
+# ──────────────────────────────────────────────
+#  Index state helpers
+# ──────────────────────────────────────────────
+
+
+def index_is_ready(db_path: Path) -> bool:
+    """True when the DB exists and has the current schema."""
+    if not db_path.exists():
+        return False
+    conn = _connect(db_path)
+    try:
+        return index_ready(conn)
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+def corpus_in_sync(db_path: Path) -> bool:
+    """True when the stored norm list matches CORPUS (abbr and id)."""
+    if not db_path.exists():
+        return False
+    conn = _connect(db_path)
+    try:
+        stored = load_norms(conn)
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+    if set(stored) != set(CORPUS_BY_ID):
+        return False
+    return all(stored[n.boe_id]["abbr"] == n.abbr for n in CORPUS)
+
+
+# ──────────────────────────────────────────────
+#  User valves and query-argument helpers
+# ──────────────────────────────────────────────
+
+
+def _user_valve(__user__: Any, name: str) -> Any:
+    """Read one UserValve value from the Open WebUI ``__user__`` payload."""
+    if not __user__:
+        return None
+    if isinstance(__user__, dict):
+        valves = __user__.get("valves")
+        if valves is None:
+            return __user__.get(name)
+    else:
+        valves = getattr(__user__, "valves", None)
+    if valves is None:
+        return None
+    if isinstance(valves, dict):
+        return valves.get(name)
+    return getattr(valves, name, None)
+
+
+def _collect_queries(query: Any, queries: Any) -> Optional[list[str]]:
+    terms: list[str] = []
+    if isinstance(queries, str):
+        queries = [queries]
+    for item in [query, *(queries or [])]:
+        if not isinstance(item, str):
+            continue
+        cleaned = " ".join(item.split())
+        if cleaned and cleaned not in terms:
+            terms.append(cleaned)
+    if not terms:
+        return None
+    return terms[:MAX_QUERIES]
+
+
+def _resolve_norms_filter(normas: Any) -> tuple[Optional[list[str]], Optional[str]]:
+    if normas is None:
+        return None, None
+    if isinstance(normas, str):
+        normas = [normas]
+    ids: list[str] = []
+    for item in normas:
+        norm = resolve_norm(str(item))
+        if norm is None:
+            return None, (
+                f"Error: unknown norm '{item}'. "
+                f"Valid abbreviations: {valid_abbreviations()}."
+            )
+        if norm.boe_id not in ids:
+            ids.append(norm.boe_id)
+    return (ids or None), None
