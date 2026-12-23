@@ -41,14 +41,14 @@ Código Penal Militar, criminal liability of minors. Identifiers:
 ## Methods
 
 ```
-boe_search(query=None, queries=None, normas=None, limit=3, max_chars=None)
-boe_get_article(norma, articulo, max_chars=None)
-boe_get_toc(norma)
+boe_search(query=None, queries=None, norms=None, limit=3, max_chars=None)
+boe_get_article(norm, article, max_chars=None)
+boe_get_toc(norm)
 boe_search_norms(query)
 boe_refresh_index()
 ```
 
-- `boe_search` — up to `limit` articles with their text. `normas` restricts by
+- `boe_search` — up to `limit` articles with their text. `norms` restricts by
   abbreviation (`["CC", "CP"]`), BOE id or name. `queries` resolves several
   queries in one call with deduplicated hits. Strict all-terms matching is
   followed by a relaxed OR search (non-stopword terms, Spanish stemmer, synonym

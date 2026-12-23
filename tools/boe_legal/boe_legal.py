@@ -210,7 +210,7 @@ class Tools:
         self,
         query: Optional[str] = None,
         queries: Optional[list[str]] = None,
-        normas: Optional[list[str]] = None,
+        norms: Optional[list[str]] = None,
         limit: int = DEFAULT_LIMIT,
         max_chars: Optional[int] = None,
         __event_emitter__: Any = None,
@@ -221,7 +221,7 @@ class Tools:
 
         :param query: A legal question or keywords, in Spanish.
         :param queries: Several queries to resolve in one call; hits are deduplicated.
-        :param normas: Optional norm abbreviations to restrict the search (e.g. ["CC", "CP"]).
+        :param norms: Optional norm abbreviations to restrict the search (e.g. ["CC", "CP"]).
         :param limit: Maximum articles returned per query (1-10, default 3).
         :param max_chars: Maximum characters in the result (capped at 32768).
         """
@@ -242,7 +242,7 @@ class Tools:
             db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             try:
-                norm_ids, filter_error = _resolve_norms_filter(conn, normas)
+                norm_ids, filter_error = _resolve_norms_filter(conn, norms)
                 if filter_error:
                     return filter_error
                 infos = {
@@ -271,8 +271,8 @@ class Tools:
 
     async def boe_get_article(
         self,
-        norma: str,
-        articulo: str,
+        norm: str,
+        article: str,
         max_chars: Optional[int] = None,
         __event_emitter__: Any = None,
         __user__: Any = None,
@@ -280,33 +280,33 @@ class Tools:
     ) -> str:
         """Return the full text of one article of a norm in force.
 
-        :param norma: Norm abbreviation (e.g. "CE", "CC", "CP") or BOE id.
-        :param articulo: Article number ("12"), block id ("a12") or provision title.
+        :param norm: Norm abbreviation (e.g. "CE", "CC", "CP") or BOE id.
+        :param article: Article number ("12"), block id ("a12") or provision title.
         :param max_chars: Maximum characters in the result (capped at 32768).
         """
         verbose = self._verbose_enabled()
         try:
             budget = self._budget(max_chars, __user__)
             await self._emit_status(
-                __event_emitter__, f"Looking up {norma}…", verbose=verbose
+                __event_emitter__, f"Looking up {norm}…", verbose=verbose
             )
             db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             try:
-                row = resolve_norm(conn, norma)
+                row = resolve_norm(conn, norm)
                 if row is None:
                     return (
-                        f"Error: unknown norm '{norma}'. "
+                        f"Error: unknown norm '{norm}'. "
                         f"Valid abbreviations: {valid_abbreviations(conn)}."
                     )
                 if not row["vigente"]:
                     return (
                         f"Error: {row['name']} ({row['abbr']}) is no longer in force."
                     )
-                block = find_article(conn, row["id"], articulo)
+                block = find_article(conn, row["id"], article)
                 if block is None:
                     return (
-                        f"Error: article '{articulo}' not found in {row['name']} "
+                        f"Error: article '{article}' not found in {row['name']} "
                         f"({row['abbr']}). Use boe_get_toc or boe_search."
                     )
                 out = format_article_block(
@@ -335,7 +335,7 @@ class Tools:
 
     async def boe_get_toc(
         self,
-        norma: str,
+        norm: str,
         max_chars: Optional[int] = None,
         __event_emitter__: Any = None,
         __user__: Any = None,
@@ -343,7 +343,7 @@ class Tools:
     ) -> str:
         """Return the table of contents of a norm in force: headings with their article counts.
 
-        :param norma: Norm abbreviation (e.g. "CC") or BOE id.
+        :param norm: Norm abbreviation (e.g. "CC") or BOE id.
         :param max_chars: Maximum characters in the result (capped at 32768).
         """
         try:
@@ -351,10 +351,10 @@ class Tools:
             db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             try:
-                row = resolve_norm(conn, norma)
+                row = resolve_norm(conn, norm)
                 if row is None:
                     return (
-                        f"Error: unknown norm '{norma}'. "
+                        f"Error: unknown norm '{norm}'. "
                         f"Valid abbreviations: {valid_abbreviations(conn)}."
                     )
                 if not row["vigente"]:
@@ -397,7 +397,7 @@ class Tools:
                 lines = []
                 for row in rows:
                     info = norm_info_from_row(row)
-                    rango = row["rango"] or "norma"
+                    rango = row["rango"] or "norm"
                     lines.append(
                         f"**{info.name} ({info.abbr})** — {rango}"
                         f" · {info.boe_id} · act. {info.updated or 'desconocida'}"
@@ -1702,10 +1702,10 @@ _ARTICLE_RE = re.compile(r"^(?:art(?:iculo|\.)?\s*)?(\d+)(?:\s*(bis|ter|quater))
 
 
 def find_article(
-    conn: sqlite3.Connection, norm_id: str, articulo: str
+    conn: sqlite3.Connection, norm_id: str, article: str
 ) -> Optional[sqlite3.Row]:
     """Resolve an article number, block id or title within one norm."""
-    key = (articulo or "").strip()
+    key = (article or "").strip()
     if not key:
         return None
     row = conn.execute(
@@ -1841,14 +1841,14 @@ def _collect_queries(query: Any, queries: Any) -> Optional[list[str]]:
 
 
 def _resolve_norms_filter(
-    conn: sqlite3.Connection, normas: Any
+    conn: sqlite3.Connection, norms: Any
 ) -> tuple[Optional[list[str]], Optional[str]]:
-    if normas is None:
+    if norms is None:
         return None, None
-    if isinstance(normas, str):
-        normas = [normas]
+    if isinstance(norms, str):
+        norms = [norms]
     ids: list[str] = []
-    for item in normas:
+    for item in norms:
         row = resolve_norm(conn, str(item))
         if row is None:
             return None, (

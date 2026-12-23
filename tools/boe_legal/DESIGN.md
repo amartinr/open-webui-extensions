@@ -237,11 +237,11 @@ lookups return `Error: <norm> is no longer in force`. Every hit carries
 All methods are async. Docstrings follow the Open WebUI contract: reST
 `:param name:` directives, one per parameter, single-line descriptions.
 
-### `boe_search(query=None, queries=None, normas=None, limit=3, max_chars=None)`
+### `boe_search(query=None, queries=None, norms=None, limit=3, max_chars=None)`
 
 - Returns up to `limit` articles with their text.
 - `queries`: list of queries resolved in one call; hits deduplicated.
-- `normas`: abbreviations (or BOE ids or display names) restricting the search.
+- `norms`: abbreviations (or BOE ids or display names) restricting the search.
 - Matching: strict all-terms match first. If fewer than `limit` results are
   found, the query is relaxed to an OR over its non-stopword terms, expanded
   with a query-side Spanish stemmer (`consumirlas` → `consum`) and the synonym
@@ -268,12 +268,12 @@ BOE-A-1889-4763 · https://www.boe.es/buscar/act.php?id=BOE-A-1889-4763
   total cap trims the body, the citation footer is preserved. No retry hints or
   cursors are emitted.
 
-### `boe_get_article(norma, articulo, max_chars=None)`
+### `boe_get_article(norm, article, max_chars=None)`
 
 Article number (`12`), block id (`a12`) or provision title. Derogated articles
 are returned marked `[derogado]`.
 
-### `boe_get_toc(norma)`
+### `boe_get_toc(norm)`
 
 Table of contents: headings with their precepto counts, no article text.
 
@@ -336,7 +336,7 @@ Offline suite (`pytest tools/boe_legal/test/`), HTTP via `httpx.MockTransport`.
 - Parsing: metadata, in-force predicate, latest version, vacatio legis,
   derogated articles, hierarchy, headings excluded from FTS.
 - Search: FTS5 and BM25 fallback, ranking, accents/prefixes, relaxation,
-  stemming, synonym lexicon, `normas` filter, multi-query dedupe, token budget,
+  stemming, synonym lexicon, `norms` filter, multi-query dedupe, token budget,
   `Size` markers, citation footer preservation.
 - Storage: schema, idempotent replace, FTS integrity, FTS5 fallback, no files
   beyond `boe_index.db` and `boe_synonyms.json`.

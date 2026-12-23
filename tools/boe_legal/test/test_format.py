@@ -113,7 +113,7 @@ def test_default_search_limit_is_three(tmp_path, monkeypatch):
         ),
     )
     deploy.build(tmp_path)
-    out = asyncio.run(bl.Tools().boe_search("edad", normas=["CC"]))
+    out = asyncio.run(bl.Tools().boe_search("edad", norms=["CC"]))
     assert out.count("**Código Civil") == 1
     out_all = asyncio.run(bl.Tools().boe_search("edad"))
     assert out_all.count("vigente · act.") == bl.DEFAULT_LIMIT == 3

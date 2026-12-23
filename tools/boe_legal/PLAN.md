@@ -92,7 +92,7 @@ of minors (DESIGN §1).
 
 - [x] Corpus moved out of the runtime module to `boe_corpus.json`, loaded by
       `build_index.py`; `norms` stores `abbr`/`name`/`title` (schema version 2).
-- [x] Runtime resolves norms (`norma`, `normas`, error listings) and refreshes
+- [x] Runtime resolves norms (`norm`, `norms`, error listings) and refreshes
       from the database; no BOE identifiers remain in `boe_legal.py`.
 - [x] Corpus file validation tests (25 unique entries, malformed/duplicate
       rejection).

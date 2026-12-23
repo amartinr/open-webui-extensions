@@ -38,7 +38,7 @@ def test_warm_search_never_touches_the_network(tmp_path, monkeypatch):
     build_index(tmp_path, monkeypatch, fake)
     tools = boe_legal.Tools()
     _forbid_network(monkeypatch)
-    out = run(tools.boe_search("mayoria de edad", normas=["CC"]))
+    out = run(tools.boe_search("mayoria de edad", norms=["CC"]))
     assert "La mayoria de edad" in out
 
 
@@ -68,7 +68,7 @@ def test_corrupt_database_is_reported_and_replaced_by_the_deployment_build(
     db.write_bytes(b"this is not a sqlite database")
     tools = boe_legal.Tools()
     _mock_client(monkeypatch, fake)
-    out = run(tools.boe_search("mayoria de edad", normas=["CC"]))
+    out = run(tools.boe_search("mayoria de edad", norms=["CC"]))
     assert out.startswith("Error: ")  # sqlite error surfaced as plain text
     # the deployment builder replaces the corrupt file
     monkeypatch.setattr(
@@ -76,7 +76,7 @@ def test_corrupt_database_is_reported_and_replaced_by_the_deployment_build(
         lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(fake)),
     )
     deploy.build(db.parent)
-    assert "La mayoria de edad" in run(tools.boe_search("mayoria de edad", normas=["CC"]))
+    assert "La mayoria de edad" in run(tools.boe_search("mayoria de edad", norms=["CC"]))
 
 
 def test_missing_index_fails_without_writing_anything(tmp_path, monkeypatch):
@@ -127,7 +127,7 @@ def test_1000_searches_do_not_grow_memory(tmp_path, monkeypatch):
 
     async def main():
         for _ in range(20):  # warm-up
-            await tools.boe_search("mayoria de edad arrendamiento", normas=["CC"])
+            await tools.boe_search("mayoria de edad arrendamiento", norms=["CC"])
         tracemalloc.start()
         before = tracemalloc.take_snapshot()
         for i in range(1000):
@@ -213,4 +213,4 @@ def test_no_temp_or_wal_files_after_failed_refresh(tmp_path, monkeypatch):
     assert "25 metadata checks failed" in out
     assert sorted(os.listdir(db.parent)) == ["boe_index.db", "boe_synonyms.json"]
     # existing data still serves afterwards
-    assert "mayoria de edad" in run(tools.boe_search("mayoria de edad", normas=["CC"])).lower()
+    assert "mayoria de edad" in run(tools.boe_search("mayoria de edad", norms=["CC"])).lower()
