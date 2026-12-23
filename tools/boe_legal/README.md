@@ -80,6 +80,31 @@ characters (with its own `Size: X of Y (truncated)` line) and the whole output
 is capped by `max_chars` (8 000 by default; the citations footer is kept when
 the body has to be trimmed). No retry hint or cursor is ever added.
 
+## Install in Open WebUI
+
+1. **Workspace → Tools → +** and paste `boe_legal.py` (the module is
+   self-contained; Open WebUI parses its frontmatter for name/id/description
+   and installs `httpx` automatically from `requirements`).
+2. Save. Open WebUI creates `<DATA_DIR>/cache/tools/<tool_id>/` on first use.
+3. Enable the tool for the model (**Workspace → Models → Edit → Tools**) or
+   toggle it in the chat's tool selector.
+4. Optional: copy `boe_synonyms.json` next to the database
+   (`<DATA_DIR>/cache/tools/<tool_id>/boe_synonyms.json`) to get synonym
+   expansion (`alquiler → arrendamiento`, `sueldo → salario`, …). Without the
+   file the stemmer and OR relaxation still work; the format is documented in
+   the file itself.
+5. First call builds the index inline (~25 norms, 5-15 s; the UI shows
+   "Searching the BOE index…" when `verbose` is on). Later calls never touch
+   the network.
+
+Quick agent check after wiring it up — ask:
+
+> *"¿Qué dice el Código Civil sobre el usufructo de bienes fungibles?"*
+
+The model should call `search` once and answer with `art. 482 CC` (plus the
+related arts. 337 and 1545) citing `BOE-A-1889-4763`; the tool result carries
+the text and the citation URL.
+
 ## Requirements
 
 Installed automatically by Open WebUI on first load:

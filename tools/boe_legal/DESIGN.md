@@ -431,6 +431,14 @@ suite.
 - Error paths: unknown abbreviation, missing article, BOE failure on cold
   start, corrupt DB → rebuild.
 
+**Open WebUI integration contract (`test_openwebui_compat.py`, offline):**
+the module source is `exec()`ed into a fresh module without `__file__` (how
+Open WebUI loads tools from the DB), `_cache_root()` resolves through
+`open_webui.config.CACHE_DIR`, valve schemas/defaults match, public methods are
+async and accept `__event_emitter__`/`__user__`/`__id__`, and the only
+third-party imports are the declared `httpx` (plus bundled `pydantic` and the
+guarded `open_webui`).
+
 **Live suite (skipped unless `BOE_LIVE=1`):**
 
 - At most **3 requests** per run (e.g. `metadatos` of CE, `/texto` of CE,
