@@ -313,8 +313,8 @@ deployment error if the database is missing.
 | No threads, executors, timers or `atexit` handlers | Nothing outlives the call or pins the instance |
 | Updates in one transaction; no temporary files | Two files on disk: `boe_index.db`, `boe_synonyms.json` |
 
-Reference values: CC parse 0.05 s, index build 17 ms, index size 1.7 MB, FTS
-query < 1 ms, 25-norm database ≈ 17 MB.
+Reference values: CC parse 0.05 s, index build 17 ms, FTS query < 1 ms;
+index size ≈ 1.7 MB per norm, ≈ 17 MB for the 25-norm database.
 
 ## 8. Error model
 
