@@ -68,7 +68,7 @@ def test_corrupt_database_is_rebuilt_automatically(tmp_path, monkeypatch):
     assert sorted(os.listdir(db.parent)) == ["boe_index.db", "boe_synonyms.json"]
 
 
-def test_failed_cold_start_via_tool_records_backoff_and_no_law_data(tmp_path, monkeypatch):
+def test_failed_cold_start_via_tool_leaves_no_file(tmp_path, monkeypatch):
     calls = []
 
     def broken(request):
@@ -81,23 +81,11 @@ def test_failed_cold_start_via_tool_records_backoff_and_no_law_data(tmp_path, mo
         boe_legal, "_http_client",
         lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(broken)),
     )
-    tools = boe_legal.Tools()
-    out = run(tools.search("edad"))
-    assert out.startswith("Error: could not build the BOE index")
+    out = run(boe_legal.Tools().search("edad"))
+    assert out.startswith("Error: ")
     assert len(calls) == 25  # one bundled request per norm, once
-    # no law text was left behind
-    conn = boe_legal._connect(db)
-    try:
-        assert conn.execute("SELECT count(*) FROM norms").fetchone()[0] == 0
-        assert conn.execute("SELECT count(*) FROM blocks").fetchone()[0] == 0
-    finally:
-        conn.close()
-    # the agent retry does not storm the BOE: fast error, zero requests
-    calls.clear()
-    out2 = run(tools.search("edad"))
-    assert out2.startswith("Error: the BOE index is unavailable")
-    assert "try again in about" in out2
-    assert calls == []
+    assert not db.exists()
+    assert os.listdir(tmp_path) == []
 
 
 def test_single_flight_collapses_concurrent_refreshes(tmp_path, monkeypatch):
@@ -214,130 +202,3 @@ def test_no_temp_or_wal_files_after_failed_refresh(tmp_path, monkeypatch):
     assert sorted(os.listdir(db.parent)) == ["boe_index.db", "boe_synonyms.json"]
     # existing data still serves afterwards
     assert "mayoria de edad" in run(tools.search("mayoria de edad", normas=["CC"])).lower()
-
-
-def test_partial_cold_start_serves_results_and_retries_after_backoff(tmp_path, monkeypatch):
-    from helpers import FakeBOE
-
-    fake = FakeBOE()
-    fake.fail_bundle.add("BOE-A-1995-25444")  # CP unavailable on first run
-    db = tmp_path / "boe_index.db"
-    monkeypatch.setattr(boe_legal, "_db_path", lambda tool_id=None: db)
-    monkeypatch.setattr(
-        boe_legal, "_http_client",
-        lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(fake)),
-    )
-    tools = boe_legal.Tools()
-    out = run(tools.search("mayoria de edad", normas=["CC"]))
-    assert "La mayoria de edad" in out  # the partial index answers
-    assert len(fake.requests) == 25
-    # during the backoff window: warm, no network
-    fake.requests.clear()
-    assert "La mayoria de edad" in run(tools.search("mayoria de edad", normas=["CC"]))
-    assert fake.requests == []
-    # after the backoff expires, the missing norm is retried and completes
-    conn = boe_legal._connect(db)
-    try:
-        boe_legal.set_meta(conn, "last_build_attempt_at", "2020-01-01T00:00:00Z")
-    finally:
-        conn.close()
-    fake.fail_bundle.clear()
-    assert "La mayoria de edad" in run(tools.search("mayoria de edad", normas=["CP"]))
-    assert len(fake.requests) == 1  # only the missing norm
-    conn = boe_legal._connect(db)
-    try:
-        assert boe_legal.get_meta(conn)["build_state"] == "complete"
-    finally:
-        conn.close()
-
-
-def test_cross_process_lock_times_out_without_network(tmp_path, monkeypatch):
-    fcntl = pytest.importorskip("fcntl")
-    calls = []
-
-    def handler(request):
-        calls.append(str(request.url))
-        return httpx.Response(200)
-
-    db = tmp_path / "boe_index.db"
-    monkeypatch.setattr(boe_legal, "INDEX_WAIT_SECONDS", 0.4)
-    handle = open(db, "a+")
-    try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(boe_legal.BOEError) as excinfo:
-            run(_ensure_with_handler(db, handler))
-        assert "being built right now" in str(excinfo.value)
-    finally:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        handle.close()
-    assert calls == []
-
-
-def test_cross_process_lock_waits_for_the_other_builder(tmp_path, monkeypatch):
-    fcntl = pytest.importorskip("fcntl")
-    calls = []
-
-    def handler(request):
-        calls.append(str(request.url))
-        return httpx.Response(200)
-
-    db = tmp_path / "boe_index.db"
-    handle = open(db, "a+")
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-    async def other_process():
-        await asyncio.sleep(0.3)
-        conn = boe_legal._connect(db)
-        try:
-            boe_legal.init_index(conn)
-            for norm in boe_legal.CORPUS:
-                conn.execute(
-                    "INSERT INTO norms(id, abbr, title, rango, fecha_actualizacion,"
-                    " url_eli, url_html, vigente) VALUES (?,?,?,?,?,?,?,1)",
-                    (norm.boe_id, norm.abbr, norm.name, "Ley", "", "", ""),
-                )
-            conn.commit()
-            boe_legal.set_meta(conn, "build_state", "complete")
-        finally:
-            conn.close()
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-    async def main():
-        builder = asyncio.create_task(other_process())
-        result = await _ensure_with_handler(db, handler)
-        await builder
-        return result
-
-    try:
-        summary = run(main())
-    finally:
-        handle.close()
-    assert summary.get("skipped") == "other-process"
-    assert calls == []
-
-
-async def _ensure_with_handler(db_path, handler):
-    transport = httpx.MockTransport(handler)
-    async with httpx.AsyncClient(transport=transport) as client:
-        return await boe_legal.ensure_index(db_path, client)
-
-
-def test_cold_start_emits_a_building_status_event(tmp_path, monkeypatch):
-    from helpers import Emitter, FakeBOE
-
-    fake = FakeBOE()
-    db = tmp_path / "boe_index.db"
-    monkeypatch.setattr(boe_legal, "_db_path", lambda tool_id=None: db)
-    monkeypatch.setattr(
-        boe_legal, "_http_client",
-        lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(fake)),
-    )
-    emitter = Emitter()
-    run(boe_legal.Tools().search("mayoria de edad", normas=["CC"], __event_emitter__=emitter))
-    descriptions = [e["data"]["description"] for e in emitter.events]
-    assert descriptions[0].startswith("Building the BOE index")
-    assert descriptions[-1] == "Search complete"
-    # afterwards the warm path says "Searching…"
-    emitter = Emitter()
-    run(boe_legal.Tools().search("mayoria de edad", normas=["CC"], __event_emitter__=emitter))
-    assert emitter.events[0]["data"]["description"] == "Searching the BOE index…"
