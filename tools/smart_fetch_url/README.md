@@ -26,6 +26,7 @@ Installed automatically by Open WebUI on first load:
 - `curl_cffi` - TLS/HTTP2 fingerprinting
 - `trafilatura` - content extraction
 - `selectolax` - HTML parsing fallback
+- `pypdf` - PDF text extraction
 
 ## Usage
 
