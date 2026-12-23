@@ -50,10 +50,13 @@ def main(argv=None) -> int:
     )
     args = parser.parse_args(argv)
     summary = build(args.dest, timeout_ms=args.timeout_ms)
-    print(
-        f"built {summary['built']} norms ({summary['indexed']} in force) "
-        f"into {args.dest}"
-    )
+    if summary.get("built"):
+        print(
+            f"built {summary['built']} norms "
+            f"({summary.get('indexed', 0)} in force) into {args.dest}"
+        )
+    else:
+        print(f"index already up to date in {args.dest}")
     return 0
 
 

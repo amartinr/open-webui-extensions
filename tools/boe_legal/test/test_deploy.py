@@ -43,3 +43,6 @@ def test_cli_main_prints_summary(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "built 25 norms (25 in force)" in out
     assert (dest / "boe_index.db").exists()
+    # a second run is warm and reports it
+    assert build_index.main(["--dest", str(dest)]) == 0
+    assert "already up to date" in capsys.readouterr().out
