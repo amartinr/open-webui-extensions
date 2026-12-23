@@ -43,9 +43,8 @@ def test_search_no_match_and_bad_arguments(tools):
     assert "No articles found" in run(t.boe_search("zzzz", norms=["CC"]))
     assert run(t.boe_search()).startswith("Error: provide")
     bad = run(t.boe_search("edad", norms=["NOPE"]))
-    assert bad.startswith("Error: unknown norm 'NOPE'")
-    assert "CC, CCom, CE" in bad  # abbreviations from the index, sorted
-    assert "boe_search, boe_get_article and boe_get_toc" in bad
+    assert bad.startswith("Error: no norm in force matches 'NOPE'")
+    assert "boe_search_norms" in bad
 
 
 def test_search_respects_limit_and_max_chars(tools):
@@ -85,14 +84,12 @@ def test_get_article_by_number_block_id_and_title(tools):
 def test_get_article_errors(tools):
     t, _ = tools
     bad = run(t.boe_get_article("NOPE", "1"))
-    assert bad.startswith("Error: unknown norm 'NOPE'")
-    assert "display names" in bad and "boe_get_article" in bad
+    assert bad.startswith("Error: no norm in force matches 'NOPE'")
     assert "boe_search_norms" in bad
     missing = run(t.boe_get_article("CC", "999"))
     assert missing.startswith("Error: article '999' not found")
     assert "boe_search" in missing and "boe_get_toc" in missing
     assert 'Examples: "Articulo 1"' in missing
-    assert "Valid abbreviations" not in missing
 
 
 def test_unindexed_boe_id_fetches_article_toc_and_search_on_demand(tools):

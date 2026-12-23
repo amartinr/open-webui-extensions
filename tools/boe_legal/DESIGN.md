@@ -75,7 +75,7 @@ instead. The HTML page is discarded because:
 - Unindexed norms are resolved by BOE id, or, when the input is not a BOE id
   and does not resolve locally, by title/name via one listing `query` request
   restricted by the four-condition in-force predicate, then validated with
-  `/metadatos` *(planned, iteration 10; §3.1)*.
+  `/metadatos` (§3.1).
 - `boe_search` fetches one `/id/{id}` bundle per unindexed BOE id in `norms`
   (up to 4 ids per call). `boe_get_toc` fetches the same bundle because the
   flat `texto/indice` lacks hierarchy. `boe_get_article` uses the lightweight
@@ -141,7 +141,7 @@ personas con discapacidad, Ley 60/2003 arbitraje, Ley 3/1991 competencia
 desleal, Ley 15/2007 defensa de la competencia, Ley 17/2001 marcas, Ley
 24/2015 patentes.
 
-### 3.1 On-demand norm resolution (planned, iteration 10)
+### 3.1 On-demand norm resolution
 
 The local index still covers the 27-norm corpus; discovery does not crawl the
 catalogue. When `boe_search` (`norms`), `boe_get_article` or `boe_get_toc`
@@ -164,10 +164,9 @@ not a BOE id, the tool issues one listing query:
   returned in the listing payload.
 - The resolved norm is then served on demand like an unindexed BOE id (no
   database write).
-- `boe_search_norms` keeps searching the local catalogue; when a non-empty
-  query has no local hits it may add up to 5 remote title matches marked as
-  not indexed (best effort: a listing failure does not hide the local
-  result).
+- `boe_search_norms` keeps searching the local catalogue; a best-effort
+  remote title fallback for non-empty queries with no local hits (up to 5
+  matches marked as not indexed) is still *(planned)*.
 
 ## 4. Index
 
@@ -282,7 +281,7 @@ norm resolved through the listing is still validated with `/metadatos`.
 | Deployment build (`build_index.py`) | Rebuilds the database from scratch from `boe_corpus.json`: one `/id/{id}` request per norm (metadatos + texto), in-memory parse, index; seeds `boe_synonyms.json` if absent. Locates `boe_legal.py` via `--module`, script directory, `--dest`, cwd, or `<DATA_DIR>/cache/tools/*/boe_legal.py` | 27 requests, ~4 s |
 | Index file missing | Lookup fails with `Error: BOE index not found at <path>; build it at deployment time with build_index.py`; no request, no file created | 0 |
 | Lookup (`boe_search`, `boe_get_article`, `boe_get_toc`, `boe_search_norms`) | Read-only SQLite query; the only index check is that the file exists | < 1 ms local query |
-| Unindexed norm name/title lookup *(planned, iteration 10)* | One listing `query` request with the four-condition predicate (`limit=5`), resolve a unique or exact title match, then fetch and validate the norm; no DB write | 1 listing request + 1 `/metadatos` + the subsequent on-demand fetch; errors as plain `Error: …` |
+| Unindexed norm name/title lookup | One listing `query` request with the four-condition predicate (`limit=5`), resolve a unique or exact title match, then fetch and validate the norm; no DB write | 1 listing request + 1 `/metadatos` + the subsequent on-demand fetch; errors as plain `Error: …` |
 | Unindexed BOE id in `boe_search` norms filter and `boe_get_toc` | Fetch `/id/{id}` from the BOE API, check the in-force predicate, parse in memory, serve from the bounded per-instance LRU cache (max 8 entries / 8 MiB estimated); no DB write. `boe_search` ranks the fetched blocks in memory with the same strict-then-relaxed matching rules | 1 request per norm on cache miss, 0 on hit; errors are returned as plain `Error: …` |
 | Unindexed BOE id in `boe_get_article` *(planned, iteration 10)* | If the full norm is cached, serve from it; otherwise `/metadatos` + `/texto/indice` + `/texto/bloque/{bloque}` (latest version), validate in force; fall back to the `/id/{id}` bundle when the article cannot be mapped from the index; the light path does not write the full-norm LRU cache | 3 requests on cache miss (CE ~55 kB, CC ~632 kB) vs 1 request (CC 3.4 MB); fallback bundle as above |
 | `boe_search` without unindexed BOE ids in `norms` (and without unresolved norm names) | Searches the local index only; never fetches | 0 |
@@ -311,8 +310,8 @@ All methods are async. Docstrings follow the Open WebUI contract: reST
   Unindexed BOE ids (up to 4 per call) are fetched on demand, checked as in
   force, and searched in memory with the same matching rules; mixing indexed
   and unindexed ids in one filter is allowed. A display name or title not in
-  the local database is resolved via the listing query *(planned, iteration
-  10; §3.1)*, still subject to the 4-id remote cap.
+  the local database is resolved via the listing query (§3.1), still subject
+  to the 4-id remote cap.
 - Matching: strict all-terms match first. If fewer than `limit` results are
   found, the query is relaxed to an OR over its non-stopword terms, expanded
   with a query-side Spanish stemmer (`consumirlas` → `consum`) and the synonym
@@ -383,7 +382,7 @@ Table of contents: headings with their precepto counts, no article text and no
 individual article titles. An unindexed BOE id is fetched on demand from
 `/id/{id}`, checked as in force, and cached in memory. The flat `texto/indice`
 is not enough to rebuild the hierarchy, so the full bundle is still used; a
-title/name can be resolved via the listing query *(planned, iteration 10)*.
+title/name can be resolved via the listing query (§3.1).
 
 ### `boe_search_norms(query)`
 
@@ -430,16 +429,19 @@ budget ≤ 8 MiB per tool instance.
 
 - All failures are returned as plain-text `Error: …` results. No
   `chat:message:error` events.
-- Unknown norm: message listing valid abbreviations and accepted identifier
-  forms (BOE ids are fetched on demand by `boe_search`, `boe_get_article` and
-  `boe_get_toc`; titles/names are resolved via the listing query *(planned,
-  iteration 10)*; `boe_search_norms` lists the indexed ones).
-- Listing discovery no match or ambiguous match (planned):
-  `Error: no norm in force matches '<input>'` and
+- Unknown norm: no-match error
+  `Error: no norm in force matches '<input>'. Use boe_search_norms to find
+  indexed norms, or pass a BOE id (BOE-A-YYYY-NNNNN).` and ambiguous error
   `Error: ambiguous norm '<input>'; candidates: <up to 3 id — title>`.
-- Listing query failure or unexpected HTTP status: plain `Error: …` including
-  the status; unknown `query` fields are prevented by an allowlist (the API
-  returns HTTP 500 for them).
+  Accepted forms: abbreviations, display names/titles and BOE ids (unindexed
+  BOE ids are fetched on demand by `boe_search`, `boe_get_article` and
+  `boe_get_toc`; titles/names are resolved via the listing query, §3.1;
+  `boe_search_norms` lists the indexed ones).
+- Listing query failure or unexpected HTTP status:
+  `Error: could not resolve norm '<input>': <cause>` including the status;
+  resolved id failures reuse `Error: could not fetch BOE id '…': <cause>` and
+  the not-in-force message. Unknown `query` fields are prevented by building
+  only allowlisted fields (the API returns HTTP 500 for them).
 - More than 4 unindexed BOE ids in one `boe_search` filter:
   `Error: boe_search can fetch at most 4 unindexed BOE ids per call; narrow the norms filter.`
 - On-demand fetch failure: `Error: could not fetch BOE id '…': <cause>`.
@@ -476,7 +478,7 @@ Offline suite (`pytest tools/boe_legal/test/`), HTTP via `httpx.MockTransport`.
   block search parity with the indexed BM25 path, cap of 4 remote ids per
   search, LRU/entry/byte eviction, clear fetch and not-in-force errors,
   `httpx.MockTransport` only.
-- Norm discovery (planned): percent-encoded listing query shape, allowlisted
+- Norm discovery: percent-encoded listing query shape, allowlisted
   fields, `limit=5`, four-condition in-force predicate, unique/exact/ambiguous/
   no-match resolution, `/metadatos` revalidation, listing 400/404/500 errors,
   no fetch when the local index resolves the norm, `boe_search_norms` remote
@@ -503,9 +505,9 @@ Offline suite (`pytest tools/boe_legal/test/`), HTTP via `httpx.MockTransport`.
   parameters on single lines.
 
 Live suite (skipped unless `BOE_LIVE=1`): 3 requests total (CE metadatos, CE
-block `a12`, CE full text), no loops or retries. When discovery and the
-lightweight article path are implemented, one listing query and one CE block
-request may be added.
+block `a12`, CE full text), no loops or retries. The listing query and the
+CE block request of the lightweight article path may be added when that path
+is implemented.
 
 ## 10. References
 

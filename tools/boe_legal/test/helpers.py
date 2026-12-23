@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import date
+from xml.sax.saxutils import escape
 
 import httpx
 
@@ -41,6 +42,38 @@ def meta_xml(boe_id, updated="20261104T091715Z", agotada="N", derog="N"):
 </response>""".encode()
 
 
+def listing_xml(items):
+    """Build a listing response from ``(id, title)`` or dict entries."""
+    parts = []
+    for item in items:
+        if isinstance(item, dict):
+            boe_id = item["id"]
+            title = item.get("title", f"Norma {boe_id}")
+            agotada = item.get("agotada", "N")
+            estado = item.get("estado", "3")
+        else:
+            boe_id, title = item
+            agotada, estado = "N", "3"
+        parts.append(
+            f"""    <item>
+      <fecha_actualizacion>20261223T123152Z</fecha_actualizacion>
+      <identificador>{boe_id}</identificador>
+      <ambito codigo="1">Estatal</ambito>
+      <departamento codigo="1">Departamento</departamento>
+      <rango codigo="1300">Ley</rango>
+      <titulo>{escape(title)}</titulo>
+      <vigencia_agotada>{agotada}</vigencia_agotada>
+      <estado_consolidacion codigo="{estado}">x</estado_consolidacion>
+      <url_html_consolidada>https://www.boe.es/buscar/act.php?id={boe_id}</url_html_consolidada>
+    </item>"""
+        )
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        "<response><status><code>200</code><text>ok</text></status>"
+        "<data>" + "".join(parts) + "</data></response>"
+    ).encode()
+
+
 class FakeBOE:
     """Configurable BOE API stand-in with a request log."""
 
@@ -50,10 +83,18 @@ class FakeBOE:
         self.not_in_force: set[str] = set()
         self.fail_bundle: set[str] = set()
         self.fail_status: set[str] = set()
+        self.listing_hits: list = []
+        self.fail_listing = False
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         self.requests.append(url)
+        if "/id/" not in url:
+            if self.fail_listing:
+                return httpx.Response(503, text="unavailable")
+            if url.startswith(boe_legal.BOE_API_BASE):
+                return httpx.Response(200, content=listing_xml(self.listing_hits))
+            return httpx.Response(404)
         rest = url.split("/id/", 1)[1]
         boe_id = rest.split("/")[0]
         if boe_id in self.fail_status:

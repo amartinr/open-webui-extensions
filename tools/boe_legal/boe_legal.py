@@ -7,7 +7,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Answers questions about Spanish basic legislation in force using the consolidated legislation published by the AEBOE. Returns the text of the relevant article (not the whole law) with its citation, and one call can resolve several queries at once.
 required_open_webui_version: 0.9.0
 requirements: httpx
-version: 1.6.0
+version: 1.7.0
 licence: MIT
 """
 
@@ -27,6 +27,7 @@ from contextlib import closing
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, Field
@@ -59,6 +60,12 @@ REMOTE_CACHE_MAX_ENTRIES = 8
 REMOTE_CACHE_MAX_BYTES = 8 * 1024 * 1024
 # Bound on unindexed BOE ids fetched by a single boe_search call.
 MAX_REMOTE_SEARCH_NORMS = 4
+# Bounded listing query for unindexed norm resolution (DESIGN §3.1).
+LISTING_QUERY_LIMIT = 5
+LISTING_IN_FORCE_FILTER = (
+    "vigencia_agotada:N and estatus_derogacion:N and "
+    "estatus_anulacion:N and estado_consolidacion@codigo:3"
+)
 
 
 # ──────────────────────────────────────────────
@@ -195,21 +202,86 @@ class Tools:
         except BOEError as exc:
             raise BOEError(f"could not fetch BOE id '{boe_id}': {exc}") from exc
         if not meta.in_force:
-            details = (
-                f"estado_consolidacion={meta.estado_consolidacion or 'desconocido'}, "
-                f"vigencia_agotada={meta.vigencia_agotada or 'desconocido'}, "
-                f"estatus_derogacion={meta.estatus_derogacion or 'desconocido'}, "
-                f"estatus_anulacion={meta.estatus_anulacion or 'desconocido'}"
-            )
-            raise BOEError(
-                f"BOE id '{boe_id}' is not consolidated and in force ({details})"
-            )
+            raise BOEError(not_in_force_error_message(boe_id, meta))
         meta = meta._replace(
             abbr=meta.abbr or meta.boe_id,
             name=meta.name or meta.title or meta.boe_id,
         )
         self._remote_cache_put(boe_id, meta, blocks)
         return meta, blocks
+
+    async def _resolve_listing_name(self, key: str) -> str:
+        """Resolve an unindexed norm title/name to a validated BOE id."""
+        raw = " ".join(str(key).split())
+        if not raw:
+            raise BOEError("no norm in force matches ''")
+        async with _http_client(self.valves.timeout_ms) as client:
+            try:
+                hits = await fetch_listing(
+                    client, raw, sem=asyncio.Semaphore(1)
+                )
+            except BOEError as exc:
+                raise BOEError(
+                    f"could not resolve norm '{raw}': {exc}"
+                ) from exc
+            match, candidates = choose_listing_match(raw, hits)
+            if match is None:
+                if candidates:
+                    shown = "; ".join(
+                        f"{hit.boe_id} — {hit.title}"
+                        for hit in candidates[:3]
+                    )
+                    raise BOEError(
+                        f"ambiguous norm '{raw}'; candidates: {shown}"
+                    )
+                raise BOEError(
+                    f"no norm in force matches '{raw}'. Use "
+                    "boe_search_norms to find indexed norms, or pass a BOE id "
+                    "(BOE-A-YYYY-NNNNN)."
+                )
+            try:
+                meta = await fetch_metadatos(
+                    client, match.boe_id, "", sem=asyncio.Semaphore(1)
+                )
+            except BOEError as exc:
+                raise BOEError(
+                    f"could not fetch BOE id '{match.boe_id}': {exc}"
+                ) from exc
+        if not meta.in_force:
+            raise BOEError(not_in_force_error_message(match.boe_id, meta))
+        return meta.boe_id
+
+    async def _resolve_norms_filter(
+        self, conn: sqlite3.Connection, norms: Any
+    ) -> tuple[Optional[list[str]], list[str], Optional[str]]:
+        """Split ``norms`` into indexed ids and resolved unindexed BOE ids."""
+        if norms is None:
+            return None, [], None
+        if isinstance(norms, str):
+            norms = [norms]
+        ids: list[str] = []
+        remote_ids: list[str] = []
+        for item in norms:
+            raw = str(item).strip()
+            row = resolve_norm(conn, raw)
+            if row is None:
+                if _BOE_ID_RE.match(raw):
+                    boe_id = raw.upper()
+                else:
+                    boe_id = await self._resolve_listing_name(raw)
+                if boe_id not in remote_ids:
+                    remote_ids.append(boe_id)
+                continue
+            if row["id"] not in ids:
+                ids.append(row["id"])
+        if len(remote_ids) > MAX_REMOTE_SEARCH_NORMS:
+            return None, [], (
+                f"Error: boe_search can fetch at most {MAX_REMOTE_SEARCH_NORMS} "
+                "unindexed BOE ids per call; narrow the norms filter."
+            )
+        if not ids and not remote_ids:
+            return None, [], None
+        return ids, remote_ids, None
 
     async def _remote_article(
         self, boe_id: str, article: str, budget: int, offset: int = 0
@@ -317,11 +389,11 @@ class Tools:
     ) -> str:
         """Search Spanish legislation in force and return the matching articles with their text.
 
-        Each hit header shows the norm and the article identifier after "·"; that identifier is valid for boe_get_article. Searches the local index; unindexed BOE ids passed in norms are fetched on demand from the BOE API.
+        Each hit header shows the norm and the article identifier after "·"; that identifier is valid for boe_get_article. Searches the local index; unindexed BOE ids or titles/names passed in norms are resolved and fetched on demand from the BOE API.
 
         :param query: A legal question or keywords, in Spanish.
         :param queries: Several queries to resolve in one call; hits are deduplicated.
-        :param norms: Optional norm identifiers to restrict the search: abbreviations (e.g. ["CC", "CP"]), BOE ids (unindexed ones are fetched on demand) or display names.
+        :param norms: Optional norm identifiers to restrict the search: abbreviations (e.g. ["CC", "CP"]), BOE ids or display names/titles (unindexed ones are fetched on demand).
         :param limit: Maximum articles returned per query (1-10, default 3).
         :param max_chars: Maximum characters in the result (capped at 32768).
         :param offset: Character offset into the rendered result body to continue a truncated result (default 0).
@@ -344,7 +416,9 @@ class Tools:
             db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             try:
-                norm_ids, remote_ids, filter_error = _resolve_norms_filter(conn, norms)
+                norm_ids, remote_ids, filter_error = (
+                    await self._resolve_norms_filter(conn, norms)
+                )
                 if filter_error:
                     return filter_error
                 infos = {
@@ -426,9 +500,9 @@ class Tools:
     ) -> str:
         """Return the full text of one article of a norm in force.
 
-        Use the article identifier shown after "·" in boe_search headers. A BOE id not present in the local index is fetched on demand from the BOE API.
+        Use the article identifier shown after "·" in boe_search headers. A BOE id or norm title/name not present in the local index is resolved and fetched on demand from the BOE API.
 
-        :param norm: Norm abbreviation (e.g. "CC"), BOE id (e.g. "BOE-A-YYYY-NNNNN", fetched on demand if unindexed) or display name.
+        :param norm: Norm abbreviation (e.g. "CC"), BOE id (e.g. "BOE-A-YYYY-NNNNN"), display name or title (unindexed norms are fetched on demand).
         :param article: Article identifier as shown after "·" in boe_search (e.g. "460", "artículo veintidós"), block id ("a12") or provision title.
         :param max_chars: Maximum characters in the result (capped at 32768).
         :param offset: Character offset into the article text to continue a truncated article (default 0).
@@ -443,13 +517,14 @@ class Tools:
             db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             remote_id: Optional[str] = None
+            pending_name: Optional[str] = None
             try:
                 row = resolve_norm(conn, norm)
                 if row is None:
                     if _BOE_ID_RE.match(str(norm).strip()):
                         remote_id = str(norm).strip().upper()
                     else:
-                        return unknown_norm_error(conn, norm)
+                        pending_name = str(norm)
                 elif not row["vigente"]:
                     return (
                         f"Error: {row['name']} ({row['abbr']}) is no longer in force."
@@ -470,6 +545,8 @@ class Tools:
                     )
             finally:
                 conn.close()
+            if pending_name is not None:
+                remote_id = await self._resolve_listing_name(pending_name)
             if remote_id is not None:
                 out = await self._remote_article(remote_id, article, budget, offset)
                 if out.startswith("Error: "):
@@ -499,9 +576,9 @@ class Tools:
     ) -> str:
         """Return the table of contents of a norm in force: headings with their article counts.
 
-        It lists chapter/title headings only and does not show individual article titles; use boe_search to find an article identifier. A BOE id not present in the local index is fetched on demand from the BOE API.
+        It lists chapter/title headings only and does not show individual article titles; use boe_search to find an article identifier. A BOE id or norm title/name not present in the local index is resolved and fetched on demand from the BOE API.
 
-        :param norm: Norm abbreviation (e.g. "CC"), BOE id (e.g. "BOE-A-YYYY-NNNNN", fetched on demand if unindexed) or display name.
+        :param norm: Norm abbreviation (e.g. "CC"), BOE id (e.g. "BOE-A-YYYY-NNNNN"), display name or title (unindexed norms are fetched on demand).
         :param max_chars: Maximum characters in the result (capped at 32768).
         :param offset: Character offset into the table of contents to continue a truncated result (default 0).
         """
@@ -511,13 +588,14 @@ class Tools:
             db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             remote_id: Optional[str] = None
+            pending_name: Optional[str] = None
             try:
                 row = resolve_norm(conn, norm)
                 if row is None:
                     if _BOE_ID_RE.match(str(norm).strip()):
                         remote_id = str(norm).strip().upper()
                     else:
-                        return unknown_norm_error(conn, norm)
+                        pending_name = str(norm)
                 elif not row["vigente"]:
                     return (
                         f"Error: {row['name']} ({row['abbr']}) is no longer in force."
@@ -527,6 +605,8 @@ class Tools:
                     info = norm_info_from_row(row)
             finally:
                 conn.close()
+            if pending_name is not None:
+                remote_id = await self._resolve_listing_name(pending_name)
             if remote_id is not None:
                 return await self._remote_toc(remote_id, budget, offset)
             header = (
@@ -659,6 +739,33 @@ class NormMeta(NamedTuple):
         return ""
 
 
+def not_in_force_error_message(boe_id: str, meta: NormMeta) -> str:
+    """Plain error text for a norm that fails the in-force predicate."""
+    details = (
+        f"estado_consolidacion={meta.estado_consolidacion or 'desconocido'}, "
+        f"vigencia_agotada={meta.vigencia_agotada or 'desconocido'}, "
+        f"estatus_derogacion={meta.estatus_derogacion or 'desconocido'}, "
+        f"estatus_anulacion={meta.estatus_anulacion or 'desconocido'}"
+    )
+    return f"BOE id '{boe_id}' is not consolidated and in force ({details})"
+
+
+class ListingNorm(NamedTuple):
+    """One norm entry from the ``/legislacion-consolidada`` listing."""
+
+    boe_id: str
+    title: str
+    rango: str = ""
+    fecha_actualizacion: str = ""
+    vigencia_agotada: str = ""
+    estado_consolidacion: str = ""
+
+    @property
+    def advertised_in_force(self) -> bool:
+        """True when the listing fields shown do not contradict in-force."""
+        return self.vigencia_agotada == "N" and self.estado_consolidacion == "3"
+
+
 def _elem_text(elem: Optional[ET.Element], path: str) -> str:
     if elem is None:
         return ""
@@ -703,6 +810,39 @@ def parse_metadatos(xml_bytes: bytes, abbr: str, *, name: str = "") -> NormMeta:
         estatus_derogacion=_elem_text(md, "estatus_derogacion"),
         estatus_anulacion=_elem_text(md, "estatus_anulacion"),
     )
+
+
+def parse_listing(xml_bytes: bytes) -> list[ListingNorm]:
+    """Parse a BOE catalog listing response into :class:`ListingNorm` rows."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as exc:
+        raise BOEError(f"invalid listing XML: {exc}") from exc
+
+    status = _elem_text(root, "status/code")
+    if status != "200":
+        detail = _elem_text(root, "status/text") or "unexpected response"
+        raise BOEError(f"BOE listing request failed ({status}): {detail}")
+
+    out: list[ListingNorm] = []
+    for item in root.findall(".//data/item"):
+        boe_id = _elem_text(item, "identificador")
+        if not boe_id:
+            continue
+        estado = item.find("estado_consolidacion")
+        out.append(
+            ListingNorm(
+                boe_id=boe_id,
+                title=_elem_text(item, "titulo"),
+                rango=_elem_text(item, "rango"),
+                fecha_actualizacion=_elem_text(item, "fecha_actualizacion"),
+                vigencia_agotada=_elem_text(item, "vigencia_agotada"),
+                estado_consolidacion=(
+                    (estado.get("codigo") or "") if estado is not None else ""
+                ),
+            )
+        )
+    return out
 
 
 # ──────────────────────────────────────────────
@@ -1051,6 +1191,16 @@ def metadatos_url(boe_id: str) -> str:
     return f"{BOE_API_BASE}/id/{boe_id}/metadatos"
 
 
+def listing_query_url(term: str, *, limit: int = LISTING_QUERY_LIMIT) -> str:
+    """Listing URL for one bounded title query with the in-force predicate."""
+    cleaned = " ".join(str(term).split())
+    escaped = cleaned.replace("\\", "\\\\").replace('"', '\\"')
+    query = f'titulo:"{escaped}" and {LISTING_IN_FORCE_FILTER}'
+    payload = {"query": {"query_string": {"query": query}}}
+    encoded = quote(json.dumps(payload, ensure_ascii=False), safe="")
+    return f"{BOE_API_BASE}?query={encoded}&limit={int(limit)}"
+
+
 def texto_url(boe_id: str) -> str:
     return f"{BOE_API_BASE}/id/{boe_id}/texto"
 
@@ -1080,6 +1230,19 @@ async def fetch_metadatos(
     async with sem:
         raw = await _get_xml(client, metadatos_url(boe_id))
     return parse_metadatos(raw, abbr)
+
+
+async def fetch_listing(
+    client: httpx.AsyncClient,
+    term: str,
+    *,
+    sem: asyncio.Semaphore,
+    limit: int = LISTING_QUERY_LIMIT,
+) -> list[ListingNorm]:
+    """One bounded listing query restricted to norms in force."""
+    async with sem:
+        raw = await _get_xml(client, listing_query_url(term, limit=limit))
+    return parse_listing(raw)
 
 
 async def fetch_texto(
@@ -2138,6 +2301,28 @@ def _norm_key(text: str) -> str:
     return re.sub(r"[\s_\-]", "", strip_accents(text or "")).lower()
 
 
+def choose_listing_match(
+    key: str, hits: list[ListingNorm]
+) -> tuple[Optional[ListingNorm], list[ListingNorm]]:
+    """Pick a norm from listing hits; return ``(match, candidates)``.
+
+    Accepts a single result or one exact normalized title match; anything
+    else is ambiguous and returns the candidates for the error message.
+    """
+    usable = [hit for hit in hits if hit.advertised_in_force]
+    if not usable:
+        return None, []
+    wanted = _norm_key(key)
+    exact = [hit for hit in usable if _norm_key(hit.title) == wanted]
+    if len(exact) == 1:
+        return exact[0], []
+    if len(exact) > 1:
+        return None, exact
+    if len(usable) == 1:
+        return usable[0], []
+    return None, usable
+
+
 def resolve_norm(conn: sqlite3.Connection, key: str) -> Optional[sqlite3.Row]:
     """Resolve an abbreviation, BOE id, display name or title to a norm row."""
     if not key:
@@ -2160,23 +2345,7 @@ def resolve_norm(conn: sqlite3.Connection, key: str) -> Optional[sqlite3.Row]:
     return None
 
 
-def valid_abbreviations(conn: sqlite3.Connection) -> str:
-    rows = conn.execute("SELECT abbr FROM norms ORDER BY abbr").fetchall()
-    return ", ".join(row["abbr"] for row in rows)
-
-
 _BOE_ID_RE = re.compile(r"^BOE-[A-Z]-\d{4}-\d+$", re.IGNORECASE)
-
-
-def unknown_norm_error(conn: sqlite3.Connection, key: str) -> str:
-    raw = str(key).strip()
-    return (
-        f"Error: unknown norm '{raw}'. "
-        f"Valid abbreviations: {valid_abbreviations(conn)}; "
-        "BOE ids (format BOE-A-YYYY-NNNNN) are fetched on demand by "
-        "boe_search, boe_get_article and boe_get_toc; display names of indexed "
-        "norms are also accepted. Use boe_search_norms to list them."
-    )
 
 
 _ARTICLE_RE = re.compile(r"^(?:art(?:iculo|\.)?\s*)?(\d+)(?:\s*(bis|ter|quater))?$")
@@ -2390,33 +2559,3 @@ def _collect_queries(query: Any, queries: Any) -> Optional[list[str]]:
     return terms[:MAX_QUERIES]
 
 
-def _resolve_norms_filter(
-    conn: sqlite3.Connection, norms: Any
-) -> tuple[Optional[list[str]], list[str], Optional[str]]:
-    """Split the ``norms`` filter into indexed norm ids and unindexed BOE ids."""
-    if norms is None:
-        return None, [], None
-    if isinstance(norms, str):
-        norms = [norms]
-    ids: list[str] = []
-    remote_ids: list[str] = []
-    for item in norms:
-        raw = str(item).strip()
-        row = resolve_norm(conn, raw)
-        if row is None:
-            if _BOE_ID_RE.match(raw):
-                boe_id = raw.upper()
-                if boe_id not in remote_ids:
-                    remote_ids.append(boe_id)
-                continue
-            return None, [], unknown_norm_error(conn, raw)
-        if row["id"] not in ids:
-            ids.append(row["id"])
-    if len(remote_ids) > MAX_REMOTE_SEARCH_NORMS:
-        return None, [], (
-            f"Error: boe_search can fetch at most {MAX_REMOTE_SEARCH_NORMS} "
-            "unindexed BOE ids per call; narrow the norms filter."
-        )
-    if not ids and not remote_ids:
-        return None, [], None
-    return ids, remote_ids, None

@@ -19,7 +19,9 @@ Version 1.6.0. Design: [DESIGN.md](./DESIGN.md). Implementation record:
 - `boe_search` (when `norms` names it), `boe_get_article` and `boe_get_toc`
   can also fetch an unindexed BOE id on demand from the BOE open-data API,
   validated as consolidated and in force, and cached in memory with LRU
-  eviction (no disk writes).
+  eviction (no disk writes). An unindexed norm can also be named by title:
+  one listing query with the four-condition in-force predicate resolves it to
+  a BOE id (confirmed with `/metadatos`) before the on-demand fetch.
 - Opt-in `offset` pagination (`Offset`/`Size`/`EOF` markers, no `Next`
   cursor) reads long articles, tables of contents and truncated search
   results in character windows.
@@ -57,36 +59,40 @@ boe_refresh_index()
 ```
 
 - `boe_search` — up to `limit` articles with their text, from the local index;
-  unindexed BOE ids in `norms` are fetched on demand (max 4 per call) and
-  searched in memory with the same matching rules. `queries` resolves several
+  unindexed BOE ids or titles/names in `norms` are resolved and fetched on
+  demand (max 4 per call) and searched in memory with the same matching rules. `queries` resolves several
   queries in one call with deduplicated hits. Strict all-terms matching is
   followed by a relaxed OR search (non-stopword terms, Spanish stemmer, synonym
   lexicon, coverage re-ranking) when strict results are insufficient. `offset`
   pages through the rendered result body.
 - `boe_get_article` — one article by the identifier shown after `·` in
   `boe_search` (e.g. `460`, `artículo veintidós`), block id (`a12`) or provision
-  title. An unindexed BOE id is fetched on demand. `offset` pages through the
-  article text.
+  title. An unindexed BOE id or norm title/name is resolved and fetched on
+  demand. `offset` pages through the article text.
 - `boe_get_toc` — chapter/title headings with article counts, without text; it
   does not list article titles (use `boe_search` to find an article identifier).
-  An unindexed BOE id is fetched on demand. `offset` pages through the
-  headings.
+  An unindexed BOE id or norm title/name is resolved and fetched on demand.
+  `offset` pages through the headings.
 - `boe_search_norms` — local catalogue search (abbreviation, name, title, rango);
   empty query lists all norms.
 - `boe_refresh_index` — metadata check; re-indexes changed norms and drops norms no
   longer in force.
 
-### Unindexed BOE ids
+### Unindexed norms
 
-`boe_search` (when `norms` contains the id, up to 4 ids per call),
+`boe_search` (when `norms` contains the id or name, up to 4 ids per call),
 `boe_get_article` and `boe_get_toc` accept a BOE id that is not in the local
-index. They request `/id/{id}` from the BOE open-data API, verify the in-force
-predicate, and return the same output format; `boe_search` ranks the fetched
-blocks in memory with the index matching rules (strict then relaxed) and
-nothing is written to `boe_index.db`. Searches whose `norms` filter has no
-unindexed id stay local and never fetch. Fetched norms are kept in a
-per-instance in-memory LRU cache (max 8 entries and 8 MiB estimated; entries
-over the byte budget are not cached). Fetch, parse, not-in-force and
+index, or a norm title/name that does not resolve locally. For a title/name,
+one bounded listing query (`limit=5`, full four-condition in-force predicate)
+resolves the BOE id, which is then validated with `/metadatos`; ambiguous or
+unknown names return plain `Error: …` text with up to 3 candidates. The
+resolved id is requested as `/id/{id}` from the BOE open-data API, verified
+against the in-force predicate, and returned in the same output format;
+`boe_search` ranks the fetched blocks in memory with the index matching rules
+(strict then relaxed) and nothing is written to `boe_index.db`. Searches whose
+`norms` filter resolves locally stay local and never fetch. Fetched norms are
+kept in a per-instance in-memory LRU cache (max 8 entries and 8 MiB estimated;
+entries over the byte budget are not cached). Fetch, parse, not-in-force and
 not-consolidated failures return plain `Error: …` text.
 
 ### Output
@@ -217,8 +223,8 @@ SQLite, search uses a pure-Python BM25 fallback.
   listing and some metadata endpoints also accept JSON), subject to the AEBOE
   reuse conditions.
 - The catalog listing `/legislacion-consolidada` accepts a norm-level JSON
-  `query` filter with the four in-force conditions (DESIGN §3.1; planned for
-  title/name resolution); it returns norms, not articles or snippets.
+  `query` filter with the four in-force conditions (used to resolve unindexed
+  titles/names, DESIGN §3.1); it returns norms, not articles or snippets.
 - Corpus: `boe_corpus.json` next to `build_index.py` (build-time input; the
   runtime tool reads norms from the database).
 - Index: `<DATA_DIR>/cache/tools/<tool_id>/boe_index.db`.
@@ -236,11 +242,10 @@ SQLite, search uses a pure-Python BM25 fallback.
 - Returns norm text only; no jurisprudence, EU law or interpretation.
 - Fixed corpus of 27 norms from `boe_corpus.json` for `boe_search`; no
   catalogue crawl.
-- Unindexed norms can currently be consulted only by BOE id (not by unknown
-  abbreviation or name), and only via the `norms` filter of `boe_search` or
-  via `boe_get_article`/`boe_get_toc`; they require access to the BOE API at
-  lookup time. Resolution by title/name through the BOE listing query is
-  planned (DESIGN §3.1, iteration 10).
+- Unindexed norms can be consulted by BOE id or by exact/unique title/name
+  (resolved through the BOE listing query), and only via the `norms` filter of
+  `boe_search` or via `boe_get_article`/`boe_get_toc`; they require access to
+  the BOE API at lookup time.
 
 ## License
 
