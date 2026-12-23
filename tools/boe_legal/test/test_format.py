@@ -75,3 +75,44 @@ def test_format_search_output_dedupes_and_lists_sources():
 def test_format_search_output_empty():
     out = boe_legal.format_search_output([("q", [])], {})
     assert "No articles found" in out
+
+
+def test_clip_article_text_marks_the_cut():
+    text = "a" * 5000
+    out = boe_legal.clip_article_text(text, 300)
+    assert len(out) <= 300
+    assert out.endswith("(truncated)")
+    assert "of 5000" in out
+
+
+def test_format_search_output_keeps_the_citations_when_trimmed():
+    hit = boe_legal.ArticleHit(
+        "BOE-A-1889-4763", "a1", "Art 1", "TÍTULO PRELIMINAR", "x" * 5000, 0, "", 1.0
+    )
+    infos = {"BOE-A-1889-4763": _info()}
+    out = boe_legal.format_search_output([("", [hit])], infos, max_chars=400)
+    assert len(out) <= 400
+    assert out.startswith("Size: ")
+    assert out.rstrip().endswith("https://www.boe.es/buscar/act.php?id=BOE-A-1889-4763")
+
+
+def test_default_search_limit_is_three(tmp_path, monkeypatch):
+    import asyncio
+    from helpers import FakeBOE
+
+    import boe_legal as bl
+
+    fake = FakeBOE()
+    db = tmp_path / "boe_index.db"
+    monkeypatch.setattr(bl, "_db_path", lambda tool_id=None: db)
+    import httpx
+
+    async def build():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fake)) as client:
+            await bl.ensure_index(db, client)
+
+    asyncio.run(build())
+    out = asyncio.run(bl.Tools().search("edad", normas=["CC"]))
+    assert out.count("**Código Civil") == 1
+    out_all = asyncio.run(bl.Tools().search("edad"))
+    assert out_all.count("vigente · act.") == bl.DEFAULT_LIMIT == 3

@@ -39,6 +39,8 @@ BOE_API_BASE = "https://www.boe.es/datosabiertos/api/legislacion-consolidada"
 
 DEFAULT_MAX_CHARS = 8000
 MAX_OUTPUT_CHARS = 32768
+ARTICLE_MAX_CHARS = 2000   # per-article clip: one huge article cannot eat the budget
+DEFAULT_LIMIT = 3
 DEFAULT_TIMEOUT_MS = 15000
 DEFAULT_REFRESH_TTL_HOURS = 0  # 0 = refresh only when explicitly asked
 MAX_LIMIT = 10
@@ -246,7 +248,7 @@ class Tools:
         query: Optional[str] = None,
         queries: Optional[list[str]] = None,
         normas: Optional[list[str]] = None,
-        limit: int = 5,
+        limit: int = DEFAULT_LIMIT,
         max_chars: Optional[int] = None,
         __event_emitter__: Any = None,
         __user__: Any = None,
@@ -257,7 +259,7 @@ class Tools:
         :param query: A legal question or keywords, in Spanish.
         :param queries: Several queries to resolve in one call; hits are deduplicated.
         :param normas: Optional norm abbreviations to restrict the search (e.g. ["CC", "CP"]).
-        :param limit: Maximum articles returned per query (1-10, default 5).
+        :param limit: Maximum articles returned per query (1-10, default 3).
         :param max_chars: Maximum characters in the result (capped at 32768).
         """
         try:
@@ -270,7 +272,7 @@ class Tools:
             try:
                 lim = int(limit)
             except (TypeError, ValueError):
-                lim = 5
+                lim = DEFAULT_LIMIT
             lim = max(1, min(lim, MAX_LIMIT))
             budget = self._budget(max_chars, __user__)
             await self._emit_status(__event_emitter__, "Searching the BOE index…")
@@ -288,7 +290,7 @@ class Tools:
             finally:
                 conn.close()
             await self._emit_status(__event_emitter__, "Search complete", done=True)
-            return fit_output(format_search_output(sections, infos), budget)
+            return format_search_output(sections, infos, max_chars=budget)
         except Exception as exc:  # never raise to the model
             logger.exception("boe_legal search failed")
             await self._emit_status(__event_emitter__, "Search failed", done=True)
@@ -1172,6 +1174,155 @@ def relaxed_tokens(tokens: list[str]) -> list[str]:
     return [tok for tok in tokens if tok not in SPANISH_STOPWORDS]
 
 
+# Lay/legal and legal/legal vocabulary pairs (accent-free lowercase tokens).
+# Used only when a strict query did not fill the requested results, so the
+# agent gets recall for questions phrased with everyday words or with a
+# different legal term than the norm uses. Expansion is internal: it changes
+# which articles are retrieved, never the output tokens.
+LEGAL_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "alquiler": ("arrendamiento", "arrendar"),
+    "alquilar": ("arrendar", "arrendamiento"),
+    "arrendaticio": ("arrendamiento",),
+    "coche": ("vehiculo", "automovil"),
+    "automovil": ("vehiculo",),
+    "moto": ("ciclomotor", "vehiculo"),
+    "sueldo": ("salario", "retribucion"),
+    "salario": ("retribucion",),
+    "paga": ("salario", "retribucion", "pension"),
+    "herencia": ("sucesion", "heredero", "hereditario"),
+    "heredar": ("sucesion", "heredero"),
+    "testamento": ("sucesion", "legado", "heredero"),
+    "viuda": ("viudo", "conyuge"),
+    "viudo": ("viuda", "conyuge"),
+    "esposa": ("conyuge", "matrimonio"),
+    "esposo": ("conyuge", "matrimonio"),
+    "boda": ("matrimonio",),
+    "divorcio": ("disolucion", "separacion", "matrimonio"),
+    "separacion": ("disolucion", "matrimonio"),
+    "fianza": ("garantia", "caucion"),
+    "aval": ("fianza", "garantia"),
+    "prestamo": ("mutuo",),
+    "mutuo": ("prestamo",),
+    "hipoteca": ("prenda", "garantia"),
+    "empresa": ("empresario", "sociedad"),
+    "sociedad": ("mercantil", "socios"),
+    "jefe": ("empresario", "empleador"),
+    "trabajador": ("empleado", "asalariado"),
+    "despido": ("extincion",),
+    "despedir": ("despido", "extincion"),
+    "desahucio": ("desalojo", "arrendamiento"),
+    "okupar": ("usurpacion", "ocupacion", "posesion"),
+    "robo": ("hurto", "sustraccion"),
+    "hurtar": ("hurto", "sustraer"),
+    "matar": ("homicidio", "asesinato", "muerte"),
+    "asesinato": ("homicidio",),
+    "multa": ("sancion", "pena"),
+    "sancion": ("multa", "infraccion"),
+    "deuda": ("obligacion", "deudor", "acreedor"),
+    "pago": ("cumplimiento", "abono"),
+    "danos": ("perjuicio", "indemnizacion"),
+    "dano": ("perjuicio", "indemnizacion"),
+    "incumplimiento": ("resolucion", "indemnizacion"),
+    "fungible": ("consumible", "consumir"),
+    "fungibles": ("consumible", "consumir"),
+    "consumible": ("fungible", "consumir"),
+    "consumibles": ("fungible", "consumir"),
+    "usufructo": ("usufructuario", "disfrutar"),
+    "hijo": ("descendiente", "filiacion"),
+    "hijos": ("descendientes", "filiacion"),
+    "padre": ("progenitor", "ascendiente"),
+    "padres": ("progenitores", "ascendientes"),
+    "custodia": ("guarda", "potestad"),
+    "pension": ("alimentos", "compensatoria"),
+    "alimentos": ("pension",),
+    "vacaciones": ("vacacion", "descanso"),
+    "extra": ("extraordinaria", "extraordinarias"),
+    "extras": ("extraordinaria", "extraordinarias"),
+}
+
+_PRONOUN_SUFFIXES = (
+    "selas", "selos", "sela", "selo", "las", "los", "les", "la", "lo", "le",
+    "nos", "me", "te", "se",
+)
+_VERB_SUFFIXES = (
+    "ariamos", "eriamos", "iriamos", "aremos", "eremos", "iremos",
+    "abais", "iais", "aban", "abas", "aron", "ieron",
+    "ando", "iendo", "ados", "adas", "idos", "idas",
+    "ado", "ada", "ido", "ida", "aba", "ais", "eis",
+    "ar", "er", "ir", "en", "an",
+)
+
+
+def stem_token(token: str) -> str:
+    """Conservative Spanish stemmer for relaxed query expansion.
+
+    Strips enclitic pronouns, common verb endings and plurals so that
+    ``consumirlas``/``consumen``/``consumida`` share the stem ``consum``.
+    Only used to widen a query; it never touches the indexed text.
+    """
+    if len(token) <= 3 or token.isdigit():
+        return token
+    word = token
+    for pronoun in _PRONOUN_SUFFIXES:
+        if len(word) > len(pronoun) + 3 and word.endswith(pronoun):
+            word = word[: -len(pronoun)]
+            break
+    stemmed = False
+    for suffix in _VERB_SUFFIXES:
+        if len(word) > len(suffix) + 2 and word.endswith(suffix):
+            word = word[: -len(suffix)]
+            stemmed = True
+            break
+    if not stemmed and len(word) > 4 and word.endswith("es"):
+        word = word[:-2]
+    elif not stemmed and len(word) > 3 and word.endswith("s"):
+        word = word[:-1]
+    return word
+
+
+def expand_query_groups(tokens: list[str]) -> list[list[str]]:
+    """Alternative term groups per token: raw, stem and legal synonyms."""
+    groups: list[list[str]] = []
+    for token in tokens:
+        variants = {token}
+        stem = stem_token(token)
+        if stem and stem != token:
+            variants.add(stem)
+        for key in (token, stem):
+            for synonym in LEGAL_SYNONYMS.get(key, ()):
+                for alt in tokenize(synonym):
+                    variants.add(alt)
+                    alt_stem = stem_token(alt)
+                    if alt_stem != alt:
+                        variants.add(alt_stem)
+        groups.append(sorted(variants))
+    return groups
+
+
+def build_groups_expression(groups: list[list[str]]) -> str:
+    """FTS5 OR expression over the alternative groups of a relaxed query."""
+    parts: list[str] = []
+    for variants in groups:
+        terms = [f"{v}*" if len(v) >= 4 else v for v in variants]
+        parts.append("(" + " OR ".join(terms) + ")" if len(terms) > 1 else terms[0])
+    return " OR ".join(parts)
+
+
+def group_coverage(groups: list[list[str]], text: str) -> int:
+    """How many query concept groups are present in ``text`` (prefix match)."""
+    doc_tokens = set(tokenize(text))
+    covered = 0
+    for variants in groups:
+        for variant in variants:
+            if variant in doc_tokens or (
+                len(variant) >= 4
+                and any(tok.startswith(variant) for tok in doc_tokens)
+            ):
+                covered += 1
+                break
+    return covered
+
+
 def build_match_expression(tokens: list[str], *, any_term: bool = False) -> str:
     """FTS5 MATCH expression: AND by default, OR for relaxed queries.
 
@@ -1203,11 +1354,9 @@ def _norm_filter(column: str, norm_ids: Optional[list[str]]) -> tuple[str, list[
 
 def _search_fts(
     conn: sqlite3.Connection,
-    tokens: list[str],
+    expression: str,
     norm_ids: Optional[list[str]],
     limit: int,
-    *,
-    any_term: bool = False,
 ) -> list[ArticleHit]:
     clause, params = _norm_filter("b.norm_id", norm_ids)
     sql = (
@@ -1218,7 +1367,6 @@ def _search_fts(
         + clause
         + " ORDER BY score DESC, b.norm_id, b.ord LIMIT ?"
     )
-    expression = build_match_expression(tokens, any_term=any_term)
     rows = conn.execute(sql, [expression, *params, limit]).fetchall()
     return [_row_to_hit(row) for row in rows]
 
@@ -1269,14 +1417,16 @@ def _search_bm25(
             idf = 0.0
         terms.append((token, matched, idf))
     strict_possible = all(matched for _, matched, _ in terms)
-    relaxed_keep = set(relaxed_tokens(tokens))
+    relaxed = relaxed_tokens(tokens)
+    relaxed_groups = expand_query_groups(relaxed) if relaxed else []
+    relaxed_keep = set(relaxed)
 
     strict: list[tuple[float, int]] = []
-    relaxed: list[tuple[int, float, int]] = []
+    relaxed_hits: list[tuple[int, float, int]] = []
     for idx, counts in enumerate(doc_text):
         score = 0.0
         matched_all = strict_possible
-        relaxed_hits = 0
+        matched_relaxed = 0
         for token, matched, idf in terms:
             if not matched:
                 continue
@@ -1285,19 +1435,22 @@ def _search_bm25(
                 matched_all = False
                 continue
             if token in relaxed_keep:
-                relaxed_hits += 1
+                matched_relaxed += 1
             denom = tf + k1 * (1.0 - b + b * doc_len[idx] / avg_len)
             score += idf * (tf * (k1 + 1.0) / denom)
         if matched_all and score > 0:
             strict.append((score, idx))
-        elif relaxed_hits and score > 0:
-            relaxed.append((relaxed_hits, score, idx))
+        elif matched_relaxed and score > 0 and relaxed_groups:
+            coverage = group_coverage(
+                relaxed_groups, f"{rows[idx]['title']} {rows[idx]['text']}"
+            )
+            relaxed_hits.append((coverage, score, idx))
 
     strict.sort(key=lambda item: (-item[0], rows[item[1]]["norm_id"], rows[item[1]]["ord"]))
-    relaxed.sort(
+    relaxed_hits.sort(
         key=lambda item: (-item[0], -item[1], rows[item[2]]["norm_id"], rows[item[2]]["ord"])
     )
-    ordered = strict + [(score, idx) for _, score, idx in relaxed]
+    ordered = strict + [(score, idx) for _, score, idx in relaxed_hits]
 
     hits: list[ArticleHit] = []
     for score, idx in ordered[:limit]:
@@ -1328,8 +1481,11 @@ def search_articles(
     """Search the index and return up to ``limit`` article hits for ``query``.
 
     Strict all-terms matching comes first. If that does not fill ``limit``,
-    the query is relaxed to an OR over its non-stopword terms (strict hits
-    first) so natural-language questions do not come back empty.
+    the query is relaxed to an OR over its non-stopword terms, expanded with
+    a light Spanish stemmer and a legal synonym lexicon, and the candidates
+    are re-ranked by how many query concepts they cover (strict hits first).
+    Expansion is internal: it changes which articles are retrieved, never the
+    output tokens.
     """
     tokens = tokenize(query)
     if not tokens or limit <= 0:
@@ -1338,17 +1494,24 @@ def search_articles(
         use_fts5 = uses_fts5(conn)
     if not use_fts5:
         return _search_bm25(conn, tokens, norm_ids, limit)
-    hits = _search_fts(conn, tokens, norm_ids, limit)
+    hits = _search_fts(conn, build_match_expression(tokens), norm_ids, limit)
     relaxed = relaxed_tokens(tokens)
-    if len(hits) < limit and len(tokens) > 1 and relaxed:
+    if len(hits) < limit and relaxed:
+        groups = expand_query_groups(relaxed)
+        candidates = _search_fts(
+            conn, build_groups_expression(groups), norm_ids, max(limit * 6, 30)
+        )
         seen = {(hit.norm_id, hit.block_id) for hit in hits}
-        for hit in _search_fts(conn, relaxed, norm_ids, limit + len(hits), any_term=True):
-            if (hit.norm_id, hit.block_id) in seen:
-                continue
-            seen.add((hit.norm_id, hit.block_id))
-            hits.append(hit)
-            if len(hits) >= limit:
-                break
+        fresh = [hit for hit in candidates if (hit.norm_id, hit.block_id) not in seen]
+        fresh.sort(
+            key=lambda hit: (
+                -group_coverage(groups, f"{hit.title} {hit.text}"),
+                -hit.score,
+                hit.norm_id,
+                hit.block_id,
+            )
+        )
+        hits.extend(fresh[: limit - len(hits)])
     return hits
 
 
@@ -1386,27 +1549,31 @@ def resolve_max_chars(argument: Any, user_value: Any, admin_value: Any) -> int:
     return DEFAULT_MAX_CHARS
 
 
-def fit_output(text: str, max_chars: int) -> str:
+def fit_output(text: str, max_chars: int, *, keep_tail: int = 0) -> str:
     """Trim ``text`` so the whole result (marker included) fits ``max_chars``.
 
     When the content is cut, a leading ``Size: X of Y (truncated)`` marker
     states the delivered and total character counts. The marker is
-    informational only: no retry hint is ever added.
+    informational only: no retry hint is ever added. ``keep_tail`` reserves
+    the last N characters (the citations footer) so sources survive the cut.
     """
     if max_chars <= 0:
         max_chars = MAX_OUTPUT_CHARS
     if len(text) <= max_chars:
         return text
     total = len(text)
-    deliver = max(0, max_chars - 60)
+    tail = text[-keep_tail:] if keep_tail and keep_tail < len(text) else ""
+    tail_cost = len(tail) + 1 if tail else 0
+    deliver = max(0, max_chars - tail_cost - 60)
     for _ in range(4):
         prefix = text[:deliver]
         marker = f"Size: {len(prefix)} of {total} (truncated)\n"
-        overflow = len(prefix) + len(marker) - max_chars
+        overflow = len(prefix) + len(marker) + tail_cost - max_chars
         if overflow <= 0:
-            return marker + prefix
+            return marker + prefix + ("\n" + tail if tail else "")
         deliver = max(0, deliver - overflow)
-    return (f"Size: 0 of {total} (truncated)\n")[:max_chars]
+    out = f"Size: 0 of {total} (truncated)\n"
+    return (out + tail)[:max_chars]
 
 
 class NormInfo(NamedTuple):
@@ -1430,6 +1597,22 @@ def norm_info_from_row(row: sqlite3.Row) -> NormInfo:
     )
 
 
+def clip_article_text(text: str, limit: int = ARTICLE_MAX_CHARS) -> str:
+    """Clip one article to ``limit`` characters with a truthful Size marker."""
+    if limit <= 0 or len(text) <= limit:
+        return text
+    total = len(text)
+    deliver = max(0, limit - 40)
+    for _ in range(4):
+        prefix = text[:deliver]
+        marker = f"\nSize: {len(prefix)} of {total} (truncated)"
+        overflow = len(prefix) + len(marker) - limit
+        if overflow <= 0:
+            return prefix + marker
+        deliver = max(0, deliver - overflow)
+    return text[:limit]
+
+
 def format_article_block(
     info: NormInfo,
     title: str,
@@ -1438,8 +1621,9 @@ def format_article_block(
     *,
     derogado: bool = False,
     upcoming: str = "",
+    max_article_chars: int = ARTICLE_MAX_CHARS,
 ) -> str:
-    """One hit: a compact header line followed by the article text."""
+    """One hit: a compact header line followed by the (clipped) article text."""
     header = f"**{info.name} ({info.abbr}) · {title or 'precepto'}**"
     if hierarchy:
         header += f" ({hierarchy})"
@@ -1448,15 +1632,21 @@ def format_article_block(
         header += " · [derogado]"
     if upcoming:
         header += f" · nueva versión desde {_iso_from_raw(upcoming)}"
-    body = text.strip()
+    body = clip_article_text(text.strip(), max_article_chars)
     return f"{header}\n{body}" if body else header
 
 
 def format_search_output(
     sections: list[tuple[str, list[ArticleHit]]],
     infos: dict[str, NormInfo],
+    *,
+    max_chars: Optional[int] = None,
 ) -> str:
-    """Render one or more query sections with deduplicated hits and citations."""
+    """Render one or more query sections with deduplicated hits and citations.
+
+    With ``max_chars`` the citations footer is kept intact: the body is what
+    gets trimmed and the ``Size`` marker reports the cut.
+    """
     seen: set[tuple[str, str]] = set()
     used: list[str] = []
     chunks: list[str] = []
@@ -1493,6 +1683,9 @@ def format_search_output(
 
     if not any_hit:
         return "No articles found in the indexed legislation."
+
+    body = "\n".join(chunks).strip()
+    footer = ""
     if used:
         sources = [
             f"{infos[nid].boe_id} · {infos[nid].url_html}"
@@ -1500,9 +1693,11 @@ def format_search_output(
             if infos[nid].url_html
         ]
         if sources:
-            chunks.append("---")
-            chunks.extend(sources)
-    return "\n".join(chunks).strip()
+            footer = "---\n" + "\n".join(sources)
+    combined = body + ("\n" + footer if footer else "")
+    if max_chars is None:
+        return combined
+    return fit_output(combined, max_chars, keep_tail=len(footer))
 
 
 # ──────────────────────────────────────────────

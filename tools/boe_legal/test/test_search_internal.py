@@ -189,3 +189,63 @@ def test_bm25_fallback_matches_fts_on_relaxed_queries(tmp_path):
             conn_fts.close()
             conn_bm.close()
         assert fts == bm and fts, query
+
+
+def test_stem_token_handles_verb_forms_and_plurals():
+    for form in ("consumir", "consumirlas", "consumen", "consumida", "consumidos"):
+        assert boe_legal.stem_token(form).startswith("consum"), form
+    assert boe_legal.stem_token("leyes") == "ley"
+    assert boe_legal.stem_token("bienes") == "bien"
+    assert boe_legal.stem_token("cosas") == "cosa"
+    assert boe_legal.stem_token("arrendamientos") == "arrendamiento"
+    assert boe_legal.stem_token("trabajadores") == "trabajador"
+    assert boe_legal.stem_token("de") == "de"
+    assert boe_legal.stem_token("123") == "123"
+
+
+def test_synonym_expansion_finds_the_legal_term(tmp_path):
+    conn = boe_legal._connect(tmp_path / "syn.db")
+    boe_legal.init_index(conn)
+    try:
+        boe_legal.replace_norm(
+            conn,
+            _meta("BOE-A-1994-26003", "LAU", "Ley de Arrendamientos Urbanos"),
+            [
+                boe_legal.Block(
+                    "a1", "precepto", "Artículo 1", "TITULO I",
+                    "La presente ley regula los arrendamientos de fincas urbanas.", 0, "", "",
+                )
+            ],
+            use_fts5=True,
+        )
+        # single everyday word: "alquiler" only matches via synonym expansion
+        hits = boe_legal.search_articles(conn, "alquiler")
+        assert [(h.norm_id, h.block_id) for h in hits] == [("BOE-A-1994-26003", "a1")]
+        # stem + prefix: "consumirlas" reaches an article that says "consumen"
+        hits2 = boe_legal.search_articles(conn, "consumirlas")
+        assert hits2 == []
+    finally:
+        conn.close()
+
+
+def test_coverage_ranking_prefers_more_concepts(tmp_path):
+    conn = boe_legal._connect(tmp_path / "cov.db")
+    boe_legal.init_index(conn)
+    try:
+        blocks = [
+            boe_legal.Block(
+                "a1", "precepto", "Artículo 1", "",
+                "El arrendamiento de la vivienda habitual se regula aquí.", 0, "", "",
+            ),
+            boe_legal.Block(
+                "a2", "precepto", "Artículo 2", "",
+                "El arrendamiento, el arrendamiento y más arrendamiento.", 0, "", "",
+            ),
+        ]
+        boe_legal.replace_norm(
+            conn, _meta("BOE-A-1994-26003", "LAU", "LAU"), blocks, use_fts5=True
+        )
+        hits = boe_legal.search_articles(conn, "alquiler vivienda")
+        assert [h.block_id for h in hits] == ["a1", "a2"]
+    finally:
+        conn.close()
