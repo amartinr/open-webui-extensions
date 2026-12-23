@@ -24,7 +24,7 @@ def _run(coro):
 def test_live_ce_metadatos_is_in_force():
     async def main():
         async with boe_legal._http_client(20000) as client:
-            raw = await boe_legal._get_xml(client, boe_legal.metadatos_url(CE_ID))
+            return await boe_legal._get_xml(client, boe_legal.metadatos_url(CE_ID))
 
     xml = _run(main())
     meta = boe_legal.parse_metadatos(xml, "CE")
@@ -36,7 +36,7 @@ def test_live_ce_metadatos_is_in_force():
 def test_live_ce_article_12_block():
     async def main():
         async with boe_legal._http_client(20000) as client:
-            raw = await boe_legal._get_xml(
+            return await boe_legal._get_xml(
                 client, boe_legal.bloque_url(CE_ID, "a12")
             )
 
@@ -49,7 +49,7 @@ def test_live_ce_article_12_block():
 def test_live_ce_full_text_parses_into_blocks():
     async def main():
         async with boe_legal._http_client(30000) as client:
-            raw = await boe_legal._get_xml(client, boe_legal.texto_url(CE_ID))
+            return await boe_legal._get_xml(client, boe_legal.texto_url(CE_ID))
 
     blocks = boe_legal.parse_texto(_run(main()), today=date.today())
     assert len(blocks) > 150
