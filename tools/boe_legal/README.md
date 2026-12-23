@@ -100,7 +100,27 @@ python build_index.py --dest /app/backend/data/cache/tools/<tool_id>
 Alternative if the build host has no access to the BOE: build anywhere with the
 script and copy the two files (`boe_index.db`, `boe_synonyms.json`) into
 `<DATA_DIR>/cache/tools/<tool_id>/`. Running the script again rebuilds the
-index from scratch.
+index from scratch (a locally edited `boe_synonyms.json` is never overwritten).
+
+## Keeping the index fresh
+
+The index is a snapshot of the AEBOE consolidated texts. Freshness is **on
+demand** (the tool never runs background processes):
+
+- **Every result carries its snapshot date**: each hit's header ends with
+  `vigente · act. YYYY-MM-DD` (`fecha_actualizacion` of that norm).
+- **`refresh_index()`** (agent-callable): 25 `/metadatos` requests (~21 kB, ~2 s),
+  compares `fecha_actualizacion`; re-indexes only the norms that changed (one
+  `/texto` fetch each) and drops any norm that is no longer in force. Returns
+  `Checked 25 norms, N updated, M dropped, K unchanged.`
+- **`refresh_ttl_hours` valve** (admin, default `0` = off): when enabled, the
+  first lookup after the TTL runs that same check inline.
+- **Cron-friendly incremental check** (keeps the database in place, ~2 s):
+  ```bash
+  python build_index.py --dest /app/backend/data/cache/tools/<tool_id> --refresh
+  ```
+  A full `build_index.py --dest …` (4 s) rebuilds from scratch — use it after
+  editing the corpus in the code or to reset a damaged file.
 
 ## Install in Open WebUI
 

@@ -7,9 +7,12 @@ httpx), pointing at the tool cache directory:
     python build_index.py --dest /app/backend/data/cache/tools/<tool_id>
 
 It (re)builds ``boe_index.db`` from the BOE open-data API (one bundled request
-per norm: metadatos + texto) and copies ``boe_synonyms.json`` next to it. The
-tool itself never creates the database: it presumes the deployment built it
-and fails with a clear message when it is missing or out of date.
+per norm: metadatos + texto) and seeds ``boe_synonyms.json`` next to it when
+absent. With ``--refresh`` it keeps the existing database in place and only
+checks the 25 metadata endpoints, re-indexing the norms whose consolidation
+date changed (cron-friendly). The tool itself never creates the database: it
+presumes the deployment built it and fails with a clear message when the file
+is missing.
 """
 
 import argparse
@@ -64,9 +67,26 @@ def build(dest: Path, *, timeout_ms: int = boe_legal.DEFAULT_TIMEOUT_MS) -> dict
         boe_legal._remove_db_files(db_path)
         raise
     synonyms_src = Path(__file__).resolve().parent / boe_legal.SYNONYMS_FILENAME
-    if synonyms_src.exists():
-        shutil.copyfile(synonyms_src, dest / boe_legal.SYNONYMS_FILENAME)
+    synonyms_dst = dest / boe_legal.SYNONYMS_FILENAME
+    # Seed the lexicon only when it is absent: never overwrite local edits.
+    if synonyms_src.exists() and not synonyms_dst.exists():
+        shutil.copyfile(synonyms_src, synonyms_dst)
     return summary
+
+
+async def _refresh(db_path: Path, timeout_ms: int) -> dict:
+    async with boe_legal._http_client(timeout_ms) as client:
+        return await boe_legal.refresh_index_data(db_path, client)
+
+
+def refresh(dest: Path, *, timeout_ms: int = boe_legal.DEFAULT_TIMEOUT_MS) -> dict:
+    """Incremental freshness check of an existing index (25 metadata requests)."""
+    db_path = dest / boe_legal.INDEX_FILENAME
+    if not db_path.exists():
+        raise FileNotFoundError(
+            f"{db_path} not found; run the deployment build first"
+        )
+    return asyncio.run(_refresh(db_path, timeout_ms))
 
 
 def main(argv=None) -> int:
@@ -80,7 +100,22 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--timeout-ms", type=int, default=boe_legal.DEFAULT_TIMEOUT_MS
     )
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="only check BOE metadata and re-index changed norms "
+        "(keeps an existing database in place; cron-friendly)",
+    )
     args = parser.parse_args(argv)
+    if args.refresh:
+        summary = refresh(args.dest, timeout_ms=args.timeout_ms)
+        print(
+            f"checked {summary['checked']} norms: {summary['updated']} updated, "
+            f"{summary['dropped']} dropped, {summary['unchanged']} unchanged"
+            + (f", {len(summary['errors'])} metadata checks failed"
+               if summary["errors"] else "")
+        )
+        return 0
     summary = build(args.dest, timeout_ms=args.timeout_ms)
     print(
         f"built {summary['built']} norms ({summary['indexed']} in force) "

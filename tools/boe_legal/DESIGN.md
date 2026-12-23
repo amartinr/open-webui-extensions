@@ -259,6 +259,7 @@ truth. Nothing runs in the background: no threads, no timers, no
 | Normal `search` / `get_article` / `get_toc` / `search_norms` | Read-only SQLite query | < 1 ms |
 | `refresh_index()` (explicit call) | 25 `/metadatos` (~21 kB total), compare `fecha_actualizacion`; re-index only the norms that changed; drop norms no longer in force | ~2 s sequential / ~0.6 s at concurrency 5; +0.5 s per changed norm |
 | `refresh_ttl_hours` valve (default `0` = off) | On the first call after the TTL, the same check runs inline on that call | same as above, once per TTL |
+| `build_index.py --refresh` (cron/deploy) | Same incremental check from the command line; keeps the database in place (no rebuild, no downtime window) | ~2 s once per run |
 | BOE unreachable during refresh | Serve the existing DB; record the failure; retry only when asked again | 0 |
 
 - **Single-flight**: concurrent refresh requests in one process collapse into
