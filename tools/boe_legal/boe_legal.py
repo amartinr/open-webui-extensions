@@ -921,6 +921,11 @@ def bloque_url(boe_id: str, block_id: str) -> str:
     return f"{BOE_API_BASE}/id/{boe_id}/texto/bloque/{block_id}"
 
 
+def bundle_url(boe_id: str) -> str:
+    """Single request with metadatos + analisis + texto for one norm."""
+    return f"{BOE_API_BASE}/id/{boe_id}"
+
+
 async def _get_xml(client: httpx.AsyncClient, url: str) -> bytes:
     try:
         resp = await client.get(url)
@@ -951,6 +956,22 @@ async def fetch_texto(
     return norm, parse_texto(raw, today=today)
 
 
+async def fetch_norm_bundle(
+    client: httpx.AsyncClient,
+    norm: Norm,
+    *,
+    sem: asyncio.Semaphore,
+    today: Optional[date] = None,
+) -> tuple[NormMeta, list[Block]]:
+    """One request per norm: ``/id/{id}`` carries metadatos and texto together."""
+    async with sem:
+        raw = await _get_xml(client, bundle_url(norm.boe_id))
+    meta = parse_metadatos(raw, norm.abbr)
+    if not meta.in_force:
+        return meta, []
+    return meta, parse_texto(raw, today=today)
+
+
 # ──────────────────────────────────────────────
 #  Index orchestration (cold start, reconcile, refresh)
 # ──────────────────────────────────────────────
@@ -966,24 +987,24 @@ async def _full_build(
     """Cold start: metadata for all norms, text for those in force."""
     use_fts5 = uses_fts5(conn)
     sem = asyncio.Semaphore(METADATA_CONCURRENCY)
-    metas = list(await asyncio.gather(*(fetch_metadatos(client, n, sem=sem) for n in CORPUS)))
-    in_force = [n for n, m in metas if m.in_force]
-    textos: dict[str, list[Block]] = {}
-    if in_force:
-        fetched = await asyncio.gather(
-            *(fetch_texto(client, n, sem=sem, today=today) for n in in_force)
+    fetched = list(
+        await asyncio.gather(
+            *(fetch_norm_bundle(client, n, sem=sem, today=today) for n in CORPUS)
         )
-        textos = {norm.boe_id: blocks for norm, blocks in fetched}
-    for norm, meta in metas:
-        replace_norm(conn, meta, textos.get(norm.boe_id, []), use_fts5=use_fts5)
+    )
+    indexed = 0
+    for norm, (meta, blocks) in zip(CORPUS, fetched):
+        replace_norm(conn, meta, blocks, use_fts5=use_fts5)
+        if meta.in_force:
+            indexed += 1
     set_meta(conn, "last_metadata_check_at", _now_iso())
     return {
-        "built": len(metas),
-        "indexed": len(in_force),
-        "not_in_force": len(metas) - len(in_force),
+        "built": len(fetched),
+        "indexed": indexed,
+        "not_in_force": len(fetched) - indexed,
         "updated": 0,
         "dropped": 0,
-        "checked": len(metas),
+        "checked": len(fetched),
         "errors": [],
     }
 
@@ -1005,16 +1026,13 @@ async def _reconcile_corpus(
     }
     if missing:
         sem = asyncio.Semaphore(METADATA_CONCURRENCY)
-        metas = list(await asyncio.gather(*(fetch_metadatos(client, n, sem=sem) for n in missing)))
-        in_force = [n for n, m in metas if m.in_force]
-        textos: dict[str, list[Block]] = {}
-        if in_force:
-            fetched = await asyncio.gather(
-                *(fetch_texto(client, n, sem=sem, today=today) for n in in_force)
+        fetched = list(
+            await asyncio.gather(
+                *(fetch_norm_bundle(client, n, sem=sem, today=today) for n in missing)
             )
-            textos = {norm.boe_id: blocks for norm, blocks in fetched}
-        for norm, meta in metas:
-            replace_norm(conn, meta, textos.get(norm.boe_id, []), use_fts5=use_fts5)
+        )
+        for norm, (meta, blocks) in zip(missing, fetched):
+            replace_norm(conn, meta, blocks, use_fts5=use_fts5)
         summary["built"] = len(missing)
     return summary
 

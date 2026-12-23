@@ -59,6 +59,21 @@ class FakeBOE:
         boe_id = parts[0]
         if boe_id in self.fail_status:
             return httpx.Response(503, text="unavailable")
+        if len(parts) == 1:  # bundle: /id/{boe_id}
+            if boe_id in self.fail_text:
+                return httpx.Response(500, text="boom")
+            body = meta_xml(
+                boe_id,
+                updated=self.updates.get(boe_id, "20261104T091715Z"),
+                agotada="S" if boe_id in self.not_in_force else "N",
+                derog="S" if boe_id in self.not_in_force else "N",
+            )
+            texto = TEXTO_XML.split(b"<texto>", 1)[1].split(b"</texto>", 1)[0]
+            bundled = body.replace(
+                b"</metadatos></data>",
+                b"</metadatos><texto>" + texto + b"</texto></data>",
+            )
+            return httpx.Response(200, content=bundled)
         if url.endswith("/metadatos"):
             derog = boe_id in self.not_in_force
             return httpx.Response(
@@ -93,7 +108,7 @@ def test_cold_build_indexes_all_25_norms(tmp_path):
     assert summary["built"] == 25
     assert summary["indexed"] == 25
     assert summary["not_in_force"] == 0
-    assert len(fake.requests) == 50  # 25 metadatos + 25 textos
+    assert len(fake.requests) == 25  # one bundled request per norm
 
     conn = boe_legal._connect(db)
     try:
@@ -124,7 +139,7 @@ def test_norm_not_in_force_is_stored_without_blocks(tmp_path):
     summary = run(fake, lambda client: boe_legal.ensure_index(db, client, today=TODAY))
     assert summary["indexed"] == 24
     assert summary["not_in_force"] == 1
-    assert len(fake.requests) == 49  # 25 metadatos + 24 textos
+    assert len(fake.requests) == 25  # one bundled request per norm
     conn = boe_legal._connect(db)
     try:
         assert conn.execute("SELECT vigente FROM norms WHERE id = ?", ("BOE-A-1889-4763",)).fetchone()[0] == 0

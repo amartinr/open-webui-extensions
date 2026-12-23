@@ -52,7 +52,21 @@ class FakeBOE:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         self.requests.append(url)
-        boe_id = url.split("/id/", 1)[1].split("/")[0]
+        rest = url.split("/id/", 1)[1]
+        boe_id = rest.split("/")[0]
+        if "/" not in rest:  # bundle: /id/{boe_id}
+            body = meta_xml(
+                boe_id,
+                updated=self.updates.get(boe_id, "20261104T091715Z"),
+                agotada="S" if boe_id in self.not_in_force else "N",
+                derog="S" if boe_id in self.not_in_force else "N",
+            )
+            texto = TEXTO_XML.split(b"<texto>", 1)[1].split(b"</texto>", 1)[0]
+            bundled = body.replace(
+                b"</metadatos></data>",
+                b"</metadatos><texto>" + texto + b"</texto></data>",
+            )
+            return httpx.Response(200, content=bundled)
         if url.endswith("/metadatos"):
             derog = boe_id in self.not_in_force
             return httpx.Response(
