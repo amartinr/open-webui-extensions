@@ -13,6 +13,7 @@ licence: MIT
 
 import asyncio
 import io
+import json
 import logging
 import math
 import os
@@ -1036,7 +1037,10 @@ async def ensure_index(
                 conn = _connect(db_path)
             reset_index(conn)
             init_index(conn)
-            return await _full_build(conn, client, today=today)
+            summary = await _full_build(conn, client, today=today)
+            # Seed the editable synonym lexicon next to the fresh database.
+            load_synonyms(db_path.parent)
+            return summary
         return await _reconcile_corpus(conn, client, today=today)
     except Exception:
         try:
@@ -1174,71 +1178,114 @@ def relaxed_tokens(tokens: list[str]) -> list[str]:
     return [tok for tok in tokens if tok not in SPANISH_STOPWORDS]
 
 
-# Lay/legal and legal/legal vocabulary pairs (accent-free lowercase tokens).
-# Used only when a strict query did not fill the requested results, so the
-# agent gets recall for questions phrased with everyday words or with a
+# Synonym lexicon: the data lives in a plain-text file next to the SQLite
+# database (``<DATA_DIR>/cache/tools/<tool_id>/boe_synonyms.txt``), not in the
+# code. It is used only when a strict query did not fill the requested results,
+# so the agent gets recall for questions phrased with everyday words or with a
 # different legal term than the norm uses. Expansion is internal: it changes
 # which articles are retrieved, never the output tokens.
-LEGAL_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "alquiler": ("arrendamiento", "arrendar"),
-    "alquilar": ("arrendar", "arrendamiento"),
-    "arrendaticio": ("arrendamiento",),
-    "coche": ("vehiculo", "automovil"),
-    "automovil": ("vehiculo",),
-    "moto": ("ciclomotor", "vehiculo"),
-    "sueldo": ("salario", "retribucion"),
-    "salario": ("retribucion",),
-    "paga": ("salario", "retribucion", "pension"),
-    "herencia": ("sucesion", "heredero", "hereditario"),
-    "heredar": ("sucesion", "heredero"),
-    "testamento": ("sucesion", "legado", "heredero"),
-    "viuda": ("viudo", "conyuge"),
-    "viudo": ("viuda", "conyuge"),
-    "esposa": ("conyuge", "matrimonio"),
-    "esposo": ("conyuge", "matrimonio"),
-    "boda": ("matrimonio",),
-    "divorcio": ("disolucion", "separacion", "matrimonio"),
-    "separacion": ("disolucion", "matrimonio"),
-    "fianza": ("garantia", "caucion"),
-    "aval": ("fianza", "garantia"),
-    "prestamo": ("mutuo",),
-    "mutuo": ("prestamo",),
-    "hipoteca": ("prenda", "garantia"),
-    "empresa": ("empresario", "sociedad"),
-    "sociedad": ("mercantil", "socios"),
-    "jefe": ("empresario", "empleador"),
-    "trabajador": ("empleado", "asalariado"),
-    "despido": ("extincion",),
-    "despedir": ("despido", "extincion"),
-    "desahucio": ("desalojo", "arrendamiento"),
-    "okupar": ("usurpacion", "ocupacion", "posesion"),
-    "robo": ("hurto", "sustraccion"),
-    "hurtar": ("hurto", "sustraer"),
-    "matar": ("homicidio", "asesinato", "muerte"),
-    "asesinato": ("homicidio",),
-    "multa": ("sancion", "pena"),
-    "sancion": ("multa", "infraccion"),
-    "deuda": ("obligacion", "deudor", "acreedor"),
-    "pago": ("cumplimiento", "abono"),
-    "danos": ("perjuicio", "indemnizacion"),
-    "dano": ("perjuicio", "indemnizacion"),
-    "incumplimiento": ("resolucion", "indemnizacion"),
-    "fungible": ("consumible", "consumir"),
-    "fungibles": ("consumible", "consumir"),
-    "consumible": ("fungible", "consumir"),
-    "consumibles": ("fungible", "consumir"),
-    "usufructo": ("usufructuario", "disfrutar"),
-    "hijo": ("descendiente", "filiacion"),
-    "hijos": ("descendientes", "filiacion"),
-    "padre": ("progenitor", "ascendiente"),
-    "padres": ("progenitores", "ascendientes"),
-    "custodia": ("guarda", "potestad"),
-    "pension": ("alimentos", "compensatoria"),
-    "alimentos": ("pension",),
-    "vacaciones": ("vacacion", "descanso"),
-    "extra": ("extraordinaria", "extraordinarias"),
-    "extras": ("extraordinaria", "extraordinarias"),
-}
+SYNONYMS_FILENAME = "boe_synonyms.json"
+SYNONYMS_VERSION = 1
+
+_MODULE_DIR = Path(__file__).resolve().parent
+
+
+def parse_synonyms(text: str) -> dict[str, tuple[str, ...]]:
+    """Parse the JSON synonym lexicon into ``{token: (alternatives…)}``.
+
+    Expected shape::
+
+        {"version": 1, "synonyms": {"alquiler": ["arrendamiento", "arrendar"]}}
+
+    A flat mapping without the ``synonyms`` wrapper is also accepted. Keys and
+    alternatives are normalized to accent-free lowercase tokens; multi-word
+    keys are ignored. Raises :class:`ValueError` on malformed content.
+    """
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid synonym lexicon JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("synonym lexicon must be a JSON object")
+    if "synonyms" in payload:
+        entries = payload["synonyms"]
+    else:
+        entries = {
+            key: value
+            for key, value in payload.items()
+            if key not in ("version", "description")
+        }
+    if not isinstance(entries, dict):
+        raise ValueError("'synonyms' must be a JSON object")
+    synonyms: dict[str, list[str]] = {}
+    for raw_key, raw_values in entries.items():
+        keys = tokenize(str(raw_key))
+        if len(keys) != 1:
+            continue
+        key = keys[0]
+        if isinstance(raw_values, str):
+            raw_values = [raw_values]
+        if not isinstance(raw_values, (list, tuple)):
+            continue
+        current = synonyms.setdefault(key, [])
+        for item in raw_values:
+            for alt in tokenize(str(item)):
+                if alt != key and alt not in current:
+                    current.append(alt)
+    return {key: tuple(values) for key, values in synonyms.items() if values}
+
+
+def _conn_db_dir(conn: sqlite3.Connection) -> Optional[Path]:
+    """Directory of the SQLite database behind ``conn`` (None for :memory:)."""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except sqlite3.Error:
+        return None
+    for row in rows:
+        try:
+            name, file = row["name"], row["file"]
+        except (IndexError, KeyError):
+            name, file = row[1], row[2]
+        if name == "main" and file:
+            return Path(file).resolve().parent
+    return None
+
+
+def load_synonyms(
+    db_dir: Optional[Path], module_dir: Optional[Path] = None
+) -> dict[str, tuple[str, ...]]:
+    """Read the synonym lexicon: first next to the DB, then next to the module.
+
+    If the DB directory has no ``boe_synonyms.txt`` but the module directory
+    does, the file is copied next to the DB so it can be edited there. When no
+    file exists anywhere the lexicon is simply empty (the stemmer and the OR
+    relaxation still apply).
+    """
+    module_dir = module_dir or _MODULE_DIR
+    module_file = module_dir / SYNONYMS_FILENAME
+    if db_dir is not None:
+        db_file = db_dir / SYNONYMS_FILENAME
+        try:
+            if not db_file.exists() and module_file.exists():
+                db_dir.mkdir(parents=True, exist_ok=True)
+                db_file.write_text(
+                    module_file.read_text(encoding="utf-8", errors="replace"),
+                    encoding="utf-8",
+                )
+            if db_file.exists():
+                return parse_synonyms(db_file.read_text(encoding="utf-8", errors="replace"))
+        except OSError as exc:
+            logger.warning("boe_legal could not use %s: %s", db_dir, exc)
+        except ValueError as exc:
+            logger.warning("boe_legal ignoring %s: %s", db_file, exc)
+            return {}
+    if module_file.exists():
+        try:
+            return parse_synonyms(module_file.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            return {}
+    return {}
+
 
 _PRONOUN_SUFFIXES = (
     "selas", "selos", "sela", "selo", "las", "los", "les", "la", "lo", "le",
@@ -1280,8 +1327,11 @@ def stem_token(token: str) -> str:
     return word
 
 
-def expand_query_groups(tokens: list[str]) -> list[list[str]]:
-    """Alternative term groups per token: raw, stem and legal synonyms."""
+def expand_query_groups(
+    tokens: list[str], synonyms: Optional[dict[str, tuple[str, ...]]] = None
+) -> list[list[str]]:
+    """Alternative term groups per token: raw, stem and lexicon synonyms."""
+    synonyms = synonyms or {}
     groups: list[list[str]] = []
     for token in tokens:
         variants = {token}
@@ -1289,7 +1339,7 @@ def expand_query_groups(tokens: list[str]) -> list[list[str]]:
         if stem and stem != token:
             variants.add(stem)
         for key in (token, stem):
-            for synonym in LEGAL_SYNONYMS.get(key, ()):
+            for synonym in synonyms.get(key, ()):
                 for alt in tokenize(synonym):
                     variants.add(alt)
                     alt_stem = stem_token(alt)
@@ -1418,7 +1468,11 @@ def _search_bm25(
         terms.append((token, matched, idf))
     strict_possible = all(matched for _, matched, _ in terms)
     relaxed = relaxed_tokens(tokens)
-    relaxed_groups = expand_query_groups(relaxed) if relaxed else []
+    relaxed_groups = (
+        expand_query_groups(relaxed, load_synonyms(_conn_db_dir(conn)))
+        if relaxed
+        else []
+    )
     relaxed_keep = set(relaxed)
 
     strict: list[tuple[float, int]] = []
@@ -1497,7 +1551,7 @@ def search_articles(
     hits = _search_fts(conn, build_match_expression(tokens), norm_ids, limit)
     relaxed = relaxed_tokens(tokens)
     if len(hits) < limit and relaxed:
-        groups = expand_query_groups(relaxed)
+        groups = expand_query_groups(relaxed, load_synonyms(_conn_db_dir(conn)))
         candidates = _search_fts(
             conn, build_groups_expression(groups), norm_ids, max(limit * 6, 30)
         )

@@ -54,7 +54,7 @@ def test_storage_hygiene_only_the_database_file(tmp_path, monkeypatch):
     run(tools.refresh_index())
     fake.not_in_force.add("BOE-A-1889-4763")
     run(tools.refresh_index())
-    assert sorted(os.listdir(db.parent)) == ["boe_index.db"]
+    assert sorted(os.listdir(db.parent)) == ["boe_index.db", "boe_synonyms.json"]
 
 
 def test_corrupt_database_is_rebuilt_automatically(tmp_path, monkeypatch):
@@ -65,7 +65,7 @@ def test_corrupt_database_is_rebuilt_automatically(tmp_path, monkeypatch):
     _mock_client(monkeypatch, fake)
     out = run(tools.search("mayoria de edad", normas=["CC"]))
     assert "La mayoria de edad" in out
-    assert sorted(os.listdir(db.parent)) == ["boe_index.db"]
+    assert sorted(os.listdir(db.parent)) == ["boe_index.db", "boe_synonyms.json"]
 
 
 def test_failed_cold_start_via_tool_leaves_no_file(tmp_path, monkeypatch):
@@ -195,6 +195,6 @@ def test_no_temp_or_wal_files_after_failed_refresh(tmp_path, monkeypatch):
     )
     out = run(tools.refresh_index())
     assert "25 metadata checks failed" in out
-    assert sorted(os.listdir(db.parent)) == ["boe_index.db"]
+    assert sorted(os.listdir(db.parent)) == ["boe_index.db", "boe_synonyms.json"]
     # existing data still serves afterwards
     assert "mayoria de edad" in run(tools.search("mayoria de edad", normas=["CC"])).lower()

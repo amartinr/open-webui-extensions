@@ -1,0 +1,239 @@
+{
+  "version": 1,
+  "description": "Synonym lexicon for boe_legal query relaxation. Keys and alternatives are Spanish words (accents/case are normalized on load). Used only when a strict query does not fill the requested results, so the agent finds the article when the norm words the concept differently. Edit freely: changes apply on the next search (no reindex, no restart).",
+  "synonyms": {
+    "alimentos": [
+      "pension"
+    ],
+    "alquilar": [
+      "arrendar",
+      "arrendamiento"
+    ],
+    "alquiler": [
+      "arrendamiento",
+      "arrendar"
+    ],
+    "arrendaticio": [
+      "arrendamiento"
+    ],
+    "asesinato": [
+      "homicidio"
+    ],
+    "automovil": [
+      "vehiculo"
+    ],
+    "aval": [
+      "fianza",
+      "garantia"
+    ],
+    "boda": [
+      "matrimonio"
+    ],
+    "coche": [
+      "vehiculo"
+    ],
+    "consumible": [
+      "fungible",
+      "consumir"
+    ],
+    "consumibles": [
+      "fungible",
+      "consumir"
+    ],
+    "custodia": [
+      "guarda",
+      "potestad"
+    ],
+    "dano": [
+      "perjuicio",
+      "indemnizacion"
+    ],
+    "danos": [
+      "perjuicio",
+      "indemnizacion"
+    ],
+    "desahucio": [
+      "desalojo",
+      "arrendamiento"
+    ],
+    "despedir": [
+      "despido",
+      "extincion"
+    ],
+    "despido": [
+      "extincion"
+    ],
+    "deuda": [
+      "obligacion",
+      "deudor",
+      "acreedor"
+    ],
+    "divorcio": [
+      "disolucion",
+      "separacion",
+      "matrimonio"
+    ],
+    "empresa": [
+      "empresario",
+      "sociedad"
+    ],
+    "esposa": [
+      "conyuge",
+      "matrimonio"
+    ],
+    "esposo": [
+      "conyuge",
+      "matrimonio"
+    ],
+    "extra": [
+      "extraordinaria",
+      "extraordinarias"
+    ],
+    "extras": [
+      "extraordinaria",
+      "extraordinarias"
+    ],
+    "fianza": [
+      "garantia",
+      "caucion"
+    ],
+    "fungible": [
+      "consumible",
+      "consumir"
+    ],
+    "fungibles": [
+      "consumible",
+      "consumir"
+    ],
+    "heredar": [
+      "sucesion",
+      "heredero"
+    ],
+    "herencia": [
+      "sucesion",
+      "heredero",
+      "hereditario"
+    ],
+    "hijo": [
+      "descendiente",
+      "filiacion"
+    ],
+    "hijos": [
+      "descendientes",
+      "filiacion"
+    ],
+    "hipoteca": [
+      "prenda",
+      "garantia"
+    ],
+    "hurtar": [
+      "hurto",
+      "sustraer"
+    ],
+    "incumplimiento": [
+      "resolucion",
+      "indemnizacion"
+    ],
+    "jefe": [
+      "empresario",
+      "empleador"
+    ],
+    "matar": [
+      "homicidio",
+      "asesinato",
+      "muerte"
+    ],
+    "moto": [
+      "ciclomotor",
+      "vehiculo"
+    ],
+    "multa": [
+      "sancion",
+      "pena"
+    ],
+    "mutuo": [
+      "prestamo"
+    ],
+    "okupar": [
+      "usurpacion",
+      "ocupacion",
+      "posesion"
+    ],
+    "padre": [
+      "progenitor",
+      "ascendiente"
+    ],
+    "padres": [
+      "progenitores",
+      "ascendientes"
+    ],
+    "paga": [
+      "salario",
+      "retribucion",
+      "pension"
+    ],
+    "pago": [
+      "cumplimiento",
+      "abono"
+    ],
+    "pension": [
+      "alimentos",
+      "compensatoria"
+    ],
+    "prestamo": [
+      "mutuo"
+    ],
+    "robo": [
+      "hurto",
+      "sustraccion"
+    ],
+    "salario": [
+      "retribucion"
+    ],
+    "sancion": [
+      "multa",
+      "infraccion"
+    ],
+    "sancionar": [
+      "sancion",
+      "multa"
+    ],
+    "separacion": [
+      "disolucion",
+      "matrimonio"
+    ],
+    "sociedad": [
+      "mercantil",
+      "socios"
+    ],
+    "sueldo": [
+      "salario",
+      "retribucion"
+    ],
+    "testamento": [
+      "sucesion",
+      "legado",
+      "heredero"
+    ],
+    "trabajador": [
+      "empleado",
+      "asalariado"
+    ],
+    "usufructo": [
+      "usufructuario",
+      "disfrutar"
+    ],
+    "vacaciones": [
+      "vacacion",
+      "descanso"
+    ],
+    "viuda": [
+      "viudo",
+      "conyuge"
+    ],
+    "viudo": [
+      "viuda",
+      "conyuge"
+    ]
+  }
+}
