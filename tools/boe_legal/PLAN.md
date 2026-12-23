@@ -1,7 +1,7 @@
 # Implementation Plan — boe_legal
 
 Branch: `feat/boe_legal_tool`
-Status: delivered (v1.3.0). Design: [DESIGN.md](./DESIGN.md). Usage:
+Status: delivered (v1.3.1). Design: [DESIGN.md](./DESIGN.md). Usage:
 [README.md](./README.md).
 
 ## 1. Conventions
