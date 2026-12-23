@@ -164,16 +164,16 @@ def test_remote_cache_is_lru_and_bounded(tools, monkeypatch):
     monkeypatch.setattr(boe_legal, "REMOTE_CACHE_MAX_ENTRIES", 2)
     fake.requests.clear()
     ids = ["BOE-A-2004-12681", "BOE-A-2004-12682", "BOE-A-2004-12683"]
-    run(t.boe_get_article(ids[0], "1"))
-    run(t.boe_get_article(ids[0], "1"))
-    run(t.boe_get_article(ids[1], "1"))
+    run(t.boe_get_toc(ids[0]))
+    run(t.boe_get_toc(ids[0]))
+    run(t.boe_get_toc(ids[1]))
     assert len(fake.requests) == 2  # second call for ids[0] hit the cache
-    run(t.boe_get_article(ids[0], "1"))  # touch ids[0], ids[1] is now LRU
-    run(t.boe_get_article(ids[2], "1"))  # evicts ids[1]
+    run(t.boe_get_toc(ids[0]))  # touch ids[0], ids[1] is now LRU
+    run(t.boe_get_toc(ids[2]))  # evicts ids[1]
     assert len(fake.requests) == 3
-    run(t.boe_get_article(ids[2], "1"))
+    run(t.boe_get_toc(ids[2]))
     assert len(fake.requests) == 3
-    run(t.boe_get_article(ids[1], "1"))  # miss again
+    run(t.boe_get_toc(ids[1]))  # miss again
     assert len(fake.requests) == 4
     assert len(t._remote_cache) == 2
 
@@ -182,8 +182,8 @@ def test_remote_cache_skips_entries_over_byte_budget(tools, monkeypatch):
     t, fake = tools
     monkeypatch.setattr(boe_legal, "REMOTE_CACHE_MAX_BYTES", 1)
     fake.requests.clear()
-    run(t.boe_get_article("BOE-A-2004-12684", "1"))
-    run(t.boe_get_article("BOE-A-2004-12684", "1"))
+    run(t.boe_get_toc("BOE-A-2004-12684"))
+    run(t.boe_get_toc("BOE-A-2004-12684"))
     assert len(fake.requests) == 2
     assert t._remote_cache_bytes == 0
 

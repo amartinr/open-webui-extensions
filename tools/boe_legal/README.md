@@ -4,7 +4,7 @@ Open WebUI tool for querying Spanish basic legislation in force from the
 consolidated texts published by the Agencia Estatal Boletín Oficial del Estado
 (AEBOE).
 
-Version 1.6.0. Design: [DESIGN.md](./DESIGN.md). Implementation record:
+Version 1.7.0. Design: [DESIGN.md](./DESIGN.md). Implementation record:
 [PLAN.md](./PLAN.md).
 
 ## Function
@@ -67,8 +67,9 @@ boe_refresh_index()
   pages through the rendered result body.
 - `boe_get_article` — one article by the identifier shown after `·` in
   `boe_search` (e.g. `460`, `artículo veintidós`), block id (`a12`) or provision
-  title. An unindexed BOE id or norm title/name is resolved and fetched on
-  demand. `offset` pages through the article text.
+  title. An unindexed BOE id or norm title/name is resolved on demand and read
+  from a single block when possible (full bundle fallback). `offset` pages
+  through the article text.
 - `boe_get_toc` — chapter/title headings with article counts, without text; it
   does not list article titles (use `boe_search` to find an article identifier).
   An unindexed BOE id or norm title/name is resolved and fetched on demand.
@@ -87,13 +88,17 @@ index, or a norm title/name that does not resolve locally. For a title/name,
 one bounded listing query (`limit=5`, full four-condition in-force predicate)
 resolves the BOE id, which is then validated with `/metadatos`; ambiguous or
 unknown names return plain `Error: …` text with up to 3 candidates. The
-resolved id is requested as `/id/{id}` from the BOE open-data API, verified
-against the in-force predicate, and returned in the same output format;
-`boe_search` ranks the fetched blocks in memory with the index matching rules
-(strict then relaxed) and nothing is written to `boe_index.db`. Searches whose
-`norms` filter resolves locally stay local and never fetch. Fetched norms are
-kept in a per-instance in-memory LRU cache (max 8 entries and 8 MiB estimated;
-entries over the byte budget are not cached). Fetch, parse, not-in-force and
+resolved id is verified against the in-force predicate and returned in the
+same output format. `boe_search` and `boe_get_toc` request `/id/{id}` (the
+full norm), rank/build in memory as needed, and keep fetched norms in a
+per-instance in-memory LRU cache (max 8 entries and 8 MiB estimated; entries
+over the byte budget are not cached). `boe_get_article` for an unindexed id
+uses a lighter path when the full norm is not cached: `/metadatos` (in-force
+check), `/texto/indice` (map the article to its block id and derive hierarchy)
+and `/texto/bloque/{bloque}` (single block), falling back to `/id/{id}` when
+the article cannot be mapped; the light path does not write the full-norm
+cache. Nothing is written to `boe_index.db`. Searches whose `norms` filter
+resolves locally stay local and never fetch. Fetch, parse, not-in-force and
 not-consolidated failures return plain `Error: …` text.
 
 ### Output

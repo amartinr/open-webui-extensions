@@ -5,8 +5,7 @@ in force using the consolidated texts published by the Agencia Estatal Boletín
 Oficial del Estado (AEBOE).
 
 Companion documents: `README.md` (usage and deployment), `PLAN.md`
-(implementation record). Items marked *(planned, iteration 10)* are specified
-here but not yet implemented.
+(implementation record).
 
 ## 1. Scope
 
@@ -80,8 +79,7 @@ instead. The HTML page is discarded because:
   (up to 4 ids per call). `boe_get_toc` fetches the same bundle because the
   flat `texto/indice` lacks hierarchy. `boe_get_article` uses the lightweight
   path (`/metadatos` + `/texto/indice` + `/texto/bloque/{bloque}`) and falls
-  back to the bundle when the article cannot be mapped *(planned, iteration
-  10)*.
+  back to the bundle when the article cannot be mapped.
 - Listing queries are bounded (`limit` ≤ 5), use only allowlisted fields, and
   never crawl the catalogue (`limit=-1`), use `from`/`to` or run full-corpus
   `texto:` searches (the listing returns norms without article snippets).
@@ -284,7 +282,7 @@ norm resolved through the listing is still validated with `/metadatos`.
 | Lookup (`boe_search`, `boe_get_article`, `boe_get_toc`, `boe_search_norms`) | Read-only SQLite query; the only index check is that the file exists | < 1 ms local query |
 | Unindexed norm name/title lookup | One listing `query` request with the four-condition predicate (`limit=5`), resolve a unique or exact title match, then fetch and validate the norm; no DB write | 1 listing request + 1 `/metadatos` + the subsequent on-demand fetch; errors as plain `Error: …` |
 | Unindexed BOE id in `boe_search` norms filter and `boe_get_toc` | Fetch `/id/{id}` from the BOE API, check the in-force predicate, parse in memory, serve from the bounded per-instance LRU cache (max 8 entries / 8 MiB estimated); no DB write. `boe_search` ranks the fetched blocks in memory with the same strict-then-relaxed matching rules | 1 request per norm on cache miss, 0 on hit; errors are returned as plain `Error: …` |
-| Unindexed BOE id in `boe_get_article` *(planned, iteration 10)* | If the full norm is cached, serve from it; otherwise `/metadatos` + `/texto/indice` + `/texto/bloque/{bloque}` (latest version), validate in force; fall back to the `/id/{id}` bundle when the article cannot be mapped from the index; the light path does not write the full-norm LRU cache | 3 requests on cache miss (CE ~55 kB, CC ~632 kB) vs 1 request (CC 3.4 MB); fallback bundle as above |
+| Unindexed BOE id in `boe_get_article` | If the full norm is cached, serve from it; otherwise `/metadatos` + `/texto/indice` + `/texto/bloque/{bloque}` (latest version), validate in force; fall back to the `/id/{id}` bundle when the article cannot be mapped from the index; the light path does not write the full-norm LRU cache | 3 requests on cache miss (CE ~55 kB, CC ~632 kB) vs 1 request (CC 3.4 MB); fallback bundle as above |
 | `boe_search` without unindexed BOE ids in `norms` (and without unresolved norm names) | Searches the local index only; never fetches | 0 |
 | `boe_refresh_index()` | 27 `/metadatos` requests; re-indexes norms whose `fecha_actualizacion` or in-force state changed; drops norms no longer in force | ~2 s sequential, ~0.6 s at concurrency 4; +0.5 s per changed norm |
 | `refresh_ttl_hours` (default `0`) | If > 0, the first lookup after the TTL runs the `boe_refresh_index()` check inline | as above, once per TTL |
@@ -374,8 +372,10 @@ Article identifier as shown after `·` in `boe_search` results (e.g. `460`,
 are returned marked `[derogado]`. An unindexed BOE id (or a title/name
 resolved via the listing query, §3.1) is checked as in force on demand. For an
 unindexed id, the lightweight path (`/metadatos` + `/texto/indice` +
-`/texto/bloque/{bloque}`, falling back to `/id/{id}`) avoids downloading the
-full norm *(planned, iteration 10)*; cached full norms are reused.
+`/texto/bloque/{bloque}`, falling back to `/id/{id}` when the article cannot
+be mapped) avoids downloading the full norm and derives the hierarchy from
+the index headings; cached full norms are reused and the light path does not
+write the full-norm cache.
 
 ### `boe_get_toc(norm, max_chars=None, offset=0)`
 
@@ -416,7 +416,7 @@ deployment error if the database is missing.
 |---|---|
 | Downloads are parsed in memory with `ET.iterparse(io.BytesIO(raw))` and `elem.clear()` per block | Peak memory of a few MB per norm |
 | Per-instance LRU cache only for full norms fetched on demand (shared by `boe_search`, `boe_get_article`, `boe_get_toc`): `OrderedDict`, max `REMOTE_CACHE_MAX_ENTRIES = 8` and `REMOTE_CACHE_MAX_BYTES = 8 MiB` estimated; entries over budget are not stored and evicted entries are removed | Bounded memory; no module-level cache; instances remain collectable |
-| Lightweight article path parses `/metadatos`, the flat `/texto/indice` and one block; it does not populate the full-norm cache. Listing discovery responses are bounded (`limit` ≤ 5) and parsed in memory *(planned, iteration 10)* | Keeps discovery and single-article reads small; full-norm cache stays bounded |
+| Lightweight article path parses `/metadatos`, the flat `/texto/indice` and one block; it does not populate the full-norm cache. Listing discovery responses are bounded (`limit` ≤ 5) and parsed in memory | Keeps discovery and single-article reads small; full-norm cache stays bounded |
 | `LIMIT k` on FTS queries; output capped by `max_chars` | Bounded per-call allocations |
 | `httpx.AsyncClient` created per operation with `async with` | No pooled sessions retained |
 | SQLite connection opened per operation; `cache_size=-8000`, `temp_store=MEMORY`, `mmap_size=0` | No retained connections or mmap |
@@ -487,10 +487,11 @@ Offline suite (`pytest tools/boe_legal/test/`), HTTP via `httpx.MockTransport`.
   no-match resolution, `/metadatos` revalidation, listing 400/404/500 errors,
   no fetch when the local index resolves the norm, `boe_search_norms` remote
   title fallback.
-- Lightweight remote article (planned): `/metadatos` + `/texto/indice` +
+- Lightweight remote article: `/metadatos` + `/texto/indice` +
   `/texto/bloque/{bloque}` request sequence, article mapping via index ids or
-  titles, latest version parsing, bundle fallback when unmappable, no cache
-  write on the light path, cache reuse when the full norm is cached.
+  titles with derived hierarchy, latest version parsing, bundle fallback when
+  unmappable, no cache write on the light path, cache reuse when the full norm
+  is cached, wrapped fetch/not-in-force errors.
 - Pagination: offset normalization, absolute windows, `Offset`/`Size`/`EOF`
   markers without `Next`, offset past end, no-progress `EOF: false`, pages
   reconstructing the full content, content-based first-page `Size` marker,
@@ -509,9 +510,8 @@ Offline suite (`pytest tools/boe_legal/test/`), HTTP via `httpx.MockTransport`.
   parameters on single lines.
 
 Live suite (skipped unless `BOE_LIVE=1`): 3 requests total (CE metadatos, CE
-block `a12`, CE full text), no loops or retries. The listing query and the
-CE block request of the lightweight article path may be added when that path
-is implemented.
+block `a12`, CE full text), no loops or retries. Listing resolution and the
+lightweight CE/CC article path were verified with manual live smoke checks.
 
 ## 10. References
 

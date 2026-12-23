@@ -97,10 +97,12 @@ def test_get_article_resolves_unindexed_title_via_listing(tools):
     out = run(t.boe_get_article("Norma BOE-A-2004-12676", "1"))
     assert "La mayoria de edad y la capacidad juridica." in out
     assert "**Norma BOE-A-2004-12676" in out
-    # listing query + metadatos validation + on-demand bundle
-    assert len(fake.requests) == 3
+    # listing query + metadatos validation + light path (metadatos, indice, bloque)
+    assert len(fake.requests) == 5
     assert "/metadatos" in fake.requests[1]
-    assert "/id/BOE-A-2004-12676" in fake.requests[2]
+    assert "/texto/indice" in fake.requests[3]
+    assert fake.requests[4].endswith("/texto/bloque/a1")
+    assert not any(url.endswith("/id/BOE-A-2004-12676") for url in fake.requests)
 
 
 def test_listing_resolution_errors_are_clear(tools):

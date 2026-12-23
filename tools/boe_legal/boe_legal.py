@@ -287,10 +287,9 @@ class Tools:
             return None, [], None
         return ids, remote_ids, None
 
-    async def _remote_article(
-        self, boe_id: str, article: str, budget: int, offset: int = 0
+    def _render_remote_article(
+        self, meta, blocks: "list[Block]", article: str, budget: int, offset: int
     ) -> str:
-        meta, blocks = await self._fetch_remote_norm(boe_id)
         info = norm_info_from_meta(meta)
         block = find_article_in_blocks(blocks, article)
         if block is None:
@@ -309,6 +308,81 @@ class Tools:
             upcoming=block.upcoming,
             max_chars=budget,
             offset=offset,
+        )
+
+    async def _fetch_remote_article_light(self, boe_id: str, article: str):
+        """Fetch one article via metadatos + indice + bloque (no full bundle).
+
+        Returns ``(meta, block)`` or ``(meta, None)`` when the article cannot
+        be mapped from the flat index and the caller must fall back to the
+        full norm bundle.
+        """
+        async with _http_client(self.valves.timeout_ms) as client:
+            try:
+                meta = await fetch_metadatos(
+                    client, boe_id, "", sem=asyncio.Semaphore(1)
+                )
+            except BOEError as exc:
+                raise BOEError(f"could not fetch BOE id '{boe_id}': {exc}") from exc
+            if not meta.in_force:
+                raise BOEError(not_in_force_error_message(boe_id, meta))
+            meta = meta._replace(
+                abbr=meta.abbr or meta.boe_id,
+                name=meta.name or meta.title or meta.boe_id,
+            )
+            try:
+                entries = await fetch_indice(
+                    client, boe_id, sem=asyncio.Semaphore(1)
+                )
+            except BOEError as exc:
+                raise BOEError(f"could not fetch BOE id '{boe_id}': {exc}") from exc
+            mapped = find_article_in_index(entries, article)
+            if mapped is None:
+                return meta, None
+            try:
+                parsed = await fetch_bloque(
+                    client,
+                    boe_id,
+                    mapped.block_id,
+                    sem=asyncio.Semaphore(1),
+                )
+            except BOEError as exc:
+                raise BOEError(f"could not fetch BOE id '{boe_id}': {exc}") from exc
+        block = next(
+            (item for item in parsed if item.block_id == mapped.block_id),
+            parsed[0] if parsed else None,
+        )
+        if block is None:
+            return meta, None
+        if not block.hierarchy and mapped.hierarchy:
+            block = block._replace(hierarchy=mapped.hierarchy)
+        return meta, block
+
+    async def _remote_article(
+        self, boe_id: str, article: str, budget: int, offset: int = 0
+    ) -> str:
+        cached = self._remote_cache_get(boe_id)
+        if cached is not None:
+            meta, blocks = cached
+            return self._render_remote_article(
+                meta, blocks, article, budget, offset
+            )
+        meta, block = await self._fetch_remote_article_light(boe_id, article)
+        if block is not None:
+            info = norm_info_from_meta(meta)
+            return format_article_output(
+                info,
+                block.title,
+                block.hierarchy,
+                block.text,
+                derogado=bool(block.derogado),
+                upcoming=block.upcoming,
+                max_chars=budget,
+                offset=offset,
+            )
+        full_meta, blocks = await self._fetch_remote_norm(boe_id)
+        return self._render_remote_article(
+            full_meta, blocks, article, budget, offset
         )
 
     async def _remote_toc(self, boe_id: str, budget: int, offset: int = 0) -> str:
@@ -1001,6 +1075,85 @@ def parse_texto(xml_bytes: bytes, *, today: Optional[date] = None) -> list[Block
     return blocks
 
 
+class IndexEntry(NamedTuple):
+    """One flat ``/texto/indice`` entry (no ``tipo`` or hierarchy)."""
+
+    block_id: str
+    title: str
+    fecha_actualizacion: str = ""
+    url: str = ""
+
+
+def parse_indice(xml_bytes: bytes) -> list[IndexEntry]:
+    """Parse a BOE ``/texto/indice`` response into :class:`IndexEntry` rows."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as exc:
+        raise BOEError(f"invalid indice XML: {exc}") from exc
+
+    status = _elem_text(root, "status/code")
+    if status != "200":
+        detail = _elem_text(root, "status/text") or "unexpected response"
+        raise BOEError(f"BOE indice request failed ({status}): {detail}")
+
+    entries: list[IndexEntry] = []
+    for elem in root.findall(".//bloque"):
+        block_id = _elem_text(elem, "id")
+        if not block_id:
+            continue
+        entries.append(
+            IndexEntry(
+                block_id=block_id,
+                title=_elem_text(elem, "titulo"),
+                fecha_actualizacion=_elem_text(elem, "fecha_actualizacion"),
+                url=_elem_text(elem, "url"),
+            )
+        )
+    if not entries:
+        raise BOEError("BOE indice response has no bloques")
+    return entries
+
+
+def index_blocks_from_entries(entries: list[IndexEntry]) -> list[Block]:
+    """Approximate blocks from the flat index, with derived hierarchy.
+
+    ``/texto/indice`` carries no ``tipo`` flag; titles are matched by prefix
+    to track TÍTULO/CAPÍTULO/SECCIÓN context as the full parser does.
+    """
+    hierarchy = {"titulo": "", "capitulo": "", "seccion": ""}
+    blocks: list[Block] = []
+    for entry in entries:
+        title = entry.title or ""
+        up = title.upper()
+        if up.startswith(("TÍTULO", "TITULO")):
+            hierarchy["titulo"] = title
+            hierarchy["capitulo"] = ""
+            hierarchy["seccion"] = ""
+        elif up.startswith(("CAPÍTULO", "CAPITULO")):
+            hierarchy["capitulo"] = title
+            hierarchy["seccion"] = ""
+        elif up.startswith(("SECCIÓN", "SECCION")):
+            hierarchy["seccion"] = title
+        blocks.append(
+            Block(
+                entry.block_id,
+                "precepto",
+                title,
+                _hierarchy_label(hierarchy),
+                "",
+                0,
+                "",
+                "",
+            )
+        )
+    return blocks
+
+
+def find_article_in_index(entries: list[IndexEntry], article: str) -> Optional[Block]:
+    """Map an article identifier to one index entry (with derived hierarchy)."""
+    return find_article_in_blocks(index_blocks_from_entries(entries), article)
+
+
 # ──────────────────────────────────────────────
 #  SQLite index
 # ──────────────────────────────────────────────
@@ -1233,6 +1386,10 @@ def texto_url(boe_id: str) -> str:
     return f"{BOE_API_BASE}/id/{boe_id}/texto"
 
 
+def indice_url(boe_id: str) -> str:
+    return f"{BOE_API_BASE}/id/{boe_id}/texto/indice"
+
+
 def bloque_url(boe_id: str, block_id: str) -> str:
     return f"{BOE_API_BASE}/id/{boe_id}/texto/bloque/{block_id}"
 
@@ -1282,6 +1439,27 @@ async def fetch_texto(
 ) -> list[Block]:
     async with sem:
         raw = await _get_xml(client, texto_url(boe_id))
+    return parse_texto(raw, today=today)
+
+
+async def fetch_indice(
+    client: httpx.AsyncClient, boe_id: str, *, sem: asyncio.Semaphore
+) -> list[IndexEntry]:
+    async with sem:
+        raw = await _get_xml(client, indice_url(boe_id))
+    return parse_indice(raw)
+
+
+async def fetch_bloque(
+    client: httpx.AsyncClient,
+    boe_id: str,
+    block_id: str,
+    *,
+    sem: asyncio.Semaphore,
+    today: Optional[date] = None,
+) -> list[Block]:
+    async with sem:
+        raw = await _get_xml(client, bloque_url(boe_id, block_id))
     return parse_texto(raw, today=today)
 
 

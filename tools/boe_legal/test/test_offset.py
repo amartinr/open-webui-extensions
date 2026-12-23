@@ -314,7 +314,7 @@ def test_offset_does_not_break_remote_articles_or_toc(tools):
     markers, rest = _split_markers(out)
     assert markers["Offset"] == "5"
     assert "yoria de edad" in out and "La mayoria de edad" not in out
-    assert len(fake.requests) == 1
+    assert len(fake.requests) == 3  # metadatos + indice + bloque
     toc = run(t.boe_get_toc(unindexed, offset=1))
     assert "Offset: 1" in toc and "Norma BOE-A-2004-12676" in toc
-    assert len(fake.requests) == 1
+    assert len(fake.requests) == 4  # toc fetches the full bundle

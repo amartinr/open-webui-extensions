@@ -74,6 +74,44 @@ def listing_xml(items):
     ).encode()
 
 
+INDICE_XML = b"""<?xml version="1.0" encoding="utf-8"?>
+<response><status><code>200</code><text>ok</text></status><data>
+  <bloque><id>tpreliminar</id><titulo>TITULO PRELIMINAR</titulo></bloque>
+  <bloque><id>a1</id><titulo>Articulo 1</titulo></bloque>
+  <bloque><id>ci</id><titulo>CAPITULO I</titulo></bloque>
+  <bloque><id>a2</id><titulo>Articulo 2</titulo></bloque>
+</data></response>"""
+
+BLOQUES_XML = {
+    "tpreliminar": b'<bloque id="tpreliminar" tipo="encabezado" titulo="TITULO PRELIMINAR"/>',
+    "a1": (
+        b'<bloque id="a1" tipo="precepto" titulo="Articulo 1">'
+        b'<version fecha_vigencia="20000101">'
+        b'<p>La mayoria de edad y la capacidad juridica.</p>'
+        b"</version></bloque>"
+    ),
+    "ci": b'<bloque id="ci" tipo="encabezado" titulo="CAPITULO I"/>',
+    "a2": (
+        b'<bloque id="a2" tipo="precepto" titulo="Articulo 2">'
+        b'<version fecha_vigencia="20000101">'
+        b'<p>El arrendamiento urbano y la vivienda.</p>'
+        b"</version></bloque>"
+    ),
+}
+
+
+def bloque_response(block_id):
+    inner = BLOQUES_XML.get(block_id)
+    if inner is None:
+        return None
+    return (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b"<response><status><code>200</code><text>ok</text></status><data>"
+        + inner
+        + b"</data></response>"
+    )
+
+
 class FakeBOE:
     """Configurable BOE API stand-in with a request log."""
 
@@ -85,6 +123,9 @@ class FakeBOE:
         self.fail_status: set[str] = set()
         self.listing_hits: list = []
         self.fail_listing = False
+        self.indice_xml = None
+        self.fail_indice = False
+        self.fail_blocks: set[str] = set()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -127,6 +168,18 @@ class FakeBOE:
             )
         if url.endswith("/texto"):
             return httpx.Response(200, content=TEXTO_XML)
+        if url.endswith("/texto/indice"):
+            if self.fail_indice:
+                return httpx.Response(503, text="unavailable")
+            return httpx.Response(200, content=self.indice_xml or INDICE_XML)
+        if "/texto/bloque/" in url:
+            block_id = url.rsplit("/", 1)[1]
+            if block_id in self.fail_blocks:
+                return httpx.Response(503, text="unavailable")
+            body = bloque_response(block_id)
+            if body is None:
+                return httpx.Response(404)
+            return httpx.Response(200, content=body)
         return httpx.Response(404)
 
 
