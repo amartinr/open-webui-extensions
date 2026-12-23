@@ -45,6 +45,7 @@ def test_search_no_match_and_bad_arguments(tools):
     bad = run(t.boe_search("edad", norms=["NOPE"]))
     assert bad.startswith("Error: unknown norm 'NOPE'")
     assert "CC, CCom, CE" in bad  # abbreviations from the index, sorted
+    assert "boe_search, boe_get_article and boe_get_toc" in bad
 
 
 def test_search_respects_limit_and_max_chars(tools):
@@ -64,6 +65,10 @@ def test_search_accepts_norm_aliases(tools):
     assert "Código Civil (CC)" in out
     out = run(t.boe_search("edad", norms=["BOE-A-1889-4763"]))
     assert "Código Civil (CC)" in out
+    # mixing an indexed norm and an unindexed BOE id searches both
+    mixed = run(t.boe_search("edad", norms=["CC", "BOE-A-2004-12676"]))
+    assert "Código Civil (CC)" in mixed
+    assert "Norma BOE-A-2004-12676" in mixed
 
 
 def test_get_article_by_number_block_id_and_title(tools):
@@ -90,10 +95,15 @@ def test_get_article_errors(tools):
     assert "Valid abbreviations" not in missing
 
 
-def test_unindexed_boe_id_fetches_article_and_toc_on_demand(tools):
+def test_unindexed_boe_id_fetches_article_toc_and_search_on_demand(tools):
     t, fake = tools
     unindexed = "BOE-A-2004-12676"
     fake.requests.clear()
+    search = run(t.boe_search("arrendamiento vivienda", norms=[unindexed], limit=1))
+    assert "**Norma BOE-A-2004-12676 (BOE-A-2004-12676) · Articulo 2**" in search
+    assert "El arrendamiento urbano y la vivienda." in search
+    assert f"---\n{unindexed} · https://www.boe.es/buscar/act.php?id={unindexed}" in search
+    assert len(fake.requests) == 1
     article = run(t.boe_get_article(unindexed, "1"))
     assert "Norma BOE-A-2004-12676" in article
     assert "La mayoria de edad" in article
@@ -101,18 +111,37 @@ def test_unindexed_boe_id_fetches_article_and_toc_on_demand(tools):
     toc = run(t.boe_get_toc(unindexed))
     assert "**Norma BOE-A-2004-12676 (BOE-A-2004-12676)** — 2 preceptos" in toc
     assert len(fake.requests) == 1  # served from the in-memory cache
-    # The on-demand fetch is memory-only: no DB row is added.
-    search_filter = run(t.boe_search("edad", norms=[unindexed]))
-    assert search_filter.startswith(
-        "Error: BOE id 'BOE-A-2004-12676' is not in the indexed corpus."
+    multi = run(
+        t.boe_search(
+            queries=["mayoria de edad", "capacidad juridica"],
+            norms=[unindexed],
+        )
     )
-    assert "boe_get_article" in search_filter and "boe_get_toc" in search_filter
-    assert "Valid abbreviations" not in search_filter
+    assert multi.count("**Norma BOE-A-2004-12676 (BOE-A-2004-12676) · Articulo 1**") == 1
+    assert "Query: capacidad juridica" in multi
+    assert len(fake.requests) == 1
+    # The on-demand fetch is memory-only: no DB row is added.
     conn = boe_legal._connect(boe_legal._db_path())
     try:
         assert conn.execute("SELECT count(*) FROM norms").fetchone()[0] == 27
     finally:
         conn.close()
+
+
+def test_search_without_unindexed_ids_never_fetches(tools):
+    t, fake = tools
+    fake.requests.clear()
+    out = run(t.boe_search("arrendamiento vivienda"))
+    assert "El arrendamiento urbano y la vivienda." in out
+    assert fake.requests == []
+
+
+def test_search_rejects_too_many_unindexed_ids(tools):
+    t, fake = tools
+    fake.requests.clear()
+    ids = [f"BOE-A-2004-{n}" for n in range(12690, 12695)]
+    out = run(t.boe_search("edad", norms=ids))
+    assert out.startswith("Error: boe_search can fetch at most")
 
 
 def test_unindexed_boe_id_fetch_errors_are_clear(tools):
@@ -122,11 +151,15 @@ def test_unindexed_boe_id_fetch_errors_are_clear(tools):
     out = run(t.boe_get_article(failing, "1"))
     assert out.startswith(f"Error: could not fetch BOE id '{failing}'")
     assert "503" in out
+    out = run(t.boe_search("edad", norms=[failing]))
+    assert out.startswith(f"Error: could not fetch BOE id '{failing}'")
     revoked = "BOE-A-2004-12678"
     fake.not_in_force.add(revoked)
     out = run(t.boe_get_toc(revoked))
     assert out.startswith(f"Error: BOE id '{revoked}' is not consolidated and in force")
     assert "vigencia_agotada=S" in out
+    out = run(t.boe_search("edad", norms=[revoked]))
+    assert out.startswith(f"Error: BOE id '{revoked}' is not consolidated and in force")
 
 
 def test_remote_cache_is_lru_and_bounded(tools, monkeypatch):

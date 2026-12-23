@@ -1,7 +1,7 @@
 # Implementation Plan — boe_legal
 
 Branch: `feat/boe_legal_tool`
-Status: delivered (v1.4.0). Design: [DESIGN.md](./DESIGN.md). Usage:
+Status: delivered (v1.5.0). Design: [DESIGN.md](./DESIGN.md). Usage:
 [README.md](./README.md).
 
 ## 1. Conventions
@@ -104,6 +104,13 @@ of minors (DESIGN §1).
 - [x] Bounded per-instance LRU cache (8 entries / 8 MiB estimated) with eviction; oversized entries are not cached; no disk writes.
 - [x] `boe_search` still searches the local index only; clear errors for fetch/parse/not-in-force failures.
 - [x] Offline fallback tests and documentation updates.
+
+### Iteration 8 — On-demand search for unindexed BOE ids (done, v1.5.0)
+
+- [x] `boe_search` accepts unindexed BOE ids in `norms` (max 4 per call), fetches them on demand and searches the blocks in memory with the same strict-then-relaxed BM25 rules.
+- [x] Shared BM25 ranking between the index fallback and on-demand blocks; searches without unindexed ids in `norms` never fetch.
+- [x] Tests for on-demand search, cache reuse across search/article/TOC, mixed indexed + unindexed filters, remote-id cap, error propagation and block/index parity.
+- [x] Documentation updates (`DESIGN.md`, `README.md`).
 
 ## 5. Out of scope
 

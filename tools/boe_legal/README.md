@@ -4,7 +4,7 @@ Open WebUI tool for querying Spanish basic legislation in force from the
 consolidated texts published by the Agencia Estatal Boletín Oficial del Estado
 (AEBOE).
 
-Version 1.4.0. Design: [DESIGN.md](./DESIGN.md). Implementation record:
+Version 1.5.0. Design: [DESIGN.md](./DESIGN.md). Implementation record:
 [PLAN.md](./PLAN.md).
 
 ## Function
@@ -16,9 +16,10 @@ Version 1.4.0. Design: [DESIGN.md](./DESIGN.md). Implementation record:
   `estado_consolidacion=3 Finalizado`). No historical versions.
 - Answers from a local per-article SQLite index (FTS5, BM25 fallback); one call
   resolves one or more queries.
-- `boe_get_article` and `boe_get_toc` can also fetch an unindexed BOE id on
-  demand from the BOE open-data API, validated as consolidated and in force,
-  and cached in memory with LRU eviction (no disk writes).
+- `boe_search` (when `norms` names it), `boe_get_article` and `boe_get_toc`
+  can also fetch an unindexed BOE id on demand from the BOE open-data API,
+  validated as consolidated and in force, and cached in memory with LRU
+  eviction (no disk writes).
 - No background activity; two files on disk (`boe_index.db`,
   `boe_synonyms.json`).
 
@@ -52,12 +53,12 @@ boe_search_norms(query)
 boe_refresh_index()
 ```
 
-- `boe_search` — up to `limit` articles with their text, from the local index
-  only (never fetches unindexed norms). `norms` restricts by abbreviation
-  (`["CC", "CP"]`), BOE id or name. `queries` resolves several queries in one
-  call with deduplicated hits. Strict all-terms matching is followed by a
-  relaxed OR search (non-stopword terms, Spanish stemmer, synonym lexicon,
-  coverage re-ranking) when strict results are insufficient.
+- `boe_search` — up to `limit` articles with their text, from the local index;
+  unindexed BOE ids in `norms` are fetched on demand (max 4 per call) and
+  searched in memory with the same matching rules. `queries` resolves several
+  queries in one call with deduplicated hits. Strict all-terms matching is
+  followed by a relaxed OR search (non-stopword terms, Spanish stemmer, synonym
+  lexicon, coverage re-ranking) when strict results are insufficient.
 - `boe_get_article` — one article by the identifier shown after `·` in
   `boe_search` (e.g. `460`, `artículo veintidós`), block id (`a12`) or provision
   title. An unindexed BOE id is fetched on demand.
@@ -71,10 +72,13 @@ boe_refresh_index()
 
 ### Unindexed BOE ids
 
+`boe_search` (when `norms` contains the id, up to 4 ids per call),
 `boe_get_article` and `boe_get_toc` accept a BOE id that is not in the local
 index. They request `/id/{id}` from the BOE open-data API, verify the in-force
-predicate, and return the same output format; nothing is written to
-`boe_index.db` and `boe_search` is not affected. Fetched norms are kept in a
+predicate, and return the same output format; `boe_search` ranks the fetched
+blocks in memory with the index matching rules (strict then relaxed) and
+nothing is written to `boe_index.db`. Searches whose `norms` filter has no
+unindexed id stay local and never fetch. Fetched norms are kept in a
 per-instance in-memory LRU cache (max 8 entries and 8 MiB estimated; entries
 over the byte budget are not cached). Fetch, parse, not-in-force and
 not-consolidated failures return plain `Error: …` text.
@@ -207,7 +211,9 @@ SQLite, search uses a pure-Python BM25 fallback.
 - Fixed corpus of 27 norms from `boe_corpus.json` for `boe_search`; no
   catalogue crawl.
 - Unindexed norms can be consulted only by BOE id (not by unknown abbreviation
-  or name) and require access to the BOE API at lookup time.
+  or name), and only via the `norms` filter of `boe_search` or via
+  `boe_get_article`/`boe_get_toc`; they require access to the BOE API at lookup
+  time.
 
 ## License
 

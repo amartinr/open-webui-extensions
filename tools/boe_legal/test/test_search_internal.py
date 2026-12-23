@@ -191,6 +191,40 @@ def test_bm25_fallback_matches_fts_on_relaxed_queries(tmp_path):
         assert fts == bm and fts, query
 
 
+def test_search_blocks_matches_the_indexed_bm25_path(tmp_path):
+    blocks = _blocks()
+    conn = _db(tmp_path / "db", use_fts5=False)
+    try:
+        for query in ("mayoria de edad", "arrendamiento vivienda"):
+            local = [
+                (h.norm_id, h.block_id, h.title, h.text, h.derogado, h.upcoming)
+                for h in boe_legal.search_articles(
+                    conn, query, norm_ids=["BOE-A-1889-4763"]
+                )
+            ]
+            remote = [
+                (h.norm_id, h.block_id, h.title, h.text, h.derogado, h.upcoming)
+                for h in boe_legal.search_blocks(
+                    blocks, query, norm_id="BOE-A-1889-4763"
+                )
+            ]
+            assert local == remote and local, query
+    finally:
+        conn.close()
+
+
+def test_search_blocks_excludes_non_precepto_and_derogated():
+    hits = boe_legal.search_blocks(
+        _blocks(), "preliminar", norm_id="BOE-A-1889-4763"
+    )
+    assert hits == []
+    hits = boe_legal.search_blocks(
+        _blocks(), "mayoria", norm_id="BOE-A-1889-4763"
+    )
+    assert [h.block_id for h in hits] == ["a1"]
+    assert boe_legal.search_blocks(_blocks(), "", norm_id="BOE-A-1889-4763") == []
+
+
 def test_stem_token_handles_verb_forms_and_plurals():
     for form in ("consumir", "consumirlas", "consumen", "consumida", "consumidos"):
         assert boe_legal.stem_token(form).startswith("consum"), form

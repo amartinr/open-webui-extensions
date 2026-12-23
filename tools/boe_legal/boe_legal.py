@@ -7,7 +7,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Answers questions about Spanish basic legislation in force using the consolidated legislation published by the AEBOE. Returns the text of the relevant article (not the whole law) with its citation, and one call can resolve several queries at once.
 required_open_webui_version: 0.9.0
 requirements: httpx
-version: 1.4.0
+version: 1.5.0
 licence: MIT
 """
 
@@ -57,6 +57,8 @@ SCHEMA_VERSION = "2"
 # Memory-only cache for norms fetched on demand from the BOE API.
 REMOTE_CACHE_MAX_ENTRIES = 8
 REMOTE_CACHE_MAX_BYTES = 8 * 1024 * 1024
+# Bound on unindexed BOE ids fetched by a single boe_search call.
+MAX_REMOTE_SEARCH_NORMS = 4
 
 
 # ──────────────────────────────────────────────
@@ -308,11 +310,11 @@ class Tools:
     ) -> str:
         """Search Spanish legislation in force and return the matching articles with their text.
 
-        Each hit header shows the norm and the article identifier after "·"; that identifier is valid for boe_get_article. Searches the local index only; unindexed BOE ids are not fetched.
+        Each hit header shows the norm and the article identifier after "·"; that identifier is valid for boe_get_article. Searches the local index; unindexed BOE ids passed in norms are fetched on demand from the BOE API.
 
         :param query: A legal question or keywords, in Spanish.
         :param queries: Several queries to resolve in one call; hits are deduplicated.
-        :param norms: Optional norm identifiers to restrict the search: abbreviations (e.g. ["CC", "CP"]), indexed BOE ids or display names.
+        :param norms: Optional norm identifiers to restrict the search: abbreviations (e.g. ["CC", "CP"]), BOE ids (unindexed ones are fetched on demand) or display names.
         :param limit: Maximum articles returned per query (1-10, default 3).
         :param max_chars: Maximum characters in the result (capped at 32768).
         """
@@ -333,19 +335,60 @@ class Tools:
             db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             try:
-                norm_ids, filter_error = _resolve_norms_filter(conn, norms)
+                norm_ids, remote_ids, filter_error = _resolve_norms_filter(conn, norms)
                 if filter_error:
                     return filter_error
                 infos = {
                     row["id"]: norm_info_from_row(row)
                     for row in conn.execute("SELECT * FROM norms")
                 }
-                sections: list[tuple[str, list[ArticleHit]]] = []
+                local_hits: list[list[ArticleHit]] = []
                 for term in terms:
-                    hits = search_articles(conn, term, norm_ids=norm_ids, limit=lim)
-                    sections.append((term if len(terms) > 1 else "", hits))
+                    if norm_ids is None or norm_ids:
+                        local_hits.append(
+                            search_articles(conn, term, norm_ids=norm_ids, limit=lim)
+                        )
+                    else:
+                        local_hits.append([])
             finally:
                 conn.close()
+            remote_norms: list[tuple[str, list]] = []
+            if remote_ids:
+                await self._emit_status(
+                    __event_emitter__, "Fetching BOE norms…", verbose=verbose
+                )
+                for boe_id in remote_ids:
+                    meta, blocks = await self._fetch_remote_norm(boe_id)
+                    infos[meta.boe_id] = norm_info_from_meta(meta)
+                    remote_norms.append((meta.boe_id, blocks))
+            synonyms = load_synonyms(db_path.parent) if remote_norms else {}
+            sections: list[tuple[str, list[ArticleHit]]] = []
+            for term, indexed_hits in zip(terms, local_hits):
+                candidates = list(indexed_hits)
+                remote_hits: list[ArticleHit] = []
+                for norm_id, blocks in remote_norms:
+                    remote_hits.extend(
+                        search_blocks(
+                            blocks,
+                            term,
+                            norm_id=norm_id,
+                            limit=lim,
+                            synonyms=synonyms,
+                        )
+                    )
+                remote_hits.sort(
+                    key=lambda hit: (-hit.score, hit.norm_id, hit.block_id)
+                )
+                candidates.extend(remote_hits)
+                hits: list[ArticleHit] = []
+                seen_hits: set[tuple[str, str]] = set()
+                for hit in candidates:
+                    key = (hit.norm_id, hit.block_id)
+                    if key in seen_hits:
+                        continue
+                    seen_hits.add(key)
+                    hits.append(hit)
+                sections.append((term if len(terms) > 1 else "", hits[:lim]))
             await self._emit_status(
                 __event_emitter__, "Search complete", verbose=verbose, done=True
             )
@@ -1436,31 +1479,43 @@ def _search_fts(
     return [_row_to_hit(row) for row in rows]
 
 
-def _search_bm25(
-    conn: sqlite3.Connection,
+class _SearchDoc(NamedTuple):
+    """One searchable precepto (indexed row or on-demand block)."""
+
+    norm_id: str
+    block_id: str
+    title: str
+    hierarchy: str
+    text: str
+    derogado: int
+    upcoming: str
+    ord: int
+
+
+def _bm25_hits(
+    docs: list[_SearchDoc],
     tokens: list[str],
-    norm_ids: Optional[list[str]],
     limit: int,
+    synonyms: dict[str, tuple[str, ...]],
 ) -> list[ArticleHit]:
-    """Pure-Python BM25 over the ``precepto`` rows (no FTS5 available)."""
-    clause, params = _norm_filter("norm_id", norm_ids)
-    rows = conn.execute(
-        "SELECT norm_id, block_id, title, hierarchy, text, derogado, upcoming, ord "
-        "FROM blocks WHERE tipo = 'precepto' AND derogado = 0" + clause,
-        params,
-    ).fetchall()
-    if not rows:
+    """Pure-Python BM25 ranking shared by local and on-demand searches.
+
+    Strict all-terms hits come first; if they do not fill ``limit``, the query
+    is relaxed to an OR over non-stopword terms expanded with the stemmer and
+    synonym lexicon and re-ranked by concept coverage.
+    """
+    if not docs or limit <= 0:
         return []
 
-    n_docs = len(rows)
+    n_docs = len(docs)
     doc_text: list[dict[str, int]] = []
     doc_len: list[int] = []
     doc_freq: dict[str, int] = {}
-    for row in rows:
+    for doc in docs:
         text_counts: dict[str, int] = {}
-        for tok in tokenize(row["text"]):
+        for tok in tokenize(doc.text):
             text_counts[tok] = text_counts.get(tok, 0) + 1
-        title_tokens = set(tokenize(row["title"]))
+        title_tokens = set(tokenize(doc.title))
         doc_text.append({**text_counts, **{t: text_counts.get(t, 0) + 2 for t in title_tokens}})
         doc_len.append(sum(text_counts.values()) or 1)
         for tok in set(text_counts) | title_tokens:
@@ -1483,11 +1538,7 @@ def _search_bm25(
         terms.append((token, matched, idf))
     strict_possible = all(matched for _, matched, _ in terms)
     relaxed = relaxed_tokens(tokens)
-    relaxed_groups = (
-        expand_query_groups(relaxed, load_synonyms(_conn_db_dir(conn)))
-        if relaxed
-        else []
-    )
+    relaxed_groups = expand_query_groups(relaxed, synonyms) if relaxed else []
     relaxed_keep = set(relaxed)
 
     strict: list[tuple[float, int]] = []
@@ -1511,32 +1562,93 @@ def _search_bm25(
             strict.append((score, idx))
         elif matched_relaxed and score > 0 and relaxed_groups:
             coverage = group_coverage(
-                relaxed_groups, f"{rows[idx]['title']} {rows[idx]['text']}"
+                relaxed_groups, f"{docs[idx].title} {docs[idx].text}"
             )
             relaxed_hits.append((coverage, score, idx))
 
-    strict.sort(key=lambda item: (-item[0], rows[item[1]]["norm_id"], rows[item[1]]["ord"]))
+    strict.sort(key=lambda item: (-item[0], docs[item[1]].norm_id, docs[item[1]].ord))
     relaxed_hits.sort(
-        key=lambda item: (-item[0], -item[1], rows[item[2]]["norm_id"], rows[item[2]]["ord"])
+        key=lambda item: (-item[0], -item[1], docs[item[2]].norm_id, docs[item[2]].ord)
     )
     ordered = strict + [(score, idx) for _, score, idx in relaxed_hits]
 
     hits: list[ArticleHit] = []
     for score, idx in ordered[:limit]:
-        row = rows[idx]
+        doc = docs[idx]
         hits.append(
             ArticleHit(
-                norm_id=row["norm_id"],
-                block_id=row["block_id"],
-                title=row["title"],
-                hierarchy=row["hierarchy"],
-                text=row["text"],
-                derogado=row["derogado"],
-                upcoming=row["upcoming"],
+                norm_id=doc.norm_id,
+                block_id=doc.block_id,
+                title=doc.title,
+                hierarchy=doc.hierarchy,
+                text=doc.text,
+                derogado=doc.derogado,
+                upcoming=doc.upcoming,
                 score=score,
             )
         )
     return hits
+
+
+def _search_bm25(
+    conn: sqlite3.Connection,
+    tokens: list[str],
+    norm_ids: Optional[list[str]],
+    limit: int,
+) -> list[ArticleHit]:
+    """Pure-Python BM25 over the ``precepto`` rows (no FTS5 available)."""
+    clause, params = _norm_filter("norm_id", norm_ids)
+    rows = conn.execute(
+        "SELECT norm_id, block_id, title, hierarchy, text, derogado, upcoming, ord "
+        "FROM blocks WHERE tipo = 'precepto' AND derogado = 0" + clause,
+        params,
+    ).fetchall()
+    docs = [
+        _SearchDoc(
+            row["norm_id"],
+            row["block_id"],
+            row["title"],
+            row["hierarchy"],
+            row["text"],
+            row["derogado"],
+            row["upcoming"],
+            row["ord"],
+        )
+        for row in rows
+    ]
+    if not docs:
+        return []
+    synonyms = load_synonyms(_conn_db_dir(conn)) if relaxed_tokens(tokens) else {}
+    return _bm25_hits(docs, tokens, limit, synonyms)
+
+
+def search_blocks(
+    blocks: list[Block],
+    query: str,
+    *,
+    norm_id: str,
+    limit: int = 5,
+    synonyms: Optional[dict[str, tuple[str, ...]]] = None,
+) -> list[ArticleHit]:
+    """Search precepto blocks fetched on demand with the index matching rules."""
+    tokens = tokenize(query)
+    if not tokens or limit <= 0:
+        return []
+    docs = [
+        _SearchDoc(
+            norm_id,
+            block.block_id,
+            block.title,
+            block.hierarchy,
+            block.text,
+            block.derogado,
+            block.upcoming,
+            ord_idx,
+        )
+        for ord_idx, block in enumerate(blocks)
+        if block.tipo == "precepto" and not block.derogado
+    ]
+    return _bm25_hits(docs, tokens, limit, synonyms or {})
 
 
 def search_articles(
@@ -1775,7 +1887,7 @@ def format_search_output(
         chunks.append("")
 
     if not any_hit:
-        return "No articles found in the indexed legislation."
+        return "No articles found in the searched legislation."
 
     body = "\n".join(chunks).strip()
     footer = ""
@@ -1834,19 +1946,12 @@ _BOE_ID_RE = re.compile(r"^BOE-[A-Z]-\d{4}-\d+$", re.IGNORECASE)
 
 def unknown_norm_error(conn: sqlite3.Connection, key: str) -> str:
     raw = str(key).strip()
-    if _BOE_ID_RE.match(raw):
-        return (
-            f"Error: BOE id '{raw}' is not in the indexed corpus. "
-            "boe_search only searches indexed norms; use boe_get_article or "
-            "boe_get_toc to fetch it on demand, or boe_search_norms to list "
-            "the indexed BOE ids."
-        )
     return (
         f"Error: unknown norm '{raw}'. "
         f"Valid abbreviations: {valid_abbreviations(conn)}; "
         "BOE ids (format BOE-A-YYYY-NNNNN) are fetched on demand by "
-        "boe_get_article and boe_get_toc; display names of indexed norms are "
-        "also accepted. Use boe_search_norms to list them."
+        "boe_search, boe_get_article and boe_get_toc; display names of indexed "
+        "norms are also accepted. Use boe_search_norms to list them."
     )
 
 
@@ -2063,16 +2168,31 @@ def _collect_queries(query: Any, queries: Any) -> Optional[list[str]]:
 
 def _resolve_norms_filter(
     conn: sqlite3.Connection, norms: Any
-) -> tuple[Optional[list[str]], Optional[str]]:
+) -> tuple[Optional[list[str]], list[str], Optional[str]]:
+    """Split the ``norms`` filter into indexed norm ids and unindexed BOE ids."""
     if norms is None:
-        return None, None
+        return None, [], None
     if isinstance(norms, str):
         norms = [norms]
     ids: list[str] = []
+    remote_ids: list[str] = []
     for item in norms:
-        row = resolve_norm(conn, str(item))
+        raw = str(item).strip()
+        row = resolve_norm(conn, raw)
         if row is None:
-            return None, unknown_norm_error(conn, str(item))
+            if _BOE_ID_RE.match(raw):
+                boe_id = raw.upper()
+                if boe_id not in remote_ids:
+                    remote_ids.append(boe_id)
+                continue
+            return None, [], unknown_norm_error(conn, raw)
         if row["id"] not in ids:
             ids.append(row["id"])
-    return (ids or None), None
+    if len(remote_ids) > MAX_REMOTE_SEARCH_NORMS:
+        return None, [], (
+            f"Error: boe_search can fetch at most {MAX_REMOTE_SEARCH_NORMS} "
+            "unindexed BOE ids per call; narrow the norms filter."
+        )
+    if not ids and not remote_ids:
+        return None, [], None
+    return ids, remote_ids, None

@@ -63,9 +63,10 @@ It is not used:
 
 ### 2.3 Request policy
 
-- The query path uses the local index; only `boe_get_article` and
-  `boe_get_toc` fall back to one `/id/{id}` request when a BOE id is not
-  indexed. `boe_search` never fetches.
+- The query path uses the local index; `boe_search`, `boe_get_article` and
+  `boe_get_toc` fall back to one `/id/{id}` request per unindexed BOE id
+  (`boe_search` only when `norms` names it, up to 4 ids per call). Searches
+  without unindexed BOE ids in `norms` never fetch.
 - On-demand fetches are single-norm, no retries, no disk writes, and cached in
   a bounded per-instance LRU memory cache.
 - Metadata checks use bounded concurrency (4).
@@ -227,8 +228,8 @@ lookups return `Error: <norm> is no longer in force`. Every hit carries
 | Deployment build (`build_index.py`) | Rebuilds the database from scratch from `boe_corpus.json`: one `/id/{id}` request per norm (metadatos + texto), in-memory parse, index; seeds `boe_synonyms.json` if absent. Locates `boe_legal.py` via `--module`, script directory, `--dest`, cwd, or `<DATA_DIR>/cache/tools/*/boe_legal.py` | 27 requests, ~4 s |
 | Index file missing | Lookup fails with `Error: BOE index not found at <path>; build it at deployment time with build_index.py`; no request, no file created | 0 |
 | Lookup (`boe_search`, `boe_get_article`, `boe_get_toc`, `boe_search_norms`) | Read-only SQLite query; the only index check is that the file exists | < 1 ms local query |
-| Unindexed BOE id (`boe_get_article`, `boe_get_toc`) | Fetch `/id/{id}` from the BOE API, check the in-force predicate, parse in memory, serve from the bounded per-instance LRU cache (max 8 entries / 8 MiB estimated); no DB write | 1 request on cache miss, 0 on hit; errors are returned as plain `Error: …` |
-| `boe_search` with an unindexed BOE id | Returns an error; never fetches | 0 |
+| Unindexed BOE id (`boe_search` norms filter, `boe_get_article`, `boe_get_toc`) | Fetch `/id/{id}` from the BOE API, check the in-force predicate, parse in memory, serve from the bounded per-instance LRU cache (max 8 entries / 8 MiB estimated); no DB write. `boe_search` ranks the fetched blocks in memory with the same strict-then-relaxed matching rules | 1 request per norm on cache miss, 0 on hit; errors are returned as plain `Error: …` |
+| `boe_search` without unindexed BOE ids in `norms` | Searches the local index only; never fetches | 0 |
 | `boe_refresh_index()` | 27 `/metadatos` requests; re-indexes norms whose `fecha_actualizacion` or in-force state changed; drops norms no longer in force | ~2 s sequential, ~0.6 s at concurrency 4; +0.5 s per changed norm |
 | `refresh_ttl_hours` (default `0`) | If > 0, the first lookup after the TTL runs the `boe_refresh_index()` check inline | as above, once per TTL |
 | `build_index.py --refresh` | Same incremental check from the CLI; keeps the database in place | ~2 s |
@@ -250,8 +251,10 @@ All methods are async. Docstrings follow the Open WebUI contract: reST
 
 - Returns up to `limit` articles with their text.
 - `queries`: list of queries resolved in one call; hits deduplicated.
-- `norms`: abbreviations (or indexed BOE ids or display names) restricting the
-  search; unindexed BOE ids are rejected without fetching.
+- `norms`: abbreviations (or BOE ids or display names) restricting the search.
+  Unindexed BOE ids (up to 4 per call) are fetched on demand, checked as in
+  force, and searched in memory with the same matching rules; mixing indexed
+  and unindexed ids in one filter is allowed.
 - Matching: strict all-terms match first. If fewer than `limit` results are
   found, the query is relaxed to an OR over its non-stopword terms, expanded
   with a query-side Spanish stemmer (`consumirlas` → `consum`) and the synonym
@@ -320,7 +323,7 @@ deployment error if the database is missing.
 | Rule | Rationale |
 |---|---|
 | Downloads are parsed in memory with `ET.iterparse(io.BytesIO(raw))` and `elem.clear()` per block | Peak memory of a few MB per norm |
-| Per-instance LRU cache only for norms fetched on demand: `OrderedDict`, max `REMOTE_CACHE_MAX_ENTRIES = 8` and `REMOTE_CACHE_MAX_BYTES = 8 MiB` estimated; entries over budget are not stored and evicted entries are removed | Bounded memory; no module-level cache; instances remain collectable |
+| Per-instance LRU cache only for norms fetched on demand (shared by `boe_search`, `boe_get_article`, `boe_get_toc`): `OrderedDict`, max `REMOTE_CACHE_MAX_ENTRIES = 8` and `REMOTE_CACHE_MAX_BYTES = 8 MiB` estimated; entries over budget are not stored and evicted entries are removed | Bounded memory; no module-level cache; instances remain collectable |
 | `LIMIT k` on FTS queries; output capped by `max_chars` | Bounded per-call allocations |
 | `httpx.AsyncClient` created per operation with `async with` | No pooled sessions retained |
 | SQLite connection opened per operation; `cache_size=-8000`, `temp_store=MEMORY`, `mmap_size=0` | No retained connections or mmap |
@@ -336,8 +339,10 @@ budget ≤ 8 MiB per tool instance.
 - All failures are returned as plain-text `Error: …` results. No
   `chat:message:error` events.
 - Unknown norm: message listing valid abbreviations and accepted identifier
-  forms; `boe_search` with an unindexed BOE id gets a specific message pointing
-  to `boe_get_article`/`boe_get_toc` (on demand) and `boe_search_norms`.
+  forms (BOE ids are fetched on demand by `boe_search`, `boe_get_article` and
+  `boe_get_toc`; `boe_search_norms` lists the indexed ones).
+- More than 4 unindexed BOE ids in one `boe_search` filter:
+  `Error: boe_search can fetch at most 4 unindexed BOE ids per call; narrow the norms filter.`
 - On-demand fetch failure: `Error: could not fetch BOE id '…': <cause>`.
 - On-demand BOE id not consolidated or not in force:
   `Error: BOE id '…' is not consolidated and in force (<flags>).`
@@ -366,10 +371,12 @@ Offline suite (`pytest tools/boe_legal/test/`), HTTP via `httpx.MockTransport`.
 - Lifecycle: 1000 warm searches and 20 refresh cycles with stable memory
   (`tracemalloc`), 50 `Tools` instances collected (subprocess), single-flight
   refresh, corrupt index handling, missing index errors without network.
-- On-demand fallback: unindexed BOE id lookup in `boe_get_article` and
-  `boe_get_toc`, single `/id/{id}` request, no DB mutation, `boe_search` still
-  rejects unindexed ids, LRU/entry/byte eviction, clear fetch and not-in-force
-  errors, `httpx.MockTransport` only.
+- On-demand fallback: unindexed BOE id lookup in `boe_search`, `boe_get_article`
+  and `boe_get_toc`, single `/id/{id}` request per norm (cached across calls),
+  no DB mutation, `boe_search` without unindexed ids never fetches, in-memory
+  block search parity with the indexed BM25 path, cap of 4 remote ids per
+  search, LRU/entry/byte eviction, clear fetch and not-in-force errors,
+  `httpx.MockTransport` only.
 - Corpus file: 27 unique entries, required fields, duplicates and malformed
   entries rejected; the runtime module contains no BOE identifiers or corpus
   constant.
