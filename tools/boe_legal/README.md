@@ -4,7 +4,7 @@ Open WebUI tool for querying Spanish basic legislation in force from the
 consolidated texts published by the Agencia Estatal Boletín Oficial del Estado
 (AEBOE).
 
-Version 1.2.0. Design: [DESIGN.md](./DESIGN.md). Implementation record:
+Version 1.2.1. Design: [DESIGN.md](./DESIGN.md). Implementation record:
 [PLAN.md](./PLAN.md).
 
 ## Function
