@@ -14,6 +14,7 @@ licence: MIT
 import asyncio
 import io
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -848,3 +849,178 @@ def metadata_check_expired(db_path: Path, ttl_hours: int) -> bool:
     except ValueError:
         return True
     return (datetime.now(timezone.utc) - then).total_seconds() >= ttl_hours * 3600
+
+
+# ──────────────────────────────────────────────
+#  Article search (FTS5 + pure-Python BM25 fallback)
+# ──────────────────────────────────────────────
+
+
+class ArticleHit(NamedTuple):
+    """One matched article row."""
+
+    norm_id: str
+    block_id: str
+    title: str
+    hierarchy: str
+    text: str
+    derogado: int
+    upcoming: str
+    score: float
+
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def strip_accents(text: str) -> str:
+    """Lowercase and remove diacritics (shared by FTS and BM25 paths)."""
+    decomposed = unicodedata.normalize("NFD", text.lower())
+    return "".join(c for c in decomposed if unicodedata.category(c) != "Mn")
+
+
+def tokenize(text: str) -> list[str]:
+    return _TOKEN_RE.findall(strip_accents(text))
+
+
+def build_match_expression(tokens: list[str]) -> str:
+    """FTS5 MATCH expression: implicit AND, prefix on tokens of 4+ chars."""
+    parts = [f"{tok}*" if len(tok) >= 4 else tok for tok in tokens]
+    return " ".join(parts)
+
+
+def _row_to_hit(row: sqlite3.Row) -> ArticleHit:
+    return ArticleHit(
+        norm_id=row["norm_id"],
+        block_id=row["block_id"],
+        title=row["title"],
+        hierarchy=row["hierarchy"],
+        text=row["text"],
+        derogado=row["derogado"],
+        upcoming=row["upcoming"],
+        score=float(row["score"]),
+    )
+
+
+def _norm_filter(column: str, norm_ids: Optional[list[str]]) -> tuple[str, list[Any]]:
+    if not norm_ids:
+        return "", []
+    placeholders = ", ".join("?" for _ in norm_ids)
+    return f" AND {column} IN ({placeholders})", list(norm_ids)
+
+
+def _search_fts(
+    conn: sqlite3.Connection,
+    tokens: list[str],
+    norm_ids: Optional[list[str]],
+    limit: int,
+) -> list[ArticleHit]:
+    clause, params = _norm_filter("b.norm_id", norm_ids)
+    sql = (
+        "SELECT b.norm_id, b.block_id, b.title, b.hierarchy, b.text, b.derogado, "
+        "       b.upcoming, -bm25(articles_fts, 1.0, 3.0, 0.0, 0.0) AS score "
+        "FROM articles_fts JOIN blocks b ON b.rid = articles_fts.rowid "
+        "WHERE articles_fts MATCH ? AND b.tipo = 'precepto' AND b.derogado = 0"
+        + clause
+        + " ORDER BY score DESC, b.norm_id, b.ord LIMIT ?"
+    )
+    rows = conn.execute(sql, [build_match_expression(tokens), *params, limit]).fetchall()
+    return [_row_to_hit(row) for row in rows]
+
+
+def _search_bm25(
+    conn: sqlite3.Connection,
+    tokens: list[str],
+    norm_ids: Optional[list[str]],
+    limit: int,
+) -> list[ArticleHit]:
+    """Pure-Python BM25 over the ``precepto`` rows (no FTS5 available)."""
+    clause, params = _norm_filter("norm_id", norm_ids)
+    rows = conn.execute(
+        "SELECT norm_id, block_id, title, hierarchy, text, derogado, upcoming, ord "
+        "FROM blocks WHERE tipo = 'precepto' AND derogado = 0" + clause,
+        params,
+    ).fetchall()
+    if not rows:
+        return []
+
+    n_docs = len(rows)
+    doc_text: list[dict[str, int]] = []
+    doc_len: list[int] = []
+    doc_freq: dict[str, int] = {}
+    for row in rows:
+        text_counts: dict[str, int] = {}
+        for tok in tokenize(row["text"]):
+            text_counts[tok] = text_counts.get(tok, 0) + 1
+        title_tokens = set(tokenize(row["title"]))
+        doc_text.append({**text_counts, **{t: text_counts.get(t, 0) + 2 for t in title_tokens}})
+        doc_len.append(sum(text_counts.values()) or 1)
+        for tok in set(text_counts) | title_tokens:
+            doc_freq[tok] = doc_freq.get(tok, 0) + 1
+
+    k1, b = 1.5, 0.75
+    avg_len = sum(doc_len) / n_docs
+    query_terms: list[tuple[list[str], float]] = []
+    for token in tokens:
+        prefix = len(token) >= 4
+        matched = [
+            vocab for vocab in doc_freq
+            if vocab == token or (prefix and vocab.startswith(token))
+        ]
+        if not matched:
+            # FTS5 evaluates space-separated terms as AND: an unmatched term
+            # yields no results. Mirror that here.
+            return []
+        df = sum(doc_freq[vocab] for vocab in matched)
+        idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+        query_terms.append((matched, idf))
+
+    scored: list[tuple[float, int]] = []
+    for idx, counts in enumerate(doc_text):
+        score = 0.0
+        matched_all = True
+        for matched, idf in query_terms:
+            tf = sum(counts.get(vocab, 0) for vocab in matched)
+            if not tf:
+                matched_all = False
+                break
+            denom = tf + k1 * (1.0 - b + b * doc_len[idx] / avg_len)
+            score += idf * (tf * (k1 + 1.0) / denom)
+        if matched_all and score > 0:
+            scored.append((score, idx))
+    scored.sort(key=lambda item: (-item[0], rows[item[1]]["norm_id"], rows[item[1]]["ord"]))
+
+    hits: list[ArticleHit] = []
+    for score, idx in scored[:limit]:
+        row = rows[idx]
+        hits.append(
+            ArticleHit(
+                norm_id=row["norm_id"],
+                block_id=row["block_id"],
+                title=row["title"],
+                hierarchy=row["hierarchy"],
+                text=row["text"],
+                derogado=row["derogado"],
+                upcoming=row["upcoming"],
+                score=score,
+            )
+        )
+    return hits
+
+
+def search_articles(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    norm_ids: Optional[list[str]] = None,
+    limit: int = 5,
+    use_fts5: Optional[bool] = None,
+) -> list[ArticleHit]:
+    """Search the index and return up to ``limit`` article hits for ``query``."""
+    tokens = tokenize(query)
+    if not tokens:
+        return []
+    if use_fts5 is None:
+        use_fts5 = uses_fts5(conn)
+    if use_fts5:
+        return _search_fts(conn, tokens, norm_ids, limit)
+    return _search_bm25(conn, tokens, norm_ids, limit)
