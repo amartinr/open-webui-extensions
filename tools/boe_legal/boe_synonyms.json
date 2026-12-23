@@ -1,0 +1,409 @@
+{
+  "version": 1,
+  "description": "Synonym lexicon for boe_legal query relaxation. Keys and alternatives are Spanish words (accents/case are normalized on load). Used only when a strict query does not fill the requested results, so the agent finds the article when the norm words the concept differently. Edit freely: changes apply on the next search (no reindex, no restart).",
+  "synonyms": {
+    "alimentos": [
+      "pension"
+    ],
+    "alquilar": [
+      "arrendar",
+      "arrendamiento"
+    ],
+    "alquiler": [
+      "arrendamiento",
+      "arrendar"
+    ],
+    "ampliacion": [
+      "construccion",
+      "obra"
+    ],
+    "arrendaticio": [
+      "arrendamiento"
+    ],
+    "asesinato": [
+      "homicidio"
+    ],
+    "automovil": [
+      "vehiculo"
+    ],
+    "aval": [
+      "fianza",
+      "garantia"
+    ],
+    "boda": [
+      "matrimonio"
+    ],
+    "cambiar": [
+      "transmitir",
+      "modificar"
+    ],
+    "cambio": [
+      "transmision",
+      "modificacion"
+    ],
+    "casa": [
+      "vivienda",
+      "inmueble",
+      "edificio"
+    ],
+    "casas": [
+      "vivienda",
+      "inmueble",
+      "edificio"
+    ],
+    "catastral": [
+      "catastro"
+    ],
+    "catastro": [
+      "catastral"
+    ],
+    "coche": [
+      "vehiculo"
+    ],
+    "compraventa": [
+      "transmision",
+      "venta"
+    ],
+    "consumible": [
+      "fungible",
+      "consumir"
+    ],
+    "consumibles": [
+      "fungible",
+      "consumir"
+    ],
+    "custodia": [
+      "guarda",
+      "potestad"
+    ],
+    "dano": [
+      "perjuicio",
+      "indemnizacion"
+    ],
+    "danos": [
+      "perjuicio",
+      "indemnizacion"
+    ],
+    "demolicion": [
+      "derribo"
+    ],
+    "derribo": [
+      "demolicion"
+    ],
+    "desahucio": [
+      "desalojo",
+      "arrendamiento"
+    ],
+    "deslinde": [
+      "linde",
+      "lindero"
+    ],
+    "despedir": [
+      "despido",
+      "extincion"
+    ],
+    "despido": [
+      "extincion"
+    ],
+    "deuda": [
+      "obligacion",
+      "deudor",
+      "acreedor"
+    ],
+    "divorcio": [
+      "disolucion",
+      "separacion",
+      "matrimonio"
+    ],
+    "donacion": [
+      "transmision"
+    ],
+    "duena": [
+      "propietario",
+      "titular"
+    ],
+    "dueno": [
+      "propietario",
+      "titular"
+    ],
+    "duenos": [
+      "propietario",
+      "titular"
+    ],
+    "empresa": [
+      "empresario",
+      "sociedad"
+    ],
+    "esposa": [
+      "conyuge",
+      "matrimonio"
+    ],
+    "esposo": [
+      "conyuge",
+      "matrimonio"
+    ],
+    "extra": [
+      "extraordinaria",
+      "extraordinarias"
+    ],
+    "extras": [
+      "extraordinaria",
+      "extraordinarias"
+    ],
+    "fianza": [
+      "garantia",
+      "caucion"
+    ],
+    "finca": [
+      "parcela",
+      "inmueble",
+      "suelo"
+    ],
+    "fungible": [
+      "consumible",
+      "consumir"
+    ],
+    "fungibles": [
+      "consumible",
+      "consumir"
+    ],
+    "garaje": [
+      "construccion",
+      "inmueble"
+    ],
+    "heredar": [
+      "sucesion",
+      "heredero"
+    ],
+    "herencia": [
+      "sucesion",
+      "heredero",
+      "hereditario"
+    ],
+    "hijo": [
+      "descendiente",
+      "filiacion"
+    ],
+    "hijos": [
+      "descendientes",
+      "filiacion"
+    ],
+    "hipoteca": [
+      "prenda",
+      "garantia"
+    ],
+    "hurtar": [
+      "hurto",
+      "sustraer"
+    ],
+    "ibi": [
+      "impuesto",
+      "inmuebles"
+    ],
+    "incumplimiento": [
+      "resolucion",
+      "indemnizacion"
+    ],
+    "jefe": [
+      "empresario",
+      "empleador"
+    ],
+    "linde": [
+      "lindero",
+      "deslinde",
+      "limite"
+    ],
+    "lindero": [
+      "linde",
+      "deslinde",
+      "limite"
+    ],
+    "local": [
+      "inmueble"
+    ],
+    "matar": [
+      "homicidio",
+      "asesinato",
+      "muerte"
+    ],
+    "moto": [
+      "ciclomotor",
+      "vehiculo"
+    ],
+    "multa": [
+      "sancion",
+      "pena"
+    ],
+    "mutuo": [
+      "prestamo"
+    ],
+    "nave": [
+      "inmueble",
+      "construccion"
+    ],
+    "obra": [
+      "construccion",
+      "reforma",
+      "edificacion"
+    ],
+    "obras": [
+      "construccion",
+      "reforma",
+      "edificacion"
+    ],
+    "okupar": [
+      "usurpacion",
+      "ocupacion",
+      "posesion"
+    ],
+    "padre": [
+      "progenitor",
+      "ascendiente"
+    ],
+    "padres": [
+      "progenitores",
+      "ascendientes"
+    ],
+    "paga": [
+      "salario",
+      "retribucion",
+      "pension"
+    ],
+    "pago": [
+      "cumplimiento",
+      "abono"
+    ],
+    "pension": [
+      "alimentos",
+      "compensatoria"
+    ],
+    "piscina": [
+      "construccion",
+      "instalacion"
+    ],
+    "piso": [
+      "vivienda",
+      "inmueble"
+    ],
+    "plano": [
+      "cartografia",
+      "grafico",
+      "representacion"
+    ],
+    "prestamo": [
+      "mutuo"
+    ],
+    "propietario": [
+      "dueno",
+      "titular"
+    ],
+    "reforma": [
+      "rehabilitacion",
+      "construccion",
+      "obra"
+    ],
+    "robo": [
+      "hurto",
+      "sustraccion"
+    ],
+    "rural": [
+      "rustico",
+      "agrario"
+    ],
+    "rustica": [
+      "rural",
+      "agrario",
+      "rustico"
+    ],
+    "rustico": [
+      "rural",
+      "agrario",
+      "rustica"
+    ],
+    "salario": [
+      "retribucion"
+    ],
+    "sancion": [
+      "multa",
+      "infraccion"
+    ],
+    "sancionar": [
+      "sancion",
+      "multa"
+    ],
+    "separacion": [
+      "disolucion",
+      "matrimonio"
+    ],
+    "sociedad": [
+      "mercantil",
+      "socios"
+    ],
+    "solar": [
+      "parcela",
+      "suelo",
+      "inmueble"
+    ],
+    "sueldo": [
+      "salario",
+      "retribucion"
+    ],
+    "suelo": [
+      "parcela",
+      "terreno",
+      "inmueble"
+    ],
+    "terreno": [
+      "parcela",
+      "suelo",
+      "inmueble",
+      "finca"
+    ],
+    "terrenos": [
+      "parcela",
+      "suelo",
+      "inmueble",
+      "finca"
+    ],
+    "testamento": [
+      "sucesion",
+      "legado",
+      "heredero"
+    ],
+    "titularidad": [
+      "titular"
+    ],
+    "trabajador": [
+      "empleado",
+      "asalariado"
+    ],
+    "trastero": [
+      "construccion",
+      "inmueble"
+    ],
+    "usufructo": [
+      "usufructuario",
+      "disfrutar"
+    ],
+    "vacaciones": [
+      "vacacion",
+      "descanso"
+    ],
+    "venta": [
+      "transmision",
+      "compraventa"
+    ],
+    "viuda": [
+      "viudo",
+      "conyuge"
+    ],
+    "viudo": [
+      "viuda",
+      "conyuge"
+    ],
+    "vivienda": [
+      "casa",
+      "inmueble"
+    ]
+  }
+}
