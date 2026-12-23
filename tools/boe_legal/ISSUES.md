@@ -1,50 +1,33 @@
 # Issues — `boe_legal`
 
-Known limitations and open problems, tracked per component (monorepo
-convention).
+| # | Severity | Status | Opened |
+|---|----------|--------|--------|
+| 1 | Low | Open (scope decision) | 2026-12-23 |
+| 2 | Low | Open (accepted limitation) | 2026-12-23 |
+| 3 | Low | Open (by design) | 2026-12-23 |
+| 4 | Low | Open (environment-dependent) | 2026-12-23 |
 
-| # | Component | Severity | Status | Opened |
-|---|-----------|----------|--------|--------|
-| 1 | `tools/boe_legal` | Low | Open — by design | 2026-12-23 |
-| 2 | `tools/boe_legal` | Low | Open — by design | 2026-12-23 |
-| 3 | `tools/boe_legal` | Low | Open — by design | 2026-12-23 |
-| 4 | `tools/boe_legal` | Low | Open | 2026-12-23 |
+## 1. No historical versions, foral law or procedural law
 
----
+Scope is legislation in force for the 25-norm corpus (DESIGN §1, §3).
+Historical versions, regional civil law, procedural codes, jurisprudence and EU
+law are excluded by decision. Changing the corpus requires editing `CORPUS` and
+re-running `build_index.py`.
 
-## Issue 1 — No historical versions, no foral law, no procedural law
+## 2. BOE HTML search engine not used
 
-**Status:** closed by design decision (DESIGN §1, §3).
+`buscar/legislacion.php` is HTML without a contract, disallowed by `robots.txt`,
+returns norms without per-article snippets, and its filters do not match the
+in-force predicate (DESIGN §2.2). Norm discovery is covered by `search_norms()`.
 
-The tool answers about **law in force at the moment of use** and only for the
-25-norm corpus. Queries about past versions, regional civil law, procedural
-codes, jurisprudence or EU law are out of scope by decision; the corpus is a
-code constant (`CORPUS`) and adding a norm means editing the module (the index
-reconciles itself on the next run).
+## 3. Freshness is on demand
 
-## Issue 2 — The BOE HTML search engine is not used
+The index is updated only by `refresh_index()`, by the optional
+`refresh_ttl_hours` valve, or by `build_index.py --refresh`. There is no
+background scheduler. Results report the snapshot date (`act. YYYY-MM-DD`).
 
-**Status:** open — accepted limitation (DESIGN §2.2).
+## 4. Pure-Python BM25 fallback is slower than FTS5
 
-`buscar/legislacion.php` works but is not an API (HTML, opaque pagination
-token, disallowed by `robots.txt`), returns whole norms without per-article
-snippets, and its filters do not match the in-force predicate. Using it would
-cost extra calls and network time per query. Discovery is covered locally by
-`search_norms()` over the 25-norm catalogue.
-
-## Issue 3 — Freshness depends on `refresh_index()` (TTL default 0)
-
-**Status:** open — by design (DESIGN §5).
-
-The index is built from AEBOE consolidated texts and only checks for updates
-when `refresh_index()` is called (or after `refresh_ttl_hours`, default 0 =
-off). Every result carries `act. <fecha_actualizacion>` so the snapshot is
-visible; there is no background process by design.
-
-## Issue 4 — Pure-Python BM25 fallback is slower than FTS5
-
-**Status:** open (environment-dependent).
-
-If the instance's SQLite build lacks FTS5, search falls back to a pure-Python
-BM25 scan over the `precepto` rows (~15-20k rows). Results are equivalent, but
-latency is tens of milliseconds instead of < 1 ms.
+If the instance's SQLite build lacks FTS5, search scans the `precepto` rows in
+Python. Results are equivalent; latency is tens of milliseconds instead of
+< 1 ms.
