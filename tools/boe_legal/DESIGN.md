@@ -275,18 +275,25 @@ Four read methods plus one maintenance method. All docstrings follow the
 Open WebUI contract: reST `:param name:` directives, one per parameter, each
 description on a single line.
 
-### `search(query=None, queries=None, normas=None, limit=5, max_chars=None)`
+### `search(query=None, queries=None, normas=None, limit=3, max_chars=None)`
 
-- Returns the **top-k matching articles with their full text** (an article is
-  short) — so the follow-up `get_article` call is unnecessary.
+- Returns the **top-k matching articles with their text** (default 3; an
+  article longer than `ARTICLE_MAX_CHARS = 2000` is clipped with a per-article
+  `Size: X of Y (truncated)` marker) — so the follow-up `get_article` call is
+  unnecessary.
 - `queries` accepts a list to answer several legal questions in **one** call;
   hits are deduplicated across queries (the same article returned once, with
   the queries that matched it).
 - `normas` restricts to a subset by abbreviation (`["CC", "CP"]`).
-- **Query relaxation**: strict all-terms matching first; if that does not fill
-  `limit`, the query is relaxed to an OR over its non-stopword terms (strict
-  hits first), so a natural-language question like "usufructo sobre bienes
-  fungibles" does not come back empty when the law words it differently.
+- **Query relaxation and expansion**: strict all-terms matching first; if that
+  does not fill `limit`, the query is relaxed to an OR over its non-stopword
+  terms, expanded with a light Spanish stemmer (`consumirlas` → `consum`) and a
+  legal synonym lexicon (`alquiler` → `arrendamiento`, `sueldo` → `salario`,
+  `coche` → `vehículo`, …), and candidates are re-ranked by how many query
+  concepts they cover (strict hits first). Expansion is **internal**: it changes
+  which articles are retrieved, never the number of output tokens. It keeps
+  natural-language questions (e.g. "usufructo sobre bienes fungibles") from
+  coming back empty or buried when the norm words the concept differently.
 - Each hit:
 
 ```
@@ -296,10 +303,13 @@ description on a single line.
 
 - A shared citation block per norm at the end carries the BOE id and the
   consolidated HTML URL (never repeated per hit).
-- Globally capped: `max_chars` default 8 000, hard ceiling
-  `MAX_OUTPUT_CHARS = 32768` (argument/valve can lower it, never raise it).
-  When cut, the `Size: X of Y (truncated)` marker is emitted (same convention
-  as `smart_fetch_url`); no "retry with max_chars=…" hint is ever included.
+- Token budget: default `limit = 3`; every article is clipped to 2 000
+  characters; the whole output is capped at `max_chars` (default 8 000, hard
+  ceiling `MAX_OUTPUT_CHARS = 32768`; the argument/valve can lower it, never
+  raise it). When a cut happens the `Size: X of Y (truncated)` marker is
+  emitted (same convention as `smart_fetch_url`); no "retry with max_chars=…"
+  hint is ever included. If the global cap trims the body, the citations
+  footer is preserved (the trim happens in the body).
 
 ### `get_article(norma, articulo, max_chars=None)`
 

@@ -40,18 +40,21 @@ liability. The exact BOE identifiers are listed in [DESIGN.md](./DESIGN.md) §3.
 ## Methods
 
 ```
-search(query=None, queries=None, normas=None, limit=5, max_chars=None)
+search(query=None, queries=None, normas=None, limit=3, max_chars=None)
 get_article(norma, articulo, max_chars=None)
 get_toc(norma)
 search_norms(query)
 refresh_index()
 ```
 
-- `search` — top-k matching articles with their **full text**. `normas` narrows
+- `search` — top-k matching articles with their **text**. `normas` narrows
   to abbreviations (`["CC", "CP"]`); `queries` takes a list to answer several
   questions in one call (hits deduplicated). Strict all-terms matching comes
-  first and relaxes to an OR over the non-stopword terms only when needed, so
-  natural-language questions do not come back empty.
+  first and relaxes to an OR over the non-stopword terms only when needed,
+  expanded with a light Spanish stemmer and a legal synonym lexicon
+  (`alquiler` → `arrendamiento`, …) and re-ranked by concept coverage, so
+  natural-language questions do not come back empty. Expansion is internal: it
+  never adds output tokens.
 - `get_article` — one article by number (`12`) or block id (`a12`).
 - `get_toc` — table of contents of a norm (títulos, capítulos, artículos),
   without text.
@@ -72,8 +75,10 @@ Artículo 231.
 BOE-A-1889-4763 · https://www.boe.es/buscar/act.php?id=BOE-A-1889-4763
 ```
 
-When the result is cut by the length cap, the header reports
-`Size: X of Y (truncated)`; no retry hint or cursor is ever added.
+Token budget: `limit` defaults to 3, each article is clipped at 2 000
+characters (with its own `Size: X of Y (truncated)` line) and the whole output
+is capped by `max_chars` (8 000 by default; the citations footer is kept when
+the body has to be trimmed). No retry hint or cursor is ever added.
 
 ## Requirements
 
