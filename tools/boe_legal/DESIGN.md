@@ -5,7 +5,8 @@ in force using the consolidated texts published by the Agencia Estatal Boletín
 Oficial del Estado (AEBOE).
 
 Companion documents: `README.md` (usage and deployment), `PLAN.md`
-(implementation record).
+(implementation record). Items marked *(planned, iteration 10)* are specified
+here but not yet implemented.
 
 ## 1. Scope
 
@@ -27,21 +28,26 @@ criminal liability of minors, jurisprudence, EU law, legal advice.
 
 API: `https://www.boe.es/datosabiertos/api/legislacion-consolidada`. The BOE
 open-data programme provides four datasets (consolidated legislation, BOE
-summary, BORME summary, auxiliary tables); there is no search API.
+summary, BORME summary, auxiliary tables). There is no article-level search
+API; the catalog listing accepts a norm-level `query` filter (§2.1).
 
 ### 2.1 API behaviour
 
 | Item | Behaviour |
 |---|---|
-| `Accept` header | Only `application/xml` is accepted; `application/json` and `application/xml, */*` return HTTP 400. |
-| Catalog listing | Only `limit` and `offset` are accepted; query filters return HTTP 400. |
-| Operations | `/id/{id}`, `/id/{id}/metadatos`, `/id/{id}/texto`, `/id/{id}/texto/indice`, `/id/{id}/texto/bloque/{bloque}`, `/id/{id}/analisis`. |
+| `Accept` header | Required: missing header, `*/*` and `text/xml` return HTTP 400; `application/xml, */*` is accepted. `application/xml` works on every operation; `application/json` works on the listing, `metadatos`, `metadata-eli`, `analisis` and `texto/indice`, and returns HTTP 400 on `/id/{id}`, `/texto` and `/texto/bloque`. The tool sends `Accept: application/xml`. |
+| Catalog listing | `GET /legislacion-consolidada`; accepts `limit` (default 50; `-1` returns at most 10 000 entries, ~13 MB), `offset`, `from`/`to` (`AAAAMMDD`) and `query`. |
+| Listing `query` | Percent-encoded JSON `{"query":{"query_string":{"query":"…"}}}` (empty `range`/`sort` return HTTP 400). `query_string` supports `and`/`or`/`not`, quotes and fields `titulo`, `texto`, `identificador`/`id`, `materia@codigo`, `departamento@codigo`, `ambito@codigo`, `rango@codigo`, `fecha_disposicion`, `numero_oficial`, `fecha_publicacion`, `diario_numero`, `vigencia_agotada`, `estatus_derogacion`, `estatus_anulacion`, `estado_consolidacion@codigo`. Unknown fields return HTTP 500; malformed queries return 400. |
+| Listing item fields | `identificador`, `titulo`, `fecha_actualizacion`, `vigencia_agotada`, nested `{codigo,texto}` for `ambito`, `departamento`, `rango` and `estado_consolidacion`, `url_eli`, `url_html_consolidada`. `estatus_derogacion` and `estatus_anulacion` are filterable but not returned. |
+| Operations | `/legislacion-consolidada`, `/id/{id}`, `/id/{id}/metadatos`, `/id/{id}/metadata-eli`, `/id/{id}/texto`, `/id/{id}/texto/indice`, `/id/{id}/texto/bloque/{bloque}`, `/id/{id}/analisis`. |
+| HTTP errors | 400 malformed parameter or unsupported `Accept`, 403 method not allowed, 404 identifier not found, 500 server error (including unknown `query` field). |
 | Sizes | CE 214 kB, CC 3.4 MB, CP 3.0 MB (full text); `metadatos` ≈ 1 kB; block ≈ 0.5 kB; `texto/indice` CE 54 kB, CC 631 kB. |
 | Blocks | `<bloque id tipo titulo>`; ids follow the article (`preambulo`, `tpreliminar`, `a1`, `art2`, `ci`, `dd`, `df`, `firma`); `tipo` ∈ {`precepto`, `encabezado`, `preambulo`, `nota_inicial`, `firma`}. |
 | Versions | Each block carries one `<version fecha_publicacion fecha_vigencia>` per amendment; the current text is the one with the latest `fecha_vigencia`. |
 | Derogated articles | Kept in the text with `(Derogado…)` and a `nota_pie`. |
 | Consolidation state | `estado_consolidacion`: `0` Sin consolidar, `3` Finalizado, `4` Desactualizado. |
-| In-force flags | `vigencia_agotada`, `estatus_derogacion`, `estatus_anulacion` (`S`/`N`); only in `/metadatos`. |
+| `texto/indice` | Flat list of `bloque` entries with `id`, `titulo`, `fecha_actualizacion` and `url`; no `tipo` or hierarchy, so it maps articles to block ids but cannot build the hierarchical TOC. |
+| In-force flags | `vigencia_agotada`, `estatus_derogacion`, `estatus_anulacion` (`S`/`N`); returned only in `/metadatos`. Listing filters accept all four in-force conditions, but only `vigencia_agotada` and `estado_consolidacion` are returned in the listing payload. |
 | Consolidation ≠ in force | A derogated norm can be `estado_consolidacion=3` with `vigencia_agotada=S` (e.g. Ley 30/1992). |
 | `fecha_actualizacion` | AEBOE consolidation date per norm; used as the version key. |
 
@@ -51,7 +57,8 @@ summary, BORME summary, auxiliary tables); there is no search API.
 vigente, solo consolidada, free text, title-only; advanced form with rango,
 departamento, materia, dates; 50 results per page, cap 10 000).
 
-It is not used:
+It is not used; norm discovery uses the open-data listing endpoint (§2.1)
+instead. The HTML page is discarded because:
 
 - Not an API: HTML without contract, opaque `id_busqueda` pagination token;
   `robots.txt` disallows `/buscar/legislacion.php?`.
@@ -63,12 +70,24 @@ It is not used:
 
 ### 2.3 Request policy
 
-- The query path uses the local index; `boe_search`, `boe_get_article` and
-  `boe_get_toc` fall back to one `/id/{id}` request per unindexed BOE id
-  (`boe_search` only when `norms` names it, up to 4 ids per call). Searches
-  without unindexed BOE ids in `norms` never fetch.
+- The query path uses the local index. Searches without unindexed BOE ids in
+  `norms` (and without an unresolved norm name) never fetch.
+- Unindexed norms are resolved by BOE id, or, when the input is not a BOE id
+  and does not resolve locally, by title/name via one listing `query` request
+  restricted by the four-condition in-force predicate, then validated with
+  `/metadatos` *(planned, iteration 10; §3.1)*.
+- `boe_search` fetches one `/id/{id}` bundle per unindexed BOE id in `norms`
+  (up to 4 ids per call). `boe_get_toc` fetches the same bundle because the
+  flat `texto/indice` lacks hierarchy. `boe_get_article` uses the lightweight
+  path (`/metadatos` + `/texto/indice` + `/texto/bloque/{bloque}`) and falls
+  back to the bundle when the article cannot be mapped *(planned, iteration
+  10)*.
+- Listing queries are bounded (`limit` ≤ 5), use only allowlisted fields, and
+  never crawl the catalogue (`limit=-1`), use `from`/`to` or run full-corpus
+  `texto:` searches (the listing returns norms without article snippets).
 - On-demand fetches are single-norm, no retries, no disk writes, and cached in
-  a bounded per-instance LRU memory cache.
+  a bounded per-instance LRU memory cache (full-norm bundles only; the
+  lightweight article path does not populate it).
 - Metadata checks use bounded concurrency (4).
 - Refresh is single-flight per process; no automatic retries; no custom
   `User-Agent` (httpx's default Python/httpx user agent is sent).
@@ -121,6 +140,34 @@ Phase-2 candidates: Ley 12/2023 derecho a la vivienda, LO 8/2021 apoyo a
 personas con discapacidad, Ley 60/2003 arbitraje, Ley 3/1991 competencia
 desleal, Ley 15/2007 defensa de la competencia, Ley 17/2001 marcas, Ley
 24/2015 patentes.
+
+### 3.1 On-demand norm resolution (planned, iteration 10)
+
+The local index still covers the 27-norm corpus; discovery does not crawl the
+catalogue. When `boe_search` (`norms`), `boe_get_article` or `boe_get_toc`
+receives a norm identifier that does not resolve in the local database and is
+not a BOE id, the tool issues one listing query:
+
+```
+{"query":{"query_string":{"query":"titulo:\"<input>\" and vigencia_agotada:N and estatus_derogacion:N and estatus_anulacion:N and estado_consolidacion@codigo:3"}}}
+```
+
+- `limit=5`; no `from`/`to`, no pagination, no `limit=-1`.
+- Only allowlisted fields are sent; `texto:` is not used for discovery
+  (listing hits are norms without article text or snippets).
+- A result is accepted when it is the only result or when one result's
+  normalized `titulo` matches the normalized input exactly; ambiguous matches
+  return an error listing up to 3 candidate ids and titles.
+- The resolved `identificador` is validated with `/metadatos` against the full
+  four-condition predicate before any text is returned. The listing filter is
+  only a pre-filter because `estatus_derogacion`/`estatus_anulacion` are not
+  returned in the listing payload.
+- The resolved norm is then served on demand like an unindexed BOE id (no
+  database write).
+- `boe_search_norms` keeps searching the local catalogue; when a non-empty
+  query has no local hits it may add up to 5 remote title matches marked as
+  not indexed (best effort: a listing failure does not hide the local
+  result).
 
 ## 4. Index
 
@@ -221,6 +268,12 @@ finds a norm that no longer satisfies the predicate, its blocks are removed and
 lookups return `Error: <norm> is no longer in force`. Every hit carries
 `act. <fecha_actualizacion>`.
 
+The same four conditions are available as listing `query` filters
+(`vigencia_agotada:N`, `estatus_derogacion:N`, `estatus_anulacion:N`,
+`estado_consolidacion@codigo:3`); `estado_consolidacion=3` alone lets a norm
+with `vigencia_agotada=S` through. Listing filters are a pre-filter only: a
+norm resolved through the listing is still validated with `/metadatos`.
+
 ## 5. Lifecycle and freshness
 
 | Event | Behaviour | Cost |
@@ -229,8 +282,10 @@ lookups return `Error: <norm> is no longer in force`. Every hit carries
 | Deployment build (`build_index.py`) | Rebuilds the database from scratch from `boe_corpus.json`: one `/id/{id}` request per norm (metadatos + texto), in-memory parse, index; seeds `boe_synonyms.json` if absent. Locates `boe_legal.py` via `--module`, script directory, `--dest`, cwd, or `<DATA_DIR>/cache/tools/*/boe_legal.py` | 27 requests, ~4 s |
 | Index file missing | Lookup fails with `Error: BOE index not found at <path>; build it at deployment time with build_index.py`; no request, no file created | 0 |
 | Lookup (`boe_search`, `boe_get_article`, `boe_get_toc`, `boe_search_norms`) | Read-only SQLite query; the only index check is that the file exists | < 1 ms local query |
-| Unindexed BOE id (`boe_search` norms filter, `boe_get_article`, `boe_get_toc`) | Fetch `/id/{id}` from the BOE API, check the in-force predicate, parse in memory, serve from the bounded per-instance LRU cache (max 8 entries / 8 MiB estimated); no DB write. `boe_search` ranks the fetched blocks in memory with the same strict-then-relaxed matching rules | 1 request per norm on cache miss, 0 on hit; errors are returned as plain `Error: …` |
-| `boe_search` without unindexed BOE ids in `norms` | Searches the local index only; never fetches | 0 |
+| Unindexed norm name/title lookup *(planned, iteration 10)* | One listing `query` request with the four-condition predicate (`limit=5`), resolve a unique or exact title match, then fetch and validate the norm; no DB write | 1 listing request + 1 `/metadatos` + the subsequent on-demand fetch; errors as plain `Error: …` |
+| Unindexed BOE id in `boe_search` norms filter and `boe_get_toc` | Fetch `/id/{id}` from the BOE API, check the in-force predicate, parse in memory, serve from the bounded per-instance LRU cache (max 8 entries / 8 MiB estimated); no DB write. `boe_search` ranks the fetched blocks in memory with the same strict-then-relaxed matching rules | 1 request per norm on cache miss, 0 on hit; errors are returned as plain `Error: …` |
+| Unindexed BOE id in `boe_get_article` *(planned, iteration 10)* | If the full norm is cached, serve from it; otherwise `/metadatos` + `/texto/indice` + `/texto/bloque/{bloque}` (latest version), validate in force; fall back to the `/id/{id}` bundle when the article cannot be mapped from the index; the light path does not write the full-norm LRU cache | 3 requests on cache miss (CE ~55 kB, CC ~632 kB) vs 1 request (CC 3.4 MB); fallback bundle as above |
+| `boe_search` without unindexed BOE ids in `norms` (and without unresolved norm names) | Searches the local index only; never fetches | 0 |
 | `boe_refresh_index()` | 27 `/metadatos` requests; re-indexes norms whose `fecha_actualizacion` or in-force state changed; drops norms no longer in force | ~2 s sequential, ~0.6 s at concurrency 4; +0.5 s per changed norm |
 | `refresh_ttl_hours` (default `0`) | If > 0, the first lookup after the TTL runs the `boe_refresh_index()` check inline | as above, once per TTL |
 | `build_index.py --refresh` | Same incremental check from the CLI; keeps the database in place | ~2 s |
@@ -255,7 +310,9 @@ All methods are async. Docstrings follow the Open WebUI contract: reST
 - `norms`: abbreviations (or BOE ids or display names) restricting the search.
   Unindexed BOE ids (up to 4 per call) are fetched on demand, checked as in
   force, and searched in memory with the same matching rules; mixing indexed
-  and unindexed ids in one filter is allowed.
+  and unindexed ids in one filter is allowed. A display name or title not in
+  the local database is resolved via the listing query *(planned, iteration
+  10; §3.1)*, still subject to the 4-id remote cap.
 - Matching: strict all-terms match first. If fewer than `limit` results are
   found, the query is relaxed to an OR over its non-stopword terms, expanded
   with a query-side Spanish stemmer (`consumirlas` → `consum`) and the synonym
@@ -314,19 +371,26 @@ offset space. `max_chars` bounds the whole rendered result.
 
 Article identifier as shown after `·` in `boe_search` results (e.g. `460`,
 `artículo veintidós`), block id (`a12`) or provision title. Derogated articles
-are returned marked `[derogado]`. An unindexed BOE id is fetched on demand
-from `/id/{id}`, checked as in force, and cached in memory.
+are returned marked `[derogado]`. An unindexed BOE id (or a title/name
+resolved via the listing query, §3.1) is checked as in force on demand. For an
+unindexed id, the lightweight path (`/metadatos` + `/texto/indice` +
+`/texto/bloque/{bloque}`, falling back to `/id/{id}`) avoids downloading the
+full norm *(planned, iteration 10)*; cached full norms are reused.
 
 ### `boe_get_toc(norm, max_chars=None, offset=0)`
 
 Table of contents: headings with their precepto counts, no article text and no
 individual article titles. An unindexed BOE id is fetched on demand from
-`/id/{id}`, checked as in force, and cached in memory.
+`/id/{id}`, checked as in force, and cached in memory. The flat `texto/indice`
+is not enough to rebuild the hierarchy, so the full bundle is still used; a
+title/name can be resolved via the listing query *(planned, iteration 10)*.
 
 ### `boe_search_norms(query)`
 
 Local search over the 27-norm catalogue (abbreviation, name, title, rango).
-Empty query lists all norms.
+Empty query lists all norms. When a non-empty query has no local hits, up to 5
+remote title matches are added, marked as not indexed *(planned, iteration
+10)*.
 
 ### `boe_refresh_index()`
 
@@ -350,7 +414,8 @@ deployment error if the database is missing.
 | Rule | Rationale |
 |---|---|
 | Downloads are parsed in memory with `ET.iterparse(io.BytesIO(raw))` and `elem.clear()` per block | Peak memory of a few MB per norm |
-| Per-instance LRU cache only for norms fetched on demand (shared by `boe_search`, `boe_get_article`, `boe_get_toc`): `OrderedDict`, max `REMOTE_CACHE_MAX_ENTRIES = 8` and `REMOTE_CACHE_MAX_BYTES = 8 MiB` estimated; entries over budget are not stored and evicted entries are removed | Bounded memory; no module-level cache; instances remain collectable |
+| Per-instance LRU cache only for full norms fetched on demand (shared by `boe_search`, `boe_get_article`, `boe_get_toc`): `OrderedDict`, max `REMOTE_CACHE_MAX_ENTRIES = 8` and `REMOTE_CACHE_MAX_BYTES = 8 MiB` estimated; entries over budget are not stored and evicted entries are removed | Bounded memory; no module-level cache; instances remain collectable |
+| Lightweight article path parses `/metadatos`, the flat `/texto/indice` and one block; it does not populate the full-norm cache. Listing discovery responses are bounded (`limit` ≤ 5) and parsed in memory *(planned, iteration 10)* | Keeps discovery and single-article reads small; full-norm cache stays bounded |
 | `LIMIT k` on FTS queries; output capped by `max_chars` | Bounded per-call allocations |
 | `httpx.AsyncClient` created per operation with `async with` | No pooled sessions retained |
 | SQLite connection opened per operation; `cache_size=-8000`, `temp_store=MEMORY`, `mmap_size=0` | No retained connections or mmap |
@@ -367,7 +432,14 @@ budget ≤ 8 MiB per tool instance.
   `chat:message:error` events.
 - Unknown norm: message listing valid abbreviations and accepted identifier
   forms (BOE ids are fetched on demand by `boe_search`, `boe_get_article` and
-  `boe_get_toc`; `boe_search_norms` lists the indexed ones).
+  `boe_get_toc`; titles/names are resolved via the listing query *(planned,
+  iteration 10)*; `boe_search_norms` lists the indexed ones).
+- Listing discovery no match or ambiguous match (planned):
+  `Error: no norm in force matches '<input>'` and
+  `Error: ambiguous norm '<input>'; candidates: <up to 3 id — title>`.
+- Listing query failure or unexpected HTTP status: plain `Error: …` including
+  the status; unknown `query` fields are prevented by an allowlist (the API
+  returns HTTP 500 for them).
 - More than 4 unindexed BOE ids in one `boe_search` filter:
   `Error: boe_search can fetch at most 4 unindexed BOE ids per call; narrow the norms filter.`
 - On-demand fetch failure: `Error: could not fetch BOE id '…': <cause>`.
@@ -404,6 +476,15 @@ Offline suite (`pytest tools/boe_legal/test/`), HTTP via `httpx.MockTransport`.
   block search parity with the indexed BM25 path, cap of 4 remote ids per
   search, LRU/entry/byte eviction, clear fetch and not-in-force errors,
   `httpx.MockTransport` only.
+- Norm discovery (planned): percent-encoded listing query shape, allowlisted
+  fields, `limit=5`, four-condition in-force predicate, unique/exact/ambiguous/
+  no-match resolution, `/metadatos` revalidation, listing 400/404/500 errors,
+  no fetch when the local index resolves the norm, `boe_search_norms` remote
+  title fallback.
+- Lightweight remote article (planned): `/metadatos` + `/texto/indice` +
+  `/texto/bloque/{bloque}` request sequence, article mapping via index ids or
+  titles, latest version parsing, bundle fallback when unmappable, no cache
+  write on the light path, cache reuse when the full norm is cached.
 - Pagination: offset normalization, absolute windows, `Offset`/`Size`/`EOF`
   markers without `Next`, offset past end, no-progress `EOF: false`, pages
   reconstructing the full content, content-based first-page `Size` marker,
@@ -422,12 +503,16 @@ Offline suite (`pytest tools/boe_legal/test/`), HTTP via `httpx.MockTransport`.
   parameters on single lines.
 
 Live suite (skipped unless `BOE_LIVE=1`): 3 requests total (CE metadatos, CE
-block `a12`, CE full text), no loops or retries.
+block `a12`, CE full text), no loops or retries. When discovery and the
+lightweight article path are implemented, one listing query and one CE block
+request may be added.
 
 ## 10. References
 
 - `README.md` — usage, deployment, freshness, configuration.
 - `PLAN.md` — implementation record and conventions.
+- AEBOE API for consolidated legislation:
+  `https://www.boe.es/datosabiertos/documentos/APIconsolidada.pdf`.
 - `tools/smart_fetch_url/DESIGN.md` — cache directory and truncation marker
   conventions.
 - `tools/owui_meta/PLAN.md` — Open WebUI tool conventions (frontmatter, reST

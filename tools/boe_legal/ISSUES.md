@@ -12,13 +12,20 @@
 Scope is legislation in force for the 27-norm corpus (DESIGN §1, §3).
 Historical versions, regional civil law, procedural codes, jurisprudence and EU
 law are excluded by decision. Changing the corpus requires editing
-`boe_corpus.json` and re-running `build_index.py`.
+`boe_corpus.json` and re-running `build_index.py`. Norms outside the local
+index stay consultable on demand by BOE id; resolution by title/name through
+the listing API is planned (DESIGN §3.1).
 
 ## 2. BOE HTML search engine not used
 
 `buscar/legislacion.php` is HTML without a contract, disallowed by `robots.txt`,
 returns norms without per-article snippets, and its filters do not match the
-in-force predicate (DESIGN §2.2). Norm discovery is covered by `boe_search_norms()`.
+in-force predicate (DESIGN §2.2). Norm discovery is covered by
+`boe_search_norms()` and, for unindexed norms, by the open-data listing API,
+which accepts a JSON `query` filter with the four in-force conditions
+(`vigencia_agotada`, `estatus_derogacion`, `estatus_anulacion`,
+`estado_consolidacion@codigo`; DESIGN §2.1, §3.1). The listing returns norms,
+not articles, so it is not used as full-text article search.
 
 ## 3. Freshness is on demand
 

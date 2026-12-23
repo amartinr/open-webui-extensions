@@ -212,8 +212,13 @@ SQLite, search uses a pure-Python BM25 fallback.
 ## Data source
 
 - AEBOE open data, consolidated legislation API:
-  `https://www.boe.es/datosabiertos/api/legislacion-consolidada`, XML only
-  (`Accept: application/xml`), subject to the AEBOE reuse conditions.
+  `https://www.boe.es/datosabiertos/api/legislacion-consolidada`; requests use
+  `Accept: application/xml` (XML is mandatory for full text and blocks; the
+  listing and some metadata endpoints also accept JSON), subject to the AEBOE
+  reuse conditions.
+- The catalog listing `/legislacion-consolidada` accepts a norm-level JSON
+  `query` filter with the four in-force conditions (DESIGN §3.1; planned for
+  title/name resolution); it returns norms, not articles or snippets.
 - Corpus: `boe_corpus.json` next to `build_index.py` (build-time input; the
   runtime tool reads norms from the database).
 - Index: `<DATA_DIR>/cache/tools/<tool_id>/boe_index.db`.
@@ -221,7 +226,8 @@ SQLite, search uses a pure-Python BM25 fallback.
   (`{"version": 1, "synonyms": {"alquiler": ["arrendamiento"]}}`), read on
   each relaxed search; changes apply without reindexing.
 - The BOE HTML search page is not used: not an API, disallowed by `robots.txt`,
-  and returns norms without per-article snippets.
+  and returns norms without per-article snippets; norm discovery relies on the
+  open-data listing API instead (DESIGN §2.1, §3.1).
 
 ## Limitations
 
@@ -230,10 +236,11 @@ SQLite, search uses a pure-Python BM25 fallback.
 - Returns norm text only; no jurisprudence, EU law or interpretation.
 - Fixed corpus of 27 norms from `boe_corpus.json` for `boe_search`; no
   catalogue crawl.
-- Unindexed norms can be consulted only by BOE id (not by unknown abbreviation
-  or name), and only via the `norms` filter of `boe_search` or via
-  `boe_get_article`/`boe_get_toc`; they require access to the BOE API at lookup
-  time.
+- Unindexed norms can currently be consulted only by BOE id (not by unknown
+  abbreviation or name), and only via the `norms` filter of `boe_search` or
+  via `boe_get_article`/`boe_get_toc`; they require access to the BOE API at
+  lookup time. Resolution by title/name through the BOE listing query is
+  planned (DESIGN §3.1, iteration 10).
 
 ## License
 

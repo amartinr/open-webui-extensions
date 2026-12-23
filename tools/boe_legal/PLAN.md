@@ -119,9 +119,18 @@ of minors (DESIGN §1).
 - [x] `boe_get_article` now returns the full article text up to `max_chars` (2000-char clip remains search-hit only) and pages it with `offset`.
 - [x] Tests for offset normalization, windowing/EOF/rebuild, page composition and method-level pagination (indexed and on demand); documentation updates.
 
+### Iteration 10 — Norm discovery and lightweight remote article reads (planned)
+
+- [ ] Resolve unindexed norms by title/name via one listing `query` request with the four-condition in-force predicate (`limit=5`, allowlisted fields) and `/metadatos` validation; add a best-effort remote title fallback to `boe_search_norms` for non-empty queries with no local hits.
+- [ ] Lightweight `boe_get_article` for unindexed BOE ids: `/metadatos` + `/texto/indice` + `/texto/bloque/{bloque}` with bundle fallback when the article cannot be mapped; no full-norm cache write on the light path.
+- [ ] Offline tests: listing query shape/predicate/allowlist, resolution rules and errors, light path request sequence/fallback/cache, and optional live checks.
+- [x] Documentation corrections: `Accept` matrix (`application/xml` vs `application/json` per endpoint), listing `query`/`from`/`to`/`limit=-1` behaviour, four in-force filters including filter-only `estatus_derogacion`/`estatus_anulacion`, and listing field names (`identificador`, `url_html_consolidada`, nested `{codigo,texto}`).
+
 ## 5. Out of scope
 
 - Historical versions and `as_of` queries.
 - Foral/regional civil law, procedural law, jurisprudence, EU law.
 - BOE HTML search engine as a discovery fallback (DESIGN §2.2).
+- Full-corpus `texto:` search fallback via the listing API: it returns norms without article text or snippets and would bypass the local per-article index.
+- Catalogue crawl or bulk listing (`limit=-1`, `from`/`to` discovery); unindexed norms are consulted only by explicit BOE id or resolved title.
 - Cross-norm conflict resolution or legal interpretation.
