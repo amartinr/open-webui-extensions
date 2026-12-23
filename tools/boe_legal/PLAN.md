@@ -5,7 +5,7 @@ a time. Guiding rule: **every iteration ends with a working, testable,
 committable product** — never a half-wired feature.
 
 **Branch:** `feat/boe_legal_tool`
-**Status:** Iterations 0–2 **done**. Iterations 3–4 pending.
+**Status:** Iterations 0–3 **done**. Iteration 4 pending.
 
 ---
 
@@ -131,19 +131,19 @@ Goal: answer questions in one call from the local index. ✅ DONE (v0.2.0)
 
 ### Iteration 3 — Freshness, lifecycle and memory hardening
 
-Goal: prove the no-background / no-leak / no-garbage contract.
+Goal: prove the no-background / no-leak / no-garbage contract. ✅ DONE (v0.3.0)
 
-- [ ] `refresh_index()` end-to-end: metadata diff → per-norm re-index,
+- [x] `refresh_index()` end-to-end: metadata diff → per-norm re-index,
       dropped norms removed, one-line summary; failure of BOE keeps serving.
-- [ ] Cold-start failure rollback (no partial DB, no stray files).
-- [ ] Memory/lifecycle tests (DESIGN §9): 1 000 local `search()`, 20 mocked
+- [x] Cold-start failure rollback (no partial DB, no stray files).
+- [x] Memory/lifecycle tests (DESIGN §9): 1 000 local `search()`, 20 mocked
       refresh cycles (changed norm, new derogation, timeout, corrupt XML),
       50 `Tools` instances in a subprocess — `tracemalloc`/GC assertions.
-- [ ] Storage hygiene test: directory contains only `boe_index.db` after all
+- [x] Storage hygiene test: directory contains only `boe_index.db` after all
       operations (no `-wal`, `-shm`, `.tmp`, journals).
-- [ ] Concurrency test: single-flight refresh (two concurrent calls → one
+- [x] Concurrency test: single-flight refresh (two concurrent calls → one
       metadata pass).
-- [ ] Live suite (skipped by default, `BOE_LIVE=1`) capped at 3 requests.
+- [x] Live suite (skipped by default, `BOE_LIVE=1`) capped at 3 requests.
 
 *Commit:* `test(boe_legal): cover refresh, storage hygiene and memory lifecycle (v0.3.0)`
 
