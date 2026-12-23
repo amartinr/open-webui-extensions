@@ -158,3 +158,41 @@ def test_boe_failure_becomes_plain_error_text(tmp_path, monkeypatch):
     out = run(t.search("edad"))
     assert out.startswith("Error: ")
     assert "503" in out
+
+
+def test_verbose_valve_gates_status_events(tools):
+    t, _ = tools
+    # user valve off -> no events at all
+    emitter = Emitter()
+    out = run(t.search("mayoria de edad", normas=["CC"],
+                       __event_emitter__=emitter, __user__={"valves": {"verbose": False}}))
+    assert "La mayoria de edad" in out
+    assert emitter.events == []
+    # admin valve off -> no events
+    t.valves.verbose = False
+    emitter = Emitter()
+    run(t.get_article("CC", "1", __event_emitter__=emitter))
+    assert emitter.events == []
+    # user valve on overrides the admin valve off
+    emitter = Emitter()
+    run(t.get_article("CC", "1", __event_emitter__=emitter,
+                      __user__={"valves": {"verbose": True}}))
+    assert {e["type"] for e in emitter.events} == {"status"}
+
+
+def test_refresh_index_emits_progress_when_verbose(tools, monkeypatch):
+    import httpx
+
+    t, fake = tools
+    monkeypatch.setattr(
+        boe_legal, "_http_client",
+        lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(fake)),
+    )
+    emitter = Emitter()
+    run(t.refresh_index(__event_emitter__=emitter))
+    assert len(emitter.events) == 2
+    assert all(e["type"] == "status" for e in emitter.events)
+    assert emitter.events[-1]["data"]["done"] is True
+    emitter = Emitter()
+    run(t.refresh_index(__event_emitter__=emitter, __user__={"valves": {"verbose": False}}))
+    assert emitter.events == []

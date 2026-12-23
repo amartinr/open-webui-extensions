@@ -179,8 +179,15 @@ class Tools:
                     await refresh_index_data(db_path, client)
         return db_path
 
-    async def _emit_status(self, emitter: Any, description: str, done: bool = False) -> None:
-        if emitter is None:
+    def _verbose_enabled(self, __user__: Any) -> bool:
+        """Effective verbose flag: UserValve > admin valve."""
+        value = _user_valve(__user__, "verbose")
+        return bool(self.valves.verbose if value is None else value)
+
+    async def _emit_status(
+        self, emitter: Any, description: str, *, verbose: bool, done: bool = False
+    ) -> None:
+        if emitter is None or not verbose:
             return
         try:
             await emitter(
@@ -204,9 +211,12 @@ class Tools:
         this only when the question demands strict currency; normal lookups
         read the local index and never touch the network.
         """
-        del __event_emitter__, __user__  # injected by Open WebUI, unused here
         db_path = _db_path(__id__)
+        verbose = self._verbose_enabled(__user__)
         requested_at = time.monotonic()
+        await self._emit_status(
+            __event_emitter__, "Checking BOE metadata…", verbose=verbose
+        )
         try:
             async with self._index_lock:
                 if (
@@ -239,6 +249,9 @@ class Tools:
             line += f" {len(summary['errors'])} metadata checks failed."
         self._last_refresh_at = time.monotonic()
         self._last_refresh_line = line
+        await self._emit_status(
+            __event_emitter__, "Metadata check complete", verbose=verbose, done=True
+        )
         return line
 
 
@@ -276,7 +289,10 @@ class Tools:
                 lim = DEFAULT_LIMIT
             lim = max(1, min(lim, MAX_LIMIT))
             budget = self._budget(max_chars, __user__)
-            await self._emit_status(__event_emitter__, "Searching the BOE index…")
+            verbose = self._verbose_enabled(__user__)
+            await self._emit_status(
+                __event_emitter__, "Searching the BOE index…", verbose=verbose
+            )
             db_path = await self._ensure(__id__)
             conn = _connect(db_path)
             try:
@@ -290,11 +306,15 @@ class Tools:
                     sections.append((term if len(terms) > 1 else "", hits))
             finally:
                 conn.close()
-            await self._emit_status(__event_emitter__, "Search complete", done=True)
+            await self._emit_status(
+                __event_emitter__, "Search complete", verbose=verbose, done=True
+            )
             return format_search_output(sections, infos, max_chars=budget)
         except Exception as exc:  # never raise to the model
             logger.exception("boe_legal search failed")
-            await self._emit_status(__event_emitter__, "Search failed", done=True)
+            await self._emit_status(
+                __event_emitter__, "Search failed", verbose=verbose, done=True
+            )
             return f"Error: {exc}"
 
     async def get_article(
@@ -320,7 +340,10 @@ class Tools:
                     f"Valid abbreviations: {valid_abbreviations()}."
                 )
             budget = self._budget(max_chars, __user__)
-            await self._emit_status(__event_emitter__, f"Looking up {norm.name}…")
+            verbose = self._verbose_enabled(__user__)
+            await self._emit_status(
+                __event_emitter__, f"Looking up {norm.name}…", verbose=verbose
+            )
             db_path = await self._ensure(__id__)
             conn = _connect(db_path)
             try:
@@ -346,11 +369,15 @@ class Tools:
                 )
             finally:
                 conn.close()
-            await self._emit_status(__event_emitter__, "Lookup complete", done=True)
+            await self._emit_status(
+                __event_emitter__, "Lookup complete", verbose=verbose, done=True
+            )
             return fit_output(out, budget)
         except Exception as exc:
             logger.exception("boe_legal get_article failed")
-            await self._emit_status(__event_emitter__, "Lookup failed", done=True)
+            await self._emit_status(
+                __event_emitter__, "Lookup failed", verbose=verbose, done=True
+            )
             return f"Error: {exc}"
 
     async def get_toc(
