@@ -31,7 +31,7 @@ Live checks are opt-in (`BOE_LIVE=1`, 3 requests maximum).
 
 ## 3. Corpus
 
-25 norms defined in `CORPUS` (table in DESIGN §3): CE, LO3/2007, LO1/2004,
+25 norms defined in `boe_corpus.json` (table in DESIGN §3): CE, LO3/2007, LO1/2004,
 L15/2022, LOPDGDD, LO4/2000; CC, LAU, LPH, TRLPI, TRLGDCU; CP; CCom, LSC,
 TRLC; LPAC, LRJSP, LCSP, LRBRL, LGT; ET, LGSS, LPRL, LETA; LSSI.
 
@@ -47,7 +47,8 @@ of minors (DESIGN §1).
 
 ### Iteration 1 — Corpus, BOE client, XML parser, SQLite index (done, v0.1.0)
 
-- [x] Frontmatter, `Tools` with `Valves`, `CORPUS`.
+- [x] Frontmatter, `Tools` with `Valves`, `CORPUS` (moved to
+      `boe_corpus.json` in iteration 6).
 - [x] BOE client (`Accept: application/xml`, short-lived `AsyncClient`).
 - [x] Metadata parser and in-force predicate.
 - [x] Streaming block parser: latest version, vacatio legis, derogated

@@ -11,8 +11,8 @@
 
 Scope is legislation in force for the 25-norm corpus (DESIGN §1, §3).
 Historical versions, regional civil law, procedural codes, jurisprudence and EU
-law are excluded by decision. Changing the corpus requires editing `CORPUS` and
-re-running `build_index.py`.
+law are excluded by decision. Changing the corpus requires editing
+`boe_corpus.json` and re-running `build_index.py`.
 
 ## 2. BOE HTML search engine not used
 
