@@ -155,28 +155,22 @@ class Tools:
 
     # ── index lifecycle ────────────────────────────────────────────────
 
-    async def _ensure(self, tool_id: Optional[str] = None) -> Path:
-        """Make sure the index is usable: cold start, reconcile or TTL refresh.
+    async def _require_index(self, tool_id: Optional[str] = None) -> Path:
+        """Return the pre-built index path; fail clearly when it is missing.
 
-        Warm calls do no network I/O: only a missing/stale DB or an expired TTL
-        opens an HTTP client.
+        The database is built at deployment time with ``build_index.py``. The
+        tool never creates it: if it is absent or out of sync with the corpus
+        the lookup fails with a plain error telling the operator what to run.
         """
         db_path = _db_path(tool_id)
-        ttl = self.valves.refresh_ttl_hours
-        if (
-            index_is_ready(db_path)
-            and corpus_in_sync(db_path)
-            and not metadata_check_expired(db_path, ttl)
-        ):
-            return db_path
-        async with self._index_lock:
-            if not index_is_ready(db_path) or not corpus_in_sync(db_path):
-                async with _http_client(self.valves.timeout_ms) as client:
-                    await ensure_index(db_path, client)
-                return db_path
-            if metadata_check_expired(db_path, ttl):
-                async with _http_client(self.valves.timeout_ms) as client:
-                    await refresh_index_data(db_path, client)
+        if not index_is_ready(db_path) or not corpus_in_sync(db_path):
+            raise BOEError(
+                f"BOE index missing or out of date at {db_path}; "
+                "build it at deployment time with build_index.py"
+            )
+        if metadata_check_expired(db_path, self.valves.refresh_ttl_hours):
+            async with _http_client(self.valves.timeout_ms) as client:
+                await refresh_index_data(db_path, client)
         return db_path
 
     def _verbose_enabled(self) -> bool:
@@ -194,12 +188,6 @@ class Tools:
             )
         except Exception:  # never let an event failure break a lookup
             logger.debug("boe_legal status event failed", exc_info=True)
-
-    def _index_status_message(self, tool_id: Any, default: str) -> str:
-        """Progress line: warn when the first index build is running."""
-        if index_is_ready(_db_path(tool_id)):
-            return default
-        return "Building the BOE index (first run, may take a few seconds)…"
 
     def _budget(self, max_chars: Any, __user__: Any) -> int:
         return resolve_max_chars(
@@ -230,16 +218,13 @@ class Tools:
                     and self._last_refresh_at >= requested_at
                 ):
                     return self._last_refresh_line
+                if not index_is_ready(db_path) or not corpus_in_sync(db_path):
+                    return (
+                        f"Error: BOE index missing or out of date at {db_path}; "
+                        "build it at deployment time with build_index.py"
+                    )
                 async with _http_client(self.valves.timeout_ms) as client:
-                    cold = not index_is_ready(db_path) or not corpus_in_sync(db_path)
-                    await ensure_index(db_path, client)
-                    if cold:
-                        summary = {
-                            "checked": len(CORPUS), "updated": 0, "dropped": 0,
-                            "unchanged": len(CORPUS), "errors": [],
-                        }
-                    else:
-                        summary = await refresh_index_data(db_path, client)
+                    summary = await refresh_index_data(db_path, client)
         except (BOEError, sqlite3.Error) as exc:
             logger.warning("boe_legal refresh failed: %s", exc)
             return f"Error: {exc}"
@@ -296,11 +281,9 @@ class Tools:
             budget = self._budget(max_chars, __user__)
             verbose = self._verbose_enabled()
             await self._emit_status(
-                __event_emitter__,
-                self._index_status_message(__id__, "Searching the BOE index…"),
-                verbose=verbose,
+                __event_emitter__, "Searching the BOE index…", verbose=verbose
             )
-            db_path = await self._ensure(__id__)
+            db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             try:
                 infos = {
@@ -318,7 +301,10 @@ class Tools:
             )
             return format_search_output(sections, infos, max_chars=budget)
         except Exception as exc:  # never raise to the model
-            logger.exception("boe_legal search failed")
+            if isinstance(exc, BOEError):
+                logger.warning("boe_legal search failed: %s", exc)
+            else:
+                logger.exception("boe_legal search failed")
             await self._emit_status(
                 __event_emitter__, "Search failed", verbose=verbose, done=True
             )
@@ -349,11 +335,9 @@ class Tools:
             budget = self._budget(max_chars, __user__)
             verbose = self._verbose_enabled()
             await self._emit_status(
-                __event_emitter__,
-                self._index_status_message(__id__, f"Looking up {norm.name}…"),
-                verbose=verbose,
+                __event_emitter__, f"Looking up {norm.name}…", verbose=verbose
             )
-            db_path = await self._ensure(__id__)
+            db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             try:
                 row = get_norm(conn, norm.boe_id)
@@ -383,7 +367,10 @@ class Tools:
             )
             return fit_output(out, budget)
         except Exception as exc:
-            logger.exception("boe_legal get_article failed")
+            if isinstance(exc, BOEError):
+                logger.warning("boe_legal get_article failed: %s", exc)
+            else:
+                logger.exception("boe_legal get_article failed")
             await self._emit_status(
                 __event_emitter__, "Lookup failed", verbose=verbose, done=True
             )
@@ -410,7 +397,7 @@ class Tools:
                     f"Valid abbreviations: {valid_abbreviations()}."
                 )
             budget = self._budget(max_chars, __user__)
-            db_path = await self._ensure(__id__)
+            db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             try:
                 row = get_norm(conn, norm.boe_id)
@@ -428,7 +415,10 @@ class Tools:
             )
             return fit_output(header + "\n\n" + "\n".join(lines), budget)
         except Exception as exc:
-            logger.exception("boe_legal get_toc failed")
+            if isinstance(exc, BOEError):
+                logger.warning("boe_legal get_toc failed: %s", exc)
+            else:
+                logger.exception("boe_legal get_toc failed")
             return f"Error: {exc}"
 
     async def search_norms(
@@ -444,7 +434,7 @@ class Tools:
         """
         try:
             budget = self._budget(None, __user__)
-            db_path = await self._ensure(__id__)
+            db_path = await self._require_index(__id__)
             conn = _connect(db_path)
             try:
                 rows = search_norms_rows(conn, query or "")
@@ -466,7 +456,10 @@ class Tools:
             )
             return fit_output(header + "\n" + "\n".join(lines), budget)
         except Exception as exc:
-            logger.exception("boe_legal search_norms failed")
+            if isinstance(exc, BOEError):
+                logger.warning("boe_legal search_norms failed: %s", exc)
+            else:
+                logger.exception("boe_legal search_norms failed")
             return f"Error: {exc}"
 
 
@@ -997,124 +990,6 @@ def _remove_db_files(db_path: Path) -> None:
         candidate = Path(str(db_path) + suffix)
         if candidate.exists():
             candidate.unlink()
-
-
-def _safe_ready(conn: sqlite3.Connection) -> bool:
-    try:
-        return index_ready(conn)
-    except sqlite3.Error:
-        return False
-
-
-async def _full_build(
-    conn: sqlite3.Connection, client: httpx.AsyncClient, *, today: Optional[date] = None
-) -> dict[str, Any]:
-    """Cold start: one bundled request per norm, in-memory parse, index."""
-    use_fts5 = uses_fts5(conn)
-    sem = asyncio.Semaphore(METADATA_CONCURRENCY)
-    fetched = list(
-        await asyncio.gather(
-            *(fetch_norm_bundle(client, n, sem=sem, today=today) for n in CORPUS)
-        )
-    )
-    indexed = 0
-    for norm, (meta, blocks) in zip(CORPUS, fetched):
-        replace_norm(conn, meta, blocks, use_fts5=use_fts5)
-        if meta.in_force:
-            indexed += 1
-    set_meta(conn, "last_metadata_check_at", _now_iso())
-    return {
-        "built": len(fetched),
-        "indexed": indexed,
-        "not_in_force": len(fetched) - indexed,
-        "updated": 0,
-        "dropped": 0,
-        "checked": len(fetched),
-        "errors": [],
-    }
-
-
-async def _reconcile_corpus(
-    conn: sqlite3.Connection, client: httpx.AsyncClient, *, today: Optional[date] = None
-) -> dict[str, Any]:
-    """Align the stored norms with CORPUS: drop removed, build missing."""
-    use_fts5 = uses_fts5(conn)
-    stored = load_norms(conn)
-    removed = [nid for nid in stored if nid not in CORPUS_BY_ID]
-    for norm_id in removed:
-        with conn:
-            _delete_norm_rows(conn, norm_id, use_fts5)
-            conn.execute("DELETE FROM norms WHERE id = ?", (norm_id,))
-    missing = [
-        norm
-        for norm in CORPUS
-        if norm.boe_id not in stored or stored[norm.boe_id]["abbr"] != norm.abbr
-    ]
-    summary: dict[str, Any] = {
-        "built": 0, "updated": 0, "dropped": 0, "checked": 0, "errors": [],
-    }
-    if not missing:
-        return summary
-    sem = asyncio.Semaphore(METADATA_CONCURRENCY)
-    fetched = list(
-        await asyncio.gather(
-            *(fetch_norm_bundle(client, n, sem=sem, today=today) for n in missing)
-        )
-    )
-    for norm, (meta, blocks) in zip(missing, fetched):
-        replace_norm(conn, meta, blocks, use_fts5=use_fts5)
-    summary["built"] = len(missing)
-    return summary
-
-
-async def ensure_index(
-    db_path: Path, client: httpx.AsyncClient, *, today: Optional[date] = None
-) -> dict[str, Any]:
-    """Make sure the index exists and matches CORPUS.
-
-    Cold start builds inline (25 bundled requests, ~5 s) and removes the file
-    if it fails, so no partial database is ever left behind. A corrupt or
-    stale DB file is replaced from scratch. With a valid DB this only
-    reconciles the corpus list and never touches the network when the corpus
-    is unchanged. In production this path is normally avoided by pre-building
-    the index at deployment time (see README, "Deployment").
-    """
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    fresh = not db_path.exists()
-    try:
-        conn = _connect(db_path)
-    except sqlite3.DatabaseError:
-        # Corrupt file: PRAGMAs fail before any schema check can run.
-        _remove_db_files(db_path)
-        fresh = True
-        conn = _connect(db_path)
-    try:
-        if not _safe_ready(conn):
-            if not fresh:
-                # Corrupt or stale schema: start from a clean file.
-                conn.close()
-                _remove_db_files(db_path)
-                fresh = True
-                conn = _connect(db_path)
-            reset_index(conn)
-            init_index(conn)
-            summary = await _full_build(conn, client, today=today)
-            load_synonyms(db_path.parent)
-            return summary
-        return await _reconcile_corpus(conn, client, today=today)
-    except Exception:
-        try:
-            conn.close()
-        except sqlite3.Error:
-            pass
-        if fresh:
-            _remove_db_files(db_path)
-        raise
-    finally:
-        try:
-            conn.close()
-        except sqlite3.Error:
-            pass
 
 
 async def refresh_index_data(

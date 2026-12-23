@@ -49,12 +49,15 @@ class FakeBOE:
         self.updates: dict[str, str] = {}
         self.not_in_force: set[str] = set()
         self.fail_bundle: set[str] = set()
+        self.fail_status: set[str] = set()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         self.requests.append(url)
         rest = url.split("/id/", 1)[1]
         boe_id = rest.split("/")[0]
+        if boe_id in self.fail_status:
+            return httpx.Response(503, text="unavailable")
         if "/" not in rest:  # bundle: /id/{boe_id}
             if boe_id in self.fail_bundle:
                 return httpx.Response(500, text="boom")
@@ -86,17 +89,17 @@ class FakeBOE:
         return httpx.Response(404)
 
 
-def build_index(tmp_path, monkeypatch, fake, *, name="boe_index.db"):
-    """Build a full 25-norm fixture index and point the tool at it."""
-    db = tmp_path / name
+def build_index(tmp_path, monkeypatch, fake):
+    """Build a full 25-norm fixture index with the deployment builder."""
+    import build_index as builder
+
+    db = tmp_path / "boe_index.db"
     monkeypatch.setattr(boe_legal, "_db_path", lambda tool_id=None: db)
-
-    async def build():
-        transport = httpx.MockTransport(fake)
-        async with httpx.AsyncClient(transport=transport) as client:
-            await boe_legal.ensure_index(db, client, today=TODAY)
-
-    asyncio.run(build())
+    monkeypatch.setattr(
+        boe_legal, "_http_client",
+        lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(fake)),
+    )
+    builder.build(tmp_path, timeout_ms=1000)
     return db
 
 

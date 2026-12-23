@@ -143,63 +143,19 @@ def test_norm_no_longer_in_force_after_refresh(tools, monkeypatch):
     assert db.exists()
 
 
-def test_boe_failure_becomes_plain_error_text(tmp_path, monkeypatch):
+def test_missing_index_becomes_a_deployment_error(tmp_path, monkeypatch):
     t = boe_legal.Tools()
     db = tmp_path / "boe_index.db"
     monkeypatch.setattr(boe_legal, "_db_path", lambda tool_id=None: db)
 
-    def broken(request):
-        return httpx.Response(503)
+    def forbidden(request):
+        raise AssertionError("no network expected when the index is missing")
 
     monkeypatch.setattr(
         boe_legal, "_http_client",
-        lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(broken)),
+        lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(forbidden)),
     )
     out = run(t.search("edad"))
-    assert out.startswith("Error: ")
-    assert "503" in out
-
-
-def test_verbose_valve_is_admin_only(tools):
-    t, _ = tools
-    user_fields = getattr(boe_legal.Tools.UserValves, "model_fields", None) or getattr(
-        boe_legal.Tools.UserValves, "__fields__", {}
-    )
-    assert "verbose" not in user_fields
-    assert "verbose" in (getattr(boe_legal.Tools.Valves, "model_fields", None) or
-                         getattr(boe_legal.Tools.Valves, "__fields__", {}))
-    # a user payload trying to flip verbose is ignored
-    emitter = Emitter()
-    out = run(t.search("mayoria de edad", normas=["CC"],
-                       __event_emitter__=emitter, __user__={"valves": {"verbose": False}}))
-    assert "La mayoria de edad" in out
-    assert emitter.events and emitter.events[-1]["data"]["done"] is True
-    # the admin valve disables the events and users cannot re-enable them
-    t.valves.verbose = False
-    emitter = Emitter()
-    run(t.get_article("CC", "1", __event_emitter__=emitter,
-                      __user__={"valves": {"verbose": True}}))
-    assert emitter.events == []
-    # back on at admin level -> events again
-    t.valves.verbose = True
-    emitter = Emitter()
-    run(t.get_article("CC", "1", __event_emitter__=emitter))
-    assert {e["type"] for e in emitter.events} == {"status"}
-
-
-def test_refresh_index_emits_progress_when_verbose(tools, monkeypatch):
-    import httpx
-
-    t, fake = tools
-    monkeypatch.setattr(
-        boe_legal, "_http_client",
-        lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(fake)),
-    )
-    emitter = Emitter()
-    run(t.refresh_index(__event_emitter__=emitter))
-    assert len(emitter.events) == 2
-    assert all(e["type"] == "status" for e in emitter.events)
-    assert emitter.events[-1]["data"]["done"] is True
-    emitter = Emitter()
-    run(t.refresh_index(__event_emitter__=emitter, __user__={"valves": {"verbose": False}}))
-    assert emitter.events  # user attempt to silence verbose is ignored
+    assert out.startswith("Error: BOE index missing or out of date")
+    assert "build_index.py" in out
+    assert not db.exists()

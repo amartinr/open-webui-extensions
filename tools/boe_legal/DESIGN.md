@@ -254,7 +254,8 @@ truth. Nothing runs in the background: no threads, no timers, no
 
 | Trigger | What happens | Cost |
 |---|---|---|
-| DB missing / corrupt / schema mismatch / corpus changed | Build inline on that call: **one bundled request per norm** (`/id/{id}` carries metadatos + texto), in-memory parse, index. If it fails the file is removed and the call returns `Error: …` | 25 requests once (~4-5 s for the whole corpus; measured: CC download 0.44 s, parse 0.05 s, index 17 ms) |
+| Deployment (`build_index.py`, once) | (Re)builds the database: **one bundled request per norm** (`/id/{id}` carries metadatos + texto), in-memory parse, index; copies `boe_synonyms.json` next to it | 25 requests, ~4-5 s for the whole corpus (measured: CC download 0.44 s, parse 0.05 s, index 17 ms) |
+| DB missing / corrupt / out of sync with CORPUS | **Nothing is built at runtime**: the lookup fails with `Error: BOE index missing or out of date at <path>; build it at deployment time with build_index.py` | 0 requests |
 | Normal `search` / `get_article` / `get_toc` / `search_norms` | Read-only SQLite query | < 1 ms |
 | `refresh_index()` (explicit call) | 25 `/metadatos` (~21 kB total), compare `fecha_actualizacion`; re-index only the norms that changed; drop norms no longer in force | ~2 s sequential / ~0.6 s at concurrency 5; +0.5 s per changed norm |
 | `refresh_ttl_hours` valve (default `0` = off) | On the first call after the TTL, the same check runs inline on that call | same as above, once per TTL |
@@ -262,13 +263,13 @@ truth. Nothing runs in the background: no threads, no timers, no
 
 - **Single-flight**: concurrent refresh requests in one process collapse into
   one check (an `asyncio.Lock`), so two calls cannot double the 25 requests.
-- **Cold start is a deployment problem, not a runtime feature**: the inline
-  build exists only as a fallback for a missing DB. In production the index is
-  pre-built once with `build_index.py` (see README, "Deployment") so the agent
-  never pays the ~5 s download. The tool stays simple: no backoff, no partial
-  states, no cross-process locking.
-- **First-run UX**: while a cold build runs, the status event says "Building
-  the BOE index (first run, may take a few seconds)…".
+- **The index is a deployment artifact**: the tool presumes `boe_index.db`
+  exists and matches `CORPUS`; it never creates it. `build_index.py` (see
+  README, "Deployment") builds it once at deployment time, so the agent never
+  pays the ~5 s download and the runtime stays simple: no cold start, no
+  backoff, no partial states, no cross-process locking.
+- `refresh_index()` (and the opt-in TTL) still updates the existing index from
+  BOE metadata; that is maintenance of an existing database, not creation.
 - Writes are tiny (`DELETE` + `INSERT` per norm inside one transaction); the
   database is in default `journal_mode=DELETE` (no lingering `-wal`/`-shm`).
 - The response header reports `act. <fecha_actualizacion>` per norm; the tool
@@ -306,8 +307,8 @@ description on a single line.
 
   The lexicon is a structured JSON file (`{"version": 1, "synonyms":
   {"alquiler": ["arrendamiento", "arrendar"], …}}`) that lives **next to the
-  database** and is seeded from the module copy on cold start; editing it takes
-  effect on the next search (no reindex, no restart). If the file is missing
+  database** and is copied there by `build_index.py`; editing it takes effect
+  on the next search (no reindex, no restart). If the file is missing
   the stemmer and OR relaxation still apply; if it is malformed it is ignored
   with a log warning.
 - Each hit:
@@ -403,9 +404,11 @@ FTS query 0.0–0.7 ms; 25-norm DB ≈ 10–12 MB.
   in force → `Error: <norm> is no longer in force`.
 - BOE unreachable / HTTP non-200 / malformed XML during refresh → the existing
   DB keeps serving; refresh reports the failure in its summary line.
-- Cold start when the BOE is unreachable → `Error: <reason>`; the half-built
-  DB file is removed (no partial data left behind) and the next call tries
-  again. Pre-building the index at deployment time avoids this path entirely.
+- Index missing, corrupt or out of sync with `CORPUS` → `Error: BOE index
+  missing or out of date at <path>; build it at deployment time with
+  build_index.py` (no network). Same message from `refresh_index()`. The
+  deployment build (`build_index.py`) removes the half-built file if it fails,
+  so no partial database is left behind.
 - Offsets/format validation is not applicable here: there are no offsets and
   only one output format.
 - Missing FTS5 → transparent fallback to pure-Python BM25 (tested).
@@ -436,12 +439,12 @@ suite.
   `refresh_index()` cycles (changed norm, new derogation, timeout, corrupt XML),
   50 `Tools` instances created/discarded in a subprocess — `tracemalloc`/GC
   assertions that nothing grows and instances are collected. No network.
-- Cold start: 25 bundled requests (one per norm); a failure removes the file
-  and returns a plain error; a warm ensure does no network. `build_index.py`
-  (the deployment helper) writes `boe_index.db` + `boe_synonyms.json` into a
-  destination directory and is a no-op on a warm index.
-- Error paths: unknown abbreviation, missing article, BOE failure on cold
-  start, corrupt DB → rebuild.
+- Deployment build (`build_index.py`): 25 bundled requests (one per norm);
+  rewrites the database from scratch; a failure removes the file; the tool
+  returns a clear deployment error (with zero network) when the index is
+  missing, corrupt or out of sync with `CORPUS`.
+- Error paths: unknown abbreviation, missing article, missing/corrupt/out-of-sync
+  index → deployment error (no network), refresh failures keep serving.
 
 **Open WebUI integration contract (`test_openwebui_compat.py`, offline):**
 the module source is `exec()`ed into a fresh module without `__file__` (how

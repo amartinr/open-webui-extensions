@@ -25,11 +25,11 @@ def test_build_writes_database_and_synonyms(tmp_path, monkeypatch):
         assert conn.execute("SELECT count(*) FROM blocks").fetchone()[0] == 25 * 4
     finally:
         conn.close()
-    # running it again is a warm no-op: no network
+    # running it again rebuilds the database from scratch
     fake.requests.clear()
     summary2 = build_index.build(dest)
-    assert summary2["built"] == 0
-    assert fake.requests == []
+    assert summary2["built"] == 25
+    assert len(fake.requests) == 25
 
 
 def test_cli_main_prints_summary(tmp_path, monkeypatch, capsys):
@@ -43,6 +43,4 @@ def test_cli_main_prints_summary(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "built 25 norms (25 in force)" in out
     assert (dest / "boe_index.db").exists()
-    # a second run is warm and reports it
-    assert build_index.main(["--dest", str(dest)]) == 0
-    assert "already up to date" in capsys.readouterr().out
+

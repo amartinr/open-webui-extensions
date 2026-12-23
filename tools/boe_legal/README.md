@@ -80,11 +80,12 @@ characters (with its own `Size: X of Y (truncated)` line) and the whole output
 is capped by `max_chars` (8 000 by default; the citations footer is kept when
 the body has to be trimmed). No retry hint or cursor is ever added.
 
-## Deployment (pre-build the index)
+## Deployment (required: build the index once)
 
-The tool can build its index on first use (~5 s, 25 requests) as a fallback,
-but in production build it **once at deployment time** so the agent starts
-warm:
+The tool **never builds the database**: it presumes `boe_index.db` exists and
+is consistent, and returns a clear error (`Error: BOE index missing or out of
+date …; build it at deployment time with build_index.py`) otherwise. Build it
+once at deployment time:
 
 ```bash
 # inside the Open WebUI container (or any host with Python 3 + httpx)
@@ -98,10 +99,8 @@ python build_index.py --dest /app/backend/data/cache/tools/<tool_id>
 
 Alternative if the build host has no access to the BOE: build anywhere with the
 script and copy the two files (`boe_index.db`, `boe_synonyms.json`) into
-`<DATA_DIR>/cache/tools/<tool_id>/`.
-
-Alternative without shell access: install the tool and call `refresh_index()`
-once from a chat with the tool enabled — that builds the index too.
+`<DATA_DIR>/cache/tools/<tool_id>/`. Running the script again rebuilds the
+index from scratch.
 
 ## Install in Open WebUI
 
@@ -111,9 +110,8 @@ once from a chat with the tool enabled — that builds the index too.
 2. Save. Open WebUI creates `<DATA_DIR>/cache/tools/<tool_id>/` on first use.
 3. Enable the tool for the model (**Workspace → Models → Edit → Tools**) or
    toggle it in the chat's tool selector.
-4. Run the pre-build above (recommended), or just let the first agent call
-   build the index inline (~5 s; the status line says "Building the BOE index
-   (first run…)…"). Keep `boe_synonyms.json` next to the database for synonym
+4. Build the index with the deployment step above before using the tool from
+   an agent. Keep `boe_synonyms.json` next to the database for synonym
    expansion (`alquiler → arrendamiento`, `sueldo → salario`, …); without it
    the stemmer and OR relaxation still work.
 
@@ -163,6 +161,8 @@ method argument > user valve > admin valve > default.
 
 ## Limitations
 
+- **Requires the pre-built index** (`build_index.py`); if missing or out of
+  date, lookups return a deployment error without touching the network.
 - The tool returns the **text** of the norms; it does not replace legal advice
   or case-law research (jurisprudence and EU law are out of scope).
 - Only the 25 norms above are indexed; the corpus is a code constant, not a

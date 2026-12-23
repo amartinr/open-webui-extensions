@@ -98,20 +98,21 @@ def test_format_search_output_keeps_the_citations_when_trimmed():
 
 def test_default_search_limit_is_three(tmp_path, monkeypatch):
     import asyncio
-    from helpers import FakeBOE
 
     import boe_legal as bl
+    import build_index as deploy
+    from helpers import FakeBOE
 
     fake = FakeBOE()
     db = tmp_path / "boe_index.db"
     monkeypatch.setattr(bl, "_db_path", lambda tool_id=None: db)
-    import httpx
-
-    async def build():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(fake)) as client:
-            await bl.ensure_index(db, client)
-
-    asyncio.run(build())
+    monkeypatch.setattr(
+        bl, "_http_client",
+        lambda timeout_ms: __import__("httpx").AsyncClient(
+            transport=__import__("httpx").MockTransport(fake)
+        ),
+    )
+    deploy.build(tmp_path)
     out = asyncio.run(bl.Tools().search("edad", normas=["CC"]))
     assert out.count("**Código Civil") == 1
     out_all = asyncio.run(bl.Tools().search("edad"))

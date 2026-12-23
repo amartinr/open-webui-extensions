@@ -57,35 +57,48 @@ def test_storage_hygiene_only_the_database_file(tmp_path, monkeypatch):
     assert sorted(os.listdir(db.parent)) == ["boe_index.db", "boe_synonyms.json"]
 
 
-def test_corrupt_database_is_rebuilt_automatically(tmp_path, monkeypatch):
+def test_corrupt_database_is_reported_and_replaced_by_the_deployment_build(
+    tmp_path, monkeypatch
+):
+    import build_index as deploy
+    from helpers import FakeBOE
+
     fake = FakeBOE()
     db = build_index(tmp_path, monkeypatch, fake)
     db.write_bytes(b"this is not a sqlite database")
     tools = boe_legal.Tools()
     _mock_client(monkeypatch, fake)
     out = run(tools.search("mayoria de edad", normas=["CC"]))
-    assert "La mayoria de edad" in out
-    assert sorted(os.listdir(db.parent)) == ["boe_index.db", "boe_synonyms.json"]
+    assert out.startswith("Error: BOE index missing or out of date")
+    assert "build_index.py" in out
+    # the deployment builder replaces the corrupt file
+    monkeypatch.setattr(
+        boe_legal, "_http_client",
+        lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(fake)),
+    )
+    deploy.build(db.parent)
+    assert "La mayoria de edad" in run(tools.search("mayoria de edad", normas=["CC"]))
 
 
-def test_failed_cold_start_via_tool_leaves_no_file(tmp_path, monkeypatch):
+def test_missing_index_fails_without_writing_anything(tmp_path, monkeypatch):
     calls = []
 
-    def broken(request):
+    def handler(request):
         calls.append(str(request.url))
-        return httpx.Response(503)
+        return httpx.Response(200)
 
-    db = tmp_path / "boe_index.db"
+    db = tmp_path / "sub" / "boe_index.db"
     monkeypatch.setattr(boe_legal, "_db_path", lambda tool_id=None: db)
     monkeypatch.setattr(
         boe_legal, "_http_client",
-        lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(broken)),
+        lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     out = run(boe_legal.Tools().search("edad"))
-    assert out.startswith("Error: ")
-    assert len(calls) == 25  # one bundled request per norm, once
+    assert out.startswith("Error: BOE index missing or out of date")
+    assert "build_index.py" in out
+    assert calls == []
     assert not db.exists()
-    assert os.listdir(tmp_path) == []
+    assert not (tmp_path / "sub").exists()
 
 
 def test_single_flight_collapses_concurrent_refreshes(tmp_path, monkeypatch):
