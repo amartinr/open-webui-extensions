@@ -54,40 +54,41 @@ SCHEMA_VERSION = "1"
 
 
 class Norm(NamedTuple):
-    """A norm of the corpus: abbreviation + BOE consolidated-legislation id."""
+    """A norm of the corpus: abbreviation, BOE id and short display name."""
 
     abbr: str
     boe_id: str
+    name: str
 
 
 # The 25 norms of the corpus (DESIGN §3) — all verified live as in force and
 # consolidated (vigencia_agotada=N, derogacion=N, anulacion=N, estado=3).
 CORPUS: tuple[Norm, ...] = (
-    Norm("CE", "BOE-A-1978-31229"),
-    Norm("LO3/2007", "BOE-A-2007-6115"),
-    Norm("LO1/2004", "BOE-A-2004-21760"),
-    Norm("L15/2022", "BOE-A-2022-11589"),
-    Norm("LOPDGDD", "BOE-A-2018-16673"),
-    Norm("LO4/2000", "BOE-A-2000-544"),
-    Norm("CC", "BOE-A-1889-4763"),
-    Norm("LAU", "BOE-A-1994-26003"),
-    Norm("LPH", "BOE-A-1960-10906"),
-    Norm("TRLPI", "BOE-A-1996-8930"),
-    Norm("TRLGDCU", "BOE-A-2007-20555"),
-    Norm("CP", "BOE-A-1995-25444"),
-    Norm("CCom", "BOE-A-1885-6627"),
-    Norm("LSC", "BOE-A-2010-10544"),
-    Norm("TRLC", "BOE-A-2020-4859"),
-    Norm("LPAC", "BOE-A-2015-10565"),
-    Norm("LRJSP", "BOE-A-2015-10566"),
-    Norm("LCSP", "BOE-A-2017-12902"),
-    Norm("LRBRL", "BOE-A-1985-5392"),
-    Norm("LGT", "BOE-A-2003-23186"),
-    Norm("ET", "BOE-A-2015-11430"),
-    Norm("LGSS", "BOE-A-2015-11724"),
-    Norm("LPRL", "BOE-A-1995-24292"),
-    Norm("LETA", "BOE-A-2007-13409"),
-    Norm("LSSI", "BOE-A-2002-13758"),
+    Norm("CE", "BOE-A-1978-31229", "Constitución Española"),
+    Norm("LO3/2007", "BOE-A-2007-6115", "LO 3/2007, igualdad"),
+    Norm("LO1/2004", "BOE-A-2004-21760", "LO 1/2004, violencia de género"),
+    Norm("L15/2022", "BOE-A-2022-11589", "Ley 15/2022, igualdad de trato"),
+    Norm("LOPDGDD", "BOE-A-2018-16673", "LO 3/2018, protección de datos"),
+    Norm("LO4/2000", "BOE-A-2000-544", "LO 4/2000, extranjería"),
+    Norm("CC", "BOE-A-1889-4763", "Código Civil"),
+    Norm("LAU", "BOE-A-1994-26003", "Ley de Arrendamientos Urbanos"),
+    Norm("LPH", "BOE-A-1960-10906", "Ley de Propiedad Horizontal"),
+    Norm("TRLPI", "BOE-A-1996-8930", "Ley de Propiedad Intelectual"),
+    Norm("TRLGDCU", "BOE-A-2007-20555", "Defensa de Consumidores y Usuarios"),
+    Norm("CP", "BOE-A-1995-25444", "Código Penal"),
+    Norm("CCom", "BOE-A-1885-6627", "Código de Comercio"),
+    Norm("LSC", "BOE-A-2010-10544", "Ley de Sociedades de Capital"),
+    Norm("TRLC", "BOE-A-2020-4859", "Ley Concursal"),
+    Norm("LPAC", "BOE-A-2015-10565", "LPAC 39/2015"),
+    Norm("LRJSP", "BOE-A-2015-10566", "LRJSP 40/2015"),
+    Norm("LCSP", "BOE-A-2017-12902", "LCSP 9/2017"),
+    Norm("LRBRL", "BOE-A-1985-5392", "Ley de Bases del Régimen Local"),
+    Norm("LGT", "BOE-A-2003-23186", "Ley General Tributaria"),
+    Norm("ET", "BOE-A-2015-11430", "Estatuto de los Trabajadores"),
+    Norm("LGSS", "BOE-A-2015-11724", "Ley General de la Seguridad Social"),
+    Norm("LPRL", "BOE-A-1995-24292", "Ley de Prevención de Riesgos Laborales"),
+    Norm("LETA", "BOE-A-2007-13409", "Estatuto del trabajo autónomo"),
+    Norm("LSSI", "BOE-A-2002-13758", "Ley LSSI 34/2002"),
 )
 
 CORPUS_BY_ID = {norm.boe_id: norm for norm in CORPUS}
@@ -1024,3 +1025,156 @@ def search_articles(
     if use_fts5:
         return _search_fts(conn, tokens, norm_ids, limit)
     return _search_bm25(conn, tokens, norm_ids, limit)
+
+
+# ──────────────────────────────────────────────
+#  Output formatting and budget
+# ──────────────────────────────────────────────
+
+
+def _iso_from_raw(raw: str) -> str:
+    """``YYYYMMDD…`` (BOE raw date) → ``YYYY-MM-DD`` (empty when unknown)."""
+    raw8 = (raw or "")[:8]
+    if len(raw8) == 8 and raw8.isdigit():
+        return f"{raw8[:4]}-{raw8[4:6]}-{raw8[6:]}"
+    return ""
+
+
+def resolve_max_chars(argument: Any, user_value: Any, admin_value: Any) -> int:
+    """Precedence: method argument > user valve > admin valve > default.
+
+    ``0`` (or a negative value) means "do not cut" and resolves to the hard
+    ceiling; nothing can raise the ceiling.
+    """
+    for candidate in (argument, user_value, admin_value):
+        if candidate is None:
+            continue
+        if isinstance(candidate, str) and not candidate.strip():
+            continue
+        try:
+            value = int(str(candidate).strip())
+        except (TypeError, ValueError):
+            continue
+        if value <= 0:
+            return MAX_OUTPUT_CHARS
+        return max(1, min(value, MAX_OUTPUT_CHARS))
+    return DEFAULT_MAX_CHARS
+
+
+def fit_output(text: str, max_chars: int) -> str:
+    """Trim ``text`` so the whole result (marker included) fits ``max_chars``.
+
+    When the content is cut, a leading ``Size: X of Y (truncated)`` marker
+    states the delivered and total character counts. The marker is
+    informational only: no retry hint is ever added.
+    """
+    if max_chars <= 0:
+        max_chars = MAX_OUTPUT_CHARS
+    if len(text) <= max_chars:
+        return text
+    total = len(text)
+    deliver = max(0, max_chars - 60)
+    for _ in range(4):
+        prefix = text[:deliver]
+        marker = f"Size: {len(prefix)} of {total} (truncated)\n"
+        overflow = len(prefix) + len(marker) - max_chars
+        if overflow <= 0:
+            return marker + prefix
+        deliver = max(0, deliver - overflow)
+    return (f"Size: 0 of {total} (truncated)\n")[:max_chars]
+
+
+class NormInfo(NamedTuple):
+    """Display data for one norm, taken from the stored index."""
+
+    abbr: str
+    boe_id: str
+    name: str
+    updated: str
+    url_html: str
+
+
+def norm_info_from_row(row: sqlite3.Row) -> NormInfo:
+    norm = CORPUS_BY_ID.get(row["id"])
+    return NormInfo(
+        abbr=norm.abbr if norm else row["abbr"],
+        boe_id=row["id"],
+        name=norm.name if norm else row["title"],
+        updated=_iso_from_raw(row["fecha_actualizacion"]),
+        url_html=row["url_html"],
+    )
+
+
+def format_article_block(
+    info: NormInfo,
+    title: str,
+    hierarchy: str,
+    text: str,
+    *,
+    derogado: bool = False,
+    upcoming: str = "",
+) -> str:
+    """One hit: a compact header line followed by the article text."""
+    header = f"**{info.name} ({info.abbr}) · {title or 'precepto'}**"
+    if hierarchy:
+        header += f" ({hierarchy})"
+    header += f" — vigente · act. {info.updated or 'desconocida'}"
+    if derogado:
+        header += " · [derogado]"
+    if upcoming:
+        header += f" · nueva versión desde {_iso_from_raw(upcoming)}"
+    body = text.strip()
+    return f"{header}\n{body}" if body else header
+
+
+def format_search_output(
+    sections: list[tuple[str, list[ArticleHit]]],
+    infos: dict[str, NormInfo],
+) -> str:
+    """Render one or more query sections with deduplicated hits and citations."""
+    seen: set[tuple[str, str]] = set()
+    used: list[str] = []
+    chunks: list[str] = []
+    any_hit = False
+
+    for label, hits in sections:
+        fresh = [h for h in hits if (h.norm_id, h.block_id) not in seen]
+        if label:
+            chunks.append(f"Query: {label}")
+        if not fresh:
+            if label:
+                chunks.append("No articles found.")
+            continue
+        any_hit = True
+        for hit in fresh:
+            key = (hit.norm_id, hit.block_id)
+            seen.add(key)
+            info = infos.get(hit.norm_id)
+            if info is None:
+                continue
+            if hit.norm_id not in used:
+                used.append(hit.norm_id)
+            chunks.append(
+                format_article_block(
+                    info,
+                    hit.title,
+                    hit.hierarchy,
+                    hit.text,
+                    derogado=bool(hit.derogado),
+                    upcoming=hit.upcoming,
+                )
+            )
+        chunks.append("")
+
+    if not any_hit:
+        return "No articles found in the indexed legislation."
+    if used:
+        sources = [
+            f"{infos[nid].boe_id} · {infos[nid].url_html}"
+            for nid in used
+            if infos[nid].url_html
+        ]
+        if sources:
+            chunks.append("---")
+            chunks.extend(sources)
+    return "\n".join(chunks).strip()
