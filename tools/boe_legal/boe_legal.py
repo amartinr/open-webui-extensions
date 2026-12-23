@@ -7,7 +7,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Answers questions about Spanish basic legislation in force using the consolidated legislation published by the AEBOE. Returns the text of the relevant article (not the whole law) with its citation, and one call can resolve several queries at once.
 required_open_webui_version: 0.9.0
 requirements: httpx
-version: 0.0.1
+version: 0.1.0
 licence: MIT
 """
 
@@ -44,7 +44,7 @@ DEFAULT_REFRESH_TTL_HOURS = 0  # 0 = refresh only when explicitly asked
 METADATA_CONCURRENCY = 4
 
 USER_AGENT = (
-    "open-webui-boe-legal/0.0.1 "
+    "open-webui-boe-legal/0.1.0 "
     "(+https://github.com/amartinr/open-webui-extensions)"
 )
 
@@ -142,6 +142,50 @@ class Tools:
         # Serialises explicit refresh / cold start calls inside this process
         # (single-flight): two concurrent calls do one metadata pass, not two.
         self._index_lock = asyncio.Lock()
+
+    # ── index lifecycle ────────────────────────────────────────────────
+
+    async def _ensure(self, tool_id: Optional[str] = None) -> dict[str, Any]:
+        """Cold start / corpus reconciliation / optional TTL refresh."""
+        db_path = _db_path(tool_id)
+        async with self._index_lock:
+            async with _http_client(self.valves.timeout_ms) as client:
+                summary = await ensure_index(db_path, client)
+                if metadata_check_expired(db_path, self.valves.refresh_ttl_hours):
+                    refreshed = await refresh_index_data(db_path, client)
+                    summary["ttl_refresh"] = refreshed
+            return summary
+
+    async def refresh_index(
+        self, __event_emitter__: Any = None, __user__: Any = None, __id__: Any = None
+    ) -> str:
+        """Check the BOE metadata for every norm of the corpus and update the local index.
+
+        Re-indexes only the norms whose consolidation date changed and removes
+        any norm that is no longer in force. Returns a one-line summary. Use
+        this only when the question demands strict currency; normal lookups
+        read the local index and never touch the network.
+        """
+        del __event_emitter__, __user__  # injected by Open WebUI, unused here
+        db_path = _db_path(__id__)
+        try:
+            async with self._index_lock:
+                async with _http_client(self.valves.timeout_ms) as client:
+                    await ensure_index(db_path, client)
+                    summary = await refresh_index_data(db_path, client)
+        except (BOEError, sqlite3.Error) as exc:
+            logger.warning("boe_legal refresh failed: %s", exc)
+            return f"Error: {exc}"
+        parts = [
+            f"Checked {summary['checked']} norms",
+            f"{summary['updated']} updated",
+            f"{summary['dropped']} dropped",
+            f"{summary['unchanged']} unchanged",
+        ]
+        line = ", ".join(parts) + "."
+        if summary["errors"]:
+            line += f" {len(summary['errors'])} metadata checks failed."
+        return line
 
 
 def _cache_root(tool_id: Optional[str] = None) -> Path:
@@ -578,3 +622,229 @@ def load_norms(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
 def get_norm(conn: sqlite3.Connection, norm_id: str) -> Optional[sqlite3.Row]:
     row = conn.execute("SELECT * FROM norms WHERE id = ?", (norm_id,)).fetchone()
     return row
+
+
+# ──────────────────────────────────────────────
+#  BOE HTTP client
+# ──────────────────────────────────────────────
+
+
+def _http_client(timeout_ms: int) -> httpx.AsyncClient:
+    """One short-lived XML client (closed by ``async with`` at the call site)."""
+    return httpx.AsyncClient(
+        headers={"Accept": "application/xml", "User-Agent": USER_AGENT},
+        timeout=httpx.Timeout(timeout_ms / 1000.0),
+        follow_redirects=True,
+    )
+
+
+def metadatos_url(boe_id: str) -> str:
+    return f"{BOE_API_BASE}/id/{boe_id}/metadatos"
+
+
+def texto_url(boe_id: str) -> str:
+    return f"{BOE_API_BASE}/id/{boe_id}/texto"
+
+
+def bloque_url(boe_id: str, block_id: str) -> str:
+    return f"{BOE_API_BASE}/id/{boe_id}/texto/bloque/{block_id}"
+
+
+async def _get_xml(client: httpx.AsyncClient, url: str) -> bytes:
+    try:
+        resp = await client.get(url)
+    except httpx.HTTPError as exc:
+        raise BOEError(f"BOE request failed: {exc}") from exc
+    if resp.status_code != 200:
+        raise BOEError(f"BOE returned HTTP {resp.status_code} for {url}")
+    return resp.content
+
+
+async def fetch_metadatos(
+    client: httpx.AsyncClient, norm: Norm, *, sem: asyncio.Semaphore
+) -> tuple[Norm, NormMeta]:
+    async with sem:
+        raw = await _get_xml(client, metadatos_url(norm.boe_id))
+    return norm, parse_metadatos(raw, norm.abbr)
+
+
+async def fetch_texto(
+    client: httpx.AsyncClient,
+    norm: Norm,
+    *,
+    sem: asyncio.Semaphore,
+    today: Optional[date] = None,
+) -> tuple[Norm, list[Block]]:
+    async with sem:
+        raw = await _get_xml(client, texto_url(norm.boe_id))
+    return norm, parse_texto(raw, today=today)
+
+
+# ──────────────────────────────────────────────
+#  Index orchestration (cold start, reconcile, refresh)
+# ──────────────────────────────────────────────
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+async def _full_build(
+    conn: sqlite3.Connection, client: httpx.AsyncClient, *, today: Optional[date] = None
+) -> dict[str, Any]:
+    """Cold start: metadata for all norms, text for those in force."""
+    use_fts5 = uses_fts5(conn)
+    sem = asyncio.Semaphore(METADATA_CONCURRENCY)
+    metas = list(await asyncio.gather(*(fetch_metadatos(client, n, sem=sem) for n in CORPUS)))
+    in_force = [n for n, m in metas if m.in_force]
+    textos: dict[str, list[Block]] = {}
+    if in_force:
+        fetched = await asyncio.gather(
+            *(fetch_texto(client, n, sem=sem, today=today) for n in in_force)
+        )
+        textos = {norm.boe_id: blocks for norm, blocks in fetched}
+    for norm, meta in metas:
+        replace_norm(conn, meta, textos.get(norm.boe_id, []), use_fts5=use_fts5)
+    set_meta(conn, "last_metadata_check_at", _now_iso())
+    return {
+        "built": len(metas),
+        "indexed": len(in_force),
+        "not_in_force": len(metas) - len(in_force),
+        "updated": 0,
+        "dropped": 0,
+        "checked": len(metas),
+        "errors": [],
+    }
+
+
+async def _reconcile_corpus(
+    conn: sqlite3.Connection, client: httpx.AsyncClient, *, today: Optional[date] = None
+) -> dict[str, Any]:
+    """Align the stored norms with CORPUS: drop removed, build missing."""
+    use_fts5 = uses_fts5(conn)
+    stored = load_norms(conn)
+    removed = [nid for nid in stored if nid not in CORPUS_BY_ID]
+    for norm_id in removed:
+        with conn:
+            _delete_norm_rows(conn, norm_id, use_fts5)
+            conn.execute("DELETE FROM norms WHERE id = ?", (norm_id,))
+    missing = [norm for norm in CORPUS if norm.boe_id not in stored or stored[norm.boe_id]["abbr"] != norm.abbr]
+    summary: dict[str, Any] = {
+        "built": 0, "updated": 0, "dropped": 0, "checked": 0, "errors": [],
+    }
+    if missing:
+        sem = asyncio.Semaphore(METADATA_CONCURRENCY)
+        metas = list(await asyncio.gather(*(fetch_metadatos(client, n, sem=sem) for n in missing)))
+        in_force = [n for n, m in metas if m.in_force]
+        textos: dict[str, list[Block]] = {}
+        if in_force:
+            fetched = await asyncio.gather(
+                *(fetch_texto(client, n, sem=sem, today=today) for n in in_force)
+            )
+            textos = {norm.boe_id: blocks for norm, blocks in fetched}
+        for norm, meta in metas:
+            replace_norm(conn, meta, textos.get(norm.boe_id, []), use_fts5=use_fts5)
+        summary["built"] = len(missing)
+    return summary
+
+
+async def ensure_index(
+    db_path: Path, client: httpx.AsyncClient, *, today: Optional[date] = None
+) -> dict[str, Any]:
+    """Make sure the index exists and matches CORPUS.
+
+    Cold start (no valid DB) builds inline and removes the file if it fails,
+    so no partial database is ever left behind. With a valid DB this only
+    reconciles the corpus list and never touches the network when the corpus
+    is unchanged.
+    """
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    fresh = not db_path.exists()
+    conn = _connect(db_path)
+    try:
+        if fresh or not index_ready(conn):
+            reset_index(conn)
+            init_index(conn)
+            return await _full_build(conn, client, today=today)
+        return await _reconcile_corpus(conn, client, today=today)
+    except Exception:
+        conn.close()
+        if fresh:
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                candidate = Path(str(db_path) + suffix)
+                if candidate.exists():
+                    candidate.unlink()
+        raise
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+async def refresh_index_data(
+    db_path: Path, client: httpx.AsyncClient, *, today: Optional[date] = None
+) -> dict[str, Any]:
+    """Check metadata for every corpus norm and re-index only what changed."""
+    conn = _connect(db_path)
+    try:
+        if not index_ready(conn):
+            raise BOEError("index is not initialised")
+        use_fts5 = uses_fts5(conn)
+        stored = load_norms(conn)
+        sem = asyncio.Semaphore(METADATA_CONCURRENCY)
+        results = await asyncio.gather(
+            *(fetch_metadatos(client, n, sem=sem) for n in CORPUS),
+            return_exceptions=True,
+        )
+        summary: dict[str, Any] = {
+            "checked": len(CORPUS), "updated": 0, "dropped": 0,
+            "unchanged": 0, "errors": [],
+        }
+        for item in results:
+            if isinstance(item, Exception):
+                summary["errors"].append(str(item))
+                continue
+            norm, meta = item
+            row = stored.get(norm.boe_id)
+            changed = (
+                row is None
+                or row["fecha_actualizacion"] != meta.fecha_actualizacion
+                or bool(row["vigente"]) != meta.in_force
+            )
+            if not changed:
+                summary["unchanged"] += 1
+                continue
+            if meta.in_force:
+                _, blocks = await fetch_texto(client, norm, sem=sem, today=today)
+                replace_norm(conn, meta, blocks, use_fts5=use_fts5)
+                summary["updated"] += 1
+            else:
+                was_in_force = bool(row is not None and row["vigente"])
+                replace_norm(conn, meta, [], use_fts5=use_fts5)
+                if was_in_force:
+                    summary["dropped"] += 1
+        set_meta(conn, "last_metadata_check_at", _now_iso())
+        return summary
+    finally:
+        conn.close()
+
+
+def metadata_check_expired(db_path: Path, ttl_hours: int) -> bool:
+    """True when the TTL valve asks for a metadata check on this call."""
+    if ttl_hours <= 0:
+        return False
+    if not db_path.exists():
+        return True
+    conn = _connect(db_path)
+    try:
+        last = get_meta(conn).get("last_metadata_check_at")
+    finally:
+        conn.close()
+    if not last:
+        return True
+    try:
+        then = datetime.strptime(last, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return True
+    return (datetime.now(timezone.utc) - then).total_seconds() >= ttl_hours * 3600

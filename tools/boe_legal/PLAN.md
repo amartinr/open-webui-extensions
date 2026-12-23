@@ -5,7 +5,7 @@ a time. Guiding rule: **every iteration ends with a working, testable,
 committable product** — never a half-wired feature.
 
 **Branch:** `feat/boe_legal_tool`
-**Status:** Iteration 0 (docs + scaffolding) **done**. Iterations 1–4 pending.
+**Status:** Iterations 0–1 **done**. Iterations 2–4 pending.
 
 ---
 
@@ -68,34 +68,34 @@ DESIGN §3.
 
 ### Iteration 1 — Corpus, BOE client, XML parser, SQLite index
 
-Goal: build and refresh the index from the API, with no queries exposed yet.
+Goal: build and refresh the index from the API, with no queries exposed yet. ✅ DONE (v0.1.0)
 
-- [ ] Module header: frontmatter (`title: BOE Legal`, `id: boe_legal`,
+- [x] Module header: frontmatter (`title: BOE Legal`, `id: boe_legal`,
       `version: 0.1.0`, `requirements: httpx`), `Tools` class with `Valves`.
-- [ ] `CORPUS` constant: `(abbr, boe_id)` for the 25 norms.
-- [ ] BOE client (async, `httpx`):
+- [x] `CORPUS` constant: `(abbr, boe_id)` for the 25 norms.
+- [x] BOE client (async, `httpx`):
   - `Accept: application/xml` (only accepted mime type);
   - `fetch_metadatos(id)`, `fetch_texto(id)`, `fetch_bloque(id, block_id)`;
   - `async with httpx.AsyncClient(...)` per operation, closed on exit;
   - timeout from valve, identifying `User-Agent`, no retries.
-- [ ] Metadata parser: `estado_consolidacion` code, `vigencia_agotada`,
+- [x] Metadata parser: `estado_consolidacion` code, `vigencia_agotada`,
       `estatus_derogacion`, `estatus_anulacion`, `fecha_actualizacion`,
       `url_eli`, `url_html`, rango, title → in-force predicate (DESIGN §4.4).
-- [ ] Text parser (`ET.iterparse` over `io.BytesIO(raw)`, `elem.clear()`):
+- [x] Text parser (`ET.iterparse` over `io.BytesIO(raw)`, `elem.clear()`):
   - all `<bloque>` in order → `(block_id, tipo, title, text, hierarchy)`;
   - only the latest `<version>` by `fecha_vigencia`; vacatio legis edge;
   - `(Derogad…)` detection → `derogado=1`;
   - `encabezado` blocks update hierarchy, `precepto` inherits it;
   - no historical versions, no `nota_pie` (keep the on-vigencia note only).
-- [ ] SQLite storage layer: schema from DESIGN §4.2, `schema_version`,
+- [x] SQLite storage layer: schema from DESIGN §4.2, `schema_version`,
       `journal_mode=DELETE`, per-operation `closing(connection)` with the
       documented PRAGMAs, in-place `DELETE`+`INSERT` per norm in one
       transaction, `articles_fts` over `precepto` rows only, FTS5 detection and
       pure-Python BM25 fallback scaffold.
-- [ ] Corpus reconciliation on open (add/remove norms vs `CORPUS`) and cold
+- [x] Corpus reconciliation on open (add/remove norms vs `CORPUS`) and cold
       start inline build; `refresh_index()` with single-flight and
       `refresh_ttl_hours` valve (default `0`).
-- [ ] Offline tests with XML fixtures + `httpx.MockTransport`: in-force
+- [x] Offline tests with XML fixtures + `httpx.MockTransport`: in-force
       predicate, latest-version/vacatio, derogado, hierarchy, heading exclusion,
       reconciliation, no files left behind, FTS5-fallback path.
 
