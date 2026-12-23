@@ -156,6 +156,6 @@ def test_missing_index_becomes_a_deployment_error(tmp_path, monkeypatch):
         lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(forbidden)),
     )
     out = run(t.search("edad"))
-    assert out.startswith("Error: BOE index missing or out of date")
+    assert out.startswith("Error: BOE index not found")
     assert "build_index.py" in out
     assert not db.exists()

@@ -160,7 +160,7 @@ def test_refresh_index_errors_when_the_index_was_not_built(tmp_path, monkeypatch
     monkeypatch.setattr(boe_legal, "_db_path", lambda tool_id=None: db)
     _mock_transport(monkeypatch, handler)
     out = asyncio.run(boe_legal.Tools().refresh_index())
-    assert out.startswith("Error: BOE index missing or out of date")
+    assert out.startswith("Error: BOE index not found")
     assert "build_index.py" in out
     assert calls == []
 
@@ -182,12 +182,13 @@ def test_tool_lookups_error_when_the_index_was_not_built(tmp_path, monkeypatch):
         asyncio.run(tools.get_toc("CC")),
         asyncio.run(tools.search_norms("penal")),
     ):
-        assert out.startswith("Error: BOE index missing or out of date")
+        assert out.startswith("Error: BOE index not found")
         assert "build_index.py" in out
     assert calls == []
 
 
-def test_tool_errors_when_corpus_is_out_of_sync(tmp_path, monkeypatch):
+def test_tool_does_not_recheck_the_corpus_on_every_call(tmp_path, monkeypatch):
+    """The database is presumed consistent: no corpus check on the hot path."""
     fake = FakeBOE()
     build_fixture(tmp_path, monkeypatch, fake)
     db = tmp_path / "boe_index.db"
@@ -197,6 +198,6 @@ def test_tool_errors_when_corpus_is_out_of_sync(tmp_path, monkeypatch):
         conn.commit()
     finally:
         conn.close()
-    out = asyncio.run(boe_legal.Tools().search("edad"))
-    assert out.startswith("Error: BOE index missing or out of date")
-    assert "build_index.py" in out
+    out = asyncio.run(boe_legal.Tools().search("mayoria de edad"))
+    assert not out.startswith("Error:")
+    assert "vigente · act." in out  # remaining norms still answer

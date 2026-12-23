@@ -156,16 +156,17 @@ class Tools:
     # ── index lifecycle ────────────────────────────────────────────────
 
     async def _require_index(self, tool_id: Optional[str] = None) -> Path:
-        """Return the pre-built index path; fail clearly when it is missing.
+        """Return the deployment-built index path.
 
-        The database is built at deployment time with ``build_index.py``. The
-        tool never creates it: if it is absent or out of sync with the corpus
-        the lookup fails with a plain error telling the operator what to run.
+        The database is built once at deployment time with ``build_index.py``;
+        the tool presumes it exists and is consistent. Only a missing file is
+        reported up front; any other database problem surfaces as the plain
+        error text of the lookup.
         """
         db_path = _db_path(tool_id)
-        if not index_is_ready(db_path) or not corpus_in_sync(db_path):
+        if not db_path.exists():
             raise BOEError(
-                f"BOE index missing or out of date at {db_path}; "
+                f"BOE index not found at {db_path}; "
                 "build it at deployment time with build_index.py"
             )
         if metadata_check_expired(db_path, self.valves.refresh_ttl_hours):
@@ -218,9 +219,9 @@ class Tools:
                     and self._last_refresh_at >= requested_at
                 ):
                     return self._last_refresh_line
-                if not index_is_ready(db_path) or not corpus_in_sync(db_path):
+                if not db_path.exists():
                     return (
-                        f"Error: BOE index missing or out of date at {db_path}; "
+                        f"Error: BOE index not found at {db_path}; "
                         "build it at deployment time with build_index.py"
                     )
                 async with _http_client(self.valves.timeout_ms) as client:
@@ -1833,44 +1834,6 @@ def search_norms_rows(conn: sqlite3.Connection, query: str) -> list[sqlite3.Row]
 # ──────────────────────────────────────────────
 
 
-def index_is_ready(db_path: Path) -> bool:
-    """True when the DB exists and has the current schema."""
-    if not db_path.exists():
-        return False
-    try:
-        conn = _connect(db_path)
-    except sqlite3.Error:
-        return False
-    try:
-        return index_ready(conn)
-    except sqlite3.Error:
-        return False
-    finally:
-        conn.close()
-
-
-def corpus_in_sync(db_path: Path) -> bool:
-    """True when the stored norm list matches CORPUS (abbr and id)."""
-    if not db_path.exists():
-        return False
-    try:
-        conn = _connect(db_path)
-    except sqlite3.Error:
-        return False
-    try:
-        stored = load_norms(conn)
-    except sqlite3.Error:
-        return False
-    finally:
-        conn.close()
-    if set(stored) != set(CORPUS_BY_ID):
-        return False
-    return all(stored[n.boe_id]["abbr"] == n.abbr for n in CORPUS)
-
-
-# ──────────────────────────────────────────────
-#  User valves and query-argument helpers
-# ──────────────────────────────────────────────
 
 
 def _user_valve(__user__: Any, name: str) -> Any:

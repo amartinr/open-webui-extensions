@@ -69,8 +69,7 @@ def test_corrupt_database_is_reported_and_replaced_by_the_deployment_build(
     tools = boe_legal.Tools()
     _mock_client(monkeypatch, fake)
     out = run(tools.search("mayoria de edad", normas=["CC"]))
-    assert out.startswith("Error: BOE index missing or out of date")
-    assert "build_index.py" in out
+    assert out.startswith("Error: ")  # sqlite error surfaced as plain text
     # the deployment builder replaces the corrupt file
     monkeypatch.setattr(
         boe_legal, "_http_client",
@@ -94,7 +93,7 @@ def test_missing_index_fails_without_writing_anything(tmp_path, monkeypatch):
         lambda timeout_ms: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     out = run(boe_legal.Tools().search("edad"))
-    assert out.startswith("Error: BOE index missing or out of date")
+    assert out.startswith("Error: BOE index not found")
     assert "build_index.py" in out
     assert calls == []
     assert not db.exists()

@@ -83,9 +83,9 @@ the body has to be trimmed). No retry hint or cursor is ever added.
 ## Deployment (required: build the index once)
 
 The tool **never builds the database**: it presumes `boe_index.db` exists and
-is consistent, and returns a clear error (`Error: BOE index missing or out of
-date …; build it at deployment time with build_index.py`) otherwise. Build it
-once at deployment time:
+is consistent (the only runtime check is that the file is there; a missing one
+returns `Error: BOE index not found …; build it at deployment time with
+build_index.py`). Build it once at deployment time:
 
 ```bash
 # inside the Open WebUI container (or any host with Python 3 + httpx)
@@ -161,8 +161,8 @@ method argument > user valve > admin valve > default.
 
 ## Limitations
 
-- **Requires the pre-built index** (`build_index.py`); if missing or out of
-  date, lookups return a deployment error without touching the network.
+- **Requires the pre-built index** (`build_index.py`); if the file is missing,
+  lookups return a deployment error without touching the network.
 - The tool returns the **text** of the norms; it does not replace legal advice
   or case-law research (jurisprudence and EU law are out of scope).
 - Only the 25 norms above are indexed; the corpus is a code constant, not a

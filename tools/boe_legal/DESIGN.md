@@ -255,7 +255,7 @@ truth. Nothing runs in the background: no threads, no timers, no
 | Trigger | What happens | Cost |
 |---|---|---|
 | Deployment (`build_index.py`, once) | (Re)builds the database: **one bundled request per norm** (`/id/{id}` carries metadatos + texto), in-memory parse, index; copies `boe_synonyms.json` next to it | 25 requests, ~4-5 s for the whole corpus (measured: CC download 0.44 s, parse 0.05 s, index 17 ms) |
-| DB missing / corrupt / out of sync with CORPUS | **Nothing is built at runtime**: the lookup fails with `Error: BOE index missing or out of date at <path>; build it at deployment time with build_index.py` | 0 requests |
+| DB missing | **Nothing is built at runtime**: the lookup fails with `Error: BOE index not found at <path>; build it at deployment time with build_index.py` | 0 requests |
 | Normal `search` / `get_article` / `get_toc` / `search_norms` | Read-only SQLite query | < 1 ms |
 | `refresh_index()` (explicit call) | 25 `/metadatos` (~21 kB total), compare `fecha_actualizacion`; re-index only the norms that changed; drop norms no longer in force | ~2 s sequential / ~0.6 s at concurrency 5; +0.5 s per changed norm |
 | `refresh_ttl_hours` valve (default `0` = off) | On the first call after the TTL, the same check runs inline on that call | same as above, once per TTL |
@@ -264,10 +264,13 @@ truth. Nothing runs in the background: no threads, no timers, no
 - **Single-flight**: concurrent refresh requests in one process collapse into
   one check (an `asyncio.Lock`), so two calls cannot double the 25 requests.
 - **The index is a deployment artifact**: the tool presumes `boe_index.db`
-  exists and matches `CORPUS`; it never creates it. `build_index.py` (see
-  README, "Deployment") builds it once at deployment time, so the agent never
-  pays the ~5 s download and the runtime stays simple: no cold start, no
-  backoff, no partial states, no cross-process locking.
+  exists and is consistent; it never creates it and does not re-verify the
+  schema or the corpus on the hot path (the only check is that the file
+  exists). `build_index.py` (see README, "Deployment") builds it once at
+  deployment time, so the agent never pays the ~5 s download and the runtime
+  stays simple: no cold start, no backoff, no partial states, no cross-process
+  locking. A corrupt database simply surfaces SQLite's error as the plain
+  `Error: …` result; the fix is re-running the builder.
 - `refresh_index()` (and the opt-in TTL) still updates the existing index from
   BOE metadata; that is maintenance of an existing database, not creation.
 - Writes are tiny (`DELETE` + `INSERT` per norm inside one transaction); the
@@ -404,11 +407,12 @@ FTS query 0.0–0.7 ms; 25-norm DB ≈ 10–12 MB.
   in force → `Error: <norm> is no longer in force`.
 - BOE unreachable / HTTP non-200 / malformed XML during refresh → the existing
   DB keeps serving; refresh reports the failure in its summary line.
-- Index missing, corrupt or out of sync with `CORPUS` → `Error: BOE index
-  missing or out of date at <path>; build it at deployment time with
-  build_index.py` (no network). Same message from `refresh_index()`. The
-  deployment build (`build_index.py`) removes the half-built file if it fails,
-  so no partial database is left behind.
+- Index file missing → `Error: BOE index not found at <path>; build it at
+  deployment time with build_index.py` (no network). Same message from
+  `refresh_index()`. Anything else about the database (corrupt file, missing
+  table, stale corpus) is presumed not to happen and surfaces as the plain
+  SQLite `Error: …` text; the deployment build (`build_index.py`) removes the
+  half-built file if it fails, so no partial database is left behind.
 - Offsets/format validation is not applicable here: there are no offsets and
   only one output format.
 - Missing FTS5 → transparent fallback to pure-Python BM25 (tested).
@@ -440,11 +444,13 @@ suite.
   50 `Tools` instances created/discarded in a subprocess — `tracemalloc`/GC
   assertions that nothing grows and instances are collected. No network.
 - Deployment build (`build_index.py`): 25 bundled requests (one per norm);
-  rewrites the database from scratch; a failure removes the file; the tool
-  returns a clear deployment error (with zero network) when the index is
-  missing, corrupt or out of sync with `CORPUS`.
-- Error paths: unknown abbreviation, missing article, missing/corrupt/out-of-sync
-  index → deployment error (no network), refresh failures keep serving.
+  rewrites the database from scratch; a failure removes the file. The tool
+  returns the deployment error (zero network) when the index file is missing,
+  surfaces SQLite errors on a corrupt file, and does not re-check the corpus
+  on the hot path.
+- Error paths: unknown abbreviation, missing article, missing index →
+  deployment error (no network), corrupt index → SQLite error as plain text,
+  refresh failures keep serving.
 
 **Open WebUI integration contract (`test_openwebui_compat.py`, offline):**
 the module source is `exec()`ed into a fresh module without `__file__` (how
