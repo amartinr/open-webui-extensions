@@ -1,0 +1,105 @@
+# BOE Legal — Spanish legislation in force
+
+An Open WebUI tool for the model to **look up and search Spanish basic
+legislation in force** using the consolidated legislation published by the
+Agencia Estatal Boletín Oficial del Estado (AEBOE).
+
+**Status:** in development — the implementation roadmap is in [PLAN.md](./PLAN.md)
+and the full design in [DESIGN.md](./DESIGN.md).
+
+## What it does
+
+- Returns the **article** that answers the question, not the whole law: the
+  model gets the text of the top-k matching articles with their citation.
+- **Current law only**: the index is built from norms that are in force and
+  consolidated (`vigencia_agotada=N`, no derogation, no annulment,
+  `estado_consolidacion=3 Finalizado`). No history, no derogated norms, no
+  `as_of`.
+- **One call, local answers**: a per-article SQLite index (FTS5 + BM25) answers
+  in under a millisecond without touching the network. `queries=[…]` answers
+  several legal questions in a single call and deduplicates hits.
+- **No background machinery**: no threads, no timers, no downloads left on
+  disk, no memory caches. The database is the only file and it self-heals.
+
+## Corpus (25 norms)
+
+| Group | Norms |
+|---|---|
+| Constitutional / rights | Constitución Española; LO 3/2007 (igualdad); LO 1/2004 (violencia de género); Ley 15/2022 (igualdad de trato); LO 3/2018 (LOPDGDD); LO 4/2000 (extranjería) |
+| Civil | Código Civil; Ley 29/1994 (LAU); Ley 49/1960 (LPH); TRLPI; TRLGDCU |
+| Criminal | Código Penal |
+| Commercial / corporate | Código de Comercio; LSC; TRLC |
+| Administrative / tax | LPAC 39/2015; LRJSP 40/2015; LCSP 9/2017; Ley 7/1985 (LRBRL); Ley 58/2003 (LGT) |
+| Labour / social security | Estatuto de los Trabajadores; LGSS; Ley 31/1995 (LPRL); Ley 20/2007 (LETA) |
+| Digital | Ley 34/2002 (LSSI) |
+
+Out of scope by decision: foral/regional civil law, procedural law (LEC,
+LECrim, LOPJ, LJCA, LRJS, mediation), Código Penal Militar, minors' criminal
+liability. The exact BOE identifiers are listed in [DESIGN.md](./DESIGN.md) §3.
+
+## Methods
+
+```
+search(query=None, queries=None, normas=None, limit=5, max_chars=None)
+get_article(norma, articulo, max_chars=None)
+get_toc(norma)
+search_norms(query)
+refresh_index()
+```
+
+- `search` — top-k matching articles with their **full text**. `normas` narrows
+  to abbreviations (`["CC", "CP"]`); `queries` takes a list to answer several
+  questions in one call (hits deduplicated).
+- `get_article` — one article by number (`12`) or block id (`a12`).
+- `get_toc` — table of contents of a norm (títulos, capítulos, artículos),
+  without text.
+- `search_norms` — which of the 25 norms deals with a topic (local catalog
+  search, no network).
+- `refresh_index` — explicit freshness check against the BOE metadata
+  (`fecha_actualizacion`); re-indexes only norms that changed and drops any
+  that are no longer in force.
+
+### Example result
+
+```
+**Código Civil (CC) · art. 231** — vigente · act. 2026-09-07
+Artículo 231.
+...
+
+---
+BOE-A-1889-4763 · https://www.boe.es/buscar/act.php?id=BOE-A-1889-4763
+```
+
+When the result is cut by the length cap, the header reports
+`Size: X of Y (truncated)`; no retry hint or cursor is ever added.
+
+## Requirements
+
+Installed automatically by Open WebUI on first load:
+
+- `httpx` — async HTTP client for the BOE open-data API
+
+Everything else (`sqlite3`, FTS5, `xml.etree`) is Python's standard library. If
+the instance's SQLite lacks FTS5, a pure-Python BM25 fallback is used.
+
+## Data source
+
+- AEBOE open data: consolidated legislation API
+  (`https://www.boe.es/datosabiertos/api/legislacion-consolidada`), XML only
+  (`Accept: application/xml`), with the AEBOE's reuse conditions.
+- The per-article index lives in
+  `<DATA_DIR>/cache/tools/<tool_id>/boe_index.db`; it is rebuilt automatically
+  if missing.
+- The BOE's HTML search page is **not** used (not an API, disallowed by
+  `robots.txt`, returns whole norms without snippets).
+
+## Limitations
+
+- The tool returns the **text** of the norms; it does not replace legal advice
+  or case-law research (jurisprudence and EU law are out of scope).
+- Only the 25 norms above are indexed; the corpus is a code constant, not a
+  catalogue crawl.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).
