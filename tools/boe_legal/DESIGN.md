@@ -275,9 +275,8 @@ BOE-A-1889-4763 · https://www.boe.es/buscar/act.php?id=BOE-A-1889-4763
 ### `boe_get_article(norm, article, max_chars=None)`
 
 Article identifier as shown after `·` in `boe_search` results (e.g. `460`,
-`artículo veintidós`), article number (`22`), block id (`a12`) or provision
-title. Numeric input also resolves word-numbered article titles. Derogated
-articles are returned marked `[derogado]`.
+`artículo veintidós`), block id (`a12`) or provision title. Derogated articles
+are returned marked `[derogado]`.
 
 ### `boe_get_toc(norm)`
 
