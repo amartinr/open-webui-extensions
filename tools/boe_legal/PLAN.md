@@ -135,3 +135,45 @@ of minors (DESIGN §1).
 - Full-corpus `texto:` search fallback via the listing API: it returns norms without article text or snippets and would bypass the local per-article index.
 - Catalogue crawl or bulk listing (`limit=-1`, `from`/`to` discovery); unindexed norms are consulted only by explicit BOE id or resolved title.
 - Cross-norm conflict resolution or legal interpretation.
+
+## 6. TODO — candidate improvements (not scheduled)
+
+Ordered by value/effort. None are required for the current scope.
+
+- [ ] **Cache metadata + flat index for lightweight unindexed articles.**
+  Each `boe_get_article` on an unindexed BOE id currently repeats
+  `/metadatos` + `/texto/indice` + `/texto/bloque/{bloque}`. In follow-up
+  questions about several articles of the same non-indexed norm (e.g. Ley del
+  Notariado), the index is downloaded again per article. A bounded cache (or a
+  separate small LRU entry holding metadata + index entries, respecting the
+  memory policy) would leave only `/texto/bloque/{bloque}` per article.
+  Worth it when multi-article follow-ups on unindexed norms are common;
+  low-medium effort.
+- [ ] **Avoid the duplicate `/metadatos` call on title resolution.**
+  Resolving an unindexed title validates the id with `/metadatos`, and the
+  lightweight article path then fetches `/metadatos` again. Small benefit
+  (~1.3 kB per call) and a simple refactor if the resolution flow is touched.
+- [ ] **Enforce the 4-remote-id cap before resolving extra names.**
+  `boe_search` with more than 4 unresolved non-BOE-id names currently resolves
+  all of them (listing + `/metadatos`) before returning the cap error. Trivial
+  fix to stop earlier; low value (error path only).
+- [ ] **Add gated live tests (`BOE_LIVE=1`).**
+  One listing title resolution and one lightweight block read (CE/CC); two
+  extra requests, update DESIGN §9's live-suite request count. Moderate value
+  against API format drift; today this is covered by manual smoke checks.
+- [ ] **Expand corpus and synonyms (no code).**
+  Add phase-2 norms from DESIGN §3 to `boe_corpus.json` and rebuild; extend
+  `boe_synonyms.json` as needed. Worth it depending on the topics used.
+
+Evaluated and not worth doing:
+
+- Full-corpus `texto:` search in `boe_search`: returns norms without article
+  text or snippets, forces full downloads and breaks local latency (see §5).
+- TOC from `/texto/indice`: the index is flat (no `tipo`/hierarchy) and would
+  lose the current hierarchical TOC with precepto counts.
+- JSON for text/blocks: not supported on `/texto` or `/texto/bloque`, and XML
+  with `iterparse` bounds memory better.
+- `limit=-1`, catalogue crawl or `from`/`to` refresh discovery: heavy (10 000
+  entries / ~13 MB) and worse than the 27 `/metadatos` checks.
+- `/analisis` and `/metadata-eli`: out of scope and add requests without
+  improving article answers.
