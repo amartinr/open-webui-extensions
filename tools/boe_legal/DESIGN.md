@@ -274,12 +274,15 @@ BOE-A-1889-4763 · https://www.boe.es/buscar/act.php?id=BOE-A-1889-4763
 
 ### `boe_get_article(norm, article, max_chars=None)`
 
-Article number (`12`), block id (`a12`) or provision title. Derogated articles
-are returned marked `[derogado]`.
+Article identifier as shown after `·` in `boe_search` results (e.g. `460`,
+`artículo veintidós`), article number (`22`), block id (`a12`) or provision
+title. Numeric input also resolves word-numbered article titles. Derogated
+articles are returned marked `[derogado]`.
 
 ### `boe_get_toc(norm)`
 
-Table of contents: headings with their precepto counts, no article text.
+Table of contents: headings with their precepto counts, no article text and no
+individual article titles.
 
 ### `boe_search_norms(query)`
 
@@ -325,7 +328,8 @@ index size ≈ 1.7 MB per norm, ≈ 18 MB for the 27-norm database.
 - Unknown norm: message listing valid abbreviations and accepted identifier
   forms; a well-formed but unindexed BOE id gets a specific message pointing
   to `boe_search_norms`.
-- Unknown article: message naming the norm and the article.
+- Unknown article: message naming the norm and the article, with sample
+  identifiers from that norm and a pointer to `boe_search`.
 - Norm removed from the index (no longer in force): `Error: <norm> is no longer
   in force`.
 - Missing index file: `Error: BOE index not found at <path>; build it at

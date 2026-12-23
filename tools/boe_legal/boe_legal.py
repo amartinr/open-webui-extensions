@@ -214,6 +214,8 @@ class Tools:
     ) -> str:
         """Search Spanish legislation in force and return the matching articles with their text.
 
+        Each hit header shows the norm and the article identifier after "·"; that identifier is valid for boe_get_article.
+
         :param query: A legal question or keywords, in Spanish.
         :param queries: Several queries to resolve in one call; hits are deduplicated.
         :param norms: Optional norm identifiers to restrict the search: abbreviations (e.g. ["CC", "CP"]), indexed BOE ids or display names.
@@ -275,8 +277,10 @@ class Tools:
     ) -> str:
         """Return the full text of one article of a norm in force.
 
+        The article identifier is the text shown after "·" in boe_search headers; numeric article numbers also resolve word-numbered articles.
+
         :param norm: Norm abbreviation (e.g. "CC"), indexed BOE id (e.g. "BOE-A-YYYY-NNNNN") or display name.
-        :param article: Article number ("12"), block id ("a12") or provision title.
+        :param article: Article identifier as shown after "·" in boe_search (e.g. "460", "artículo veintidós"), article number (e.g. "22") or block id (e.g. "a12").
         :param max_chars: Maximum characters in the result (capped at 32768).
         """
         verbose = self._verbose_enabled()
@@ -297,10 +301,7 @@ class Tools:
                     )
                 block = find_article(conn, row["id"], article)
                 if block is None:
-                    return (
-                        f"Error: article '{article}' not found in {row['name']} "
-                        f"({row['abbr']}). Use boe_get_toc or boe_search."
-                    )
+                    return unknown_article_error(conn, row, article)
                 out = format_article_block(
                     norm_info_from_row(row),
                     block["title"],
@@ -334,6 +335,8 @@ class Tools:
         __id__: Any = None,
     ) -> str:
         """Return the table of contents of a norm in force: headings with their article counts.
+
+        It lists chapter/title headings only and does not show individual article titles; use boe_search to find an article identifier.
 
         :param norm: Norm abbreviation (e.g. "CC"), indexed BOE id (e.g. "BOE-A-YYYY-NNNNN") or display name.
         :param max_chars: Maximum characters in the result (capped at 32768).
@@ -1710,6 +1713,46 @@ def unknown_norm_error(conn: sqlite3.Connection, key: str) -> str:
 
 _ARTICLE_RE = re.compile(r"^(?:art(?:iculo|\.)?\s*)?(\d+)(?:\s*(bis|ter|quater))?$")
 
+_CARDINAL_UNITS = (
+    "cero", "uno", "dos", "tres", "cuatro",
+    "cinco", "seis", "siete", "ocho", "nueve",
+)
+_ORDINAL_UNITS = (
+    "primero", "segundo", "tercero", "cuarto", "quinto",
+    "sexto", "septimo", "octavo", "noveno",
+)
+_TEENS = (
+    "diez", "once", "doce", "trece", "catorce",
+    "quince", "dieciseis", "diecisiete", "dieciocho", "diecinueve",
+)
+_TENS = (
+    "", "", "veinte", "treinta", "cuarenta",
+    "cincuenta", "sesenta", "setenta", "ochenta", "noventa",
+)
+
+
+def _spanish_article_words(number: int) -> list[str]:
+    """Word forms used in article titles for a small Spanish number."""
+    if number < 1 or number > 100:
+        return []
+    forms: list[str] = []
+    if number <= 9:
+        forms.extend((_ORDINAL_UNITS[number - 1], _CARDINAL_UNITS[number]))
+    elif number < 20:
+        forms.append(_TEENS[number - 10])
+    elif number < 30:
+        if number == 20:
+            forms.append("veinte")
+        else:
+            forms.append("veinti" + _CARDINAL_UNITS[number - 20])
+    elif number < 100:
+        tens, unit = divmod(number, 10)
+        forms.append(_TENS[tens] if not unit else f"{_TENS[tens]} y {_CARDINAL_UNITS[unit]}")
+    else:
+        forms.extend(("cien", "ciento"))
+    forms.extend(form[:-1] for form in list(forms) if form.endswith("uno"))
+    return forms
+
 
 def find_article(
     conn: sqlite3.Connection, norm_id: str, article: str
@@ -1732,19 +1775,50 @@ def find_article(
     if match:
         number, suffix = match.group(1), match.group(2)
         suffix_re = rf"(?:\s*{suffix})?" if suffix else ""
-        pattern = re.compile(rf"^art(?:iculo|\.)?\s*{number}{suffix_re}\b")
+        patterns = [re.compile(rf"^art(?:iculo|\.)?\s*{number}{suffix_re}\b")]
+        if suffix is None:
+            for word in _spanish_article_words(int(number)):
+                patterns.append(
+                    re.compile(rf"^art(?:iculo|\.)?\s*{re.escape(word)}\b")
+                )
         for row in rows:
             if row["tipo"] != "precepto":
                 continue
             title = strip_accents((row["title"] or "").lower()).strip()
-            if pattern.match(title):
+            if any(pattern.match(title) for pattern in patterns):
                 return row
         return None
     for row in rows:
         title = strip_accents((row["title"] or "").lower()).strip().rstrip(".")
         if title and title == lowered:
             return row
+    for row in rows:
+        if row["tipo"] != "precepto":
+            continue
+        title = strip_accents((row["title"] or "").lower()).strip().rstrip(".")
+        if title and any(
+            title == f"{prefix}{lowered}"
+            for prefix in ("articulo ", "art ", "art. ")
+        ):
+            return row
     return None
+
+
+def unknown_article_error(
+    conn: sqlite3.Connection, row: sqlite3.Row, article: str
+) -> str:
+    samples = conn.execute(
+        "SELECT title FROM blocks WHERE norm_id = ? AND tipo = 'precepto' "
+        "AND title IS NOT NULL AND title != '' ORDER BY ord LIMIT 3",
+        (row["id"],),
+    ).fetchall()
+    sample_text = ", ".join(f'"{sample["title"]}"' for sample in samples)
+    hint = f" Examples: {sample_text}." if sample_text else ""
+    return (
+        f"Error: article '{article}' not found in {row['name']} ({row['abbr']}). "
+        f"Use the identifier shown after \"·\" in boe_search, an article number "
+        f"or a block id.{hint} boe_get_toc does not list article titles."
+    )
 
 
 def build_toc_lines(

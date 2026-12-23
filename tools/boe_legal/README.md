@@ -54,9 +54,11 @@ boe_refresh_index()
   queries in one call with deduplicated hits. Strict all-terms matching is
   followed by a relaxed OR search (non-stopword terms, Spanish stemmer, synonym
   lexicon, coverage re-ranking) when strict results are insufficient.
-- `boe_get_article` — one article by number (`12`), block id (`a12`) or provision
-  title.
-- `boe_get_toc` — headings with article counts, without text.
+- `boe_get_article` — one article by the identifier shown after `·` in
+  `boe_search` (e.g. `460`, `artículo veintidós`), article number (`22`) or block
+  id (`a12`). Numeric input also resolves word-numbered articles.
+- `boe_get_toc` — chapter/title headings with article counts, without text; it
+  does not list article titles (use `boe_search` to find an article identifier).
 - `boe_search_norms` — local catalogue search (abbreviation, name, title, rango);
   empty query lists all norms.
 - `boe_refresh_index` — metadata check; re-indexes changed norms and drops norms no

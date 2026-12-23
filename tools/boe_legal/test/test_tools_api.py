@@ -85,6 +85,8 @@ def test_get_article_errors(tools):
     assert "boe_search_norms" in bad
     missing = run(t.boe_get_article("CC", "999"))
     assert missing.startswith("Error: article '999' not found")
+    assert "boe_search" in missing and "boe_get_toc" in missing
+    assert 'Examples: "Articulo 1"' in missing
     assert "Valid abbreviations" not in missing
 
 

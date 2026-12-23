@@ -249,3 +249,23 @@ def test_coverage_ranking_prefers_more_concepts(tmp_path):
         assert [h.block_id for h in hits] == ["a1", "a2"]
     finally:
         conn.close()
+
+
+def test_find_article_accepts_numeric_and_word_ordinals(tmp_path):
+    conn = boe_legal._connect(tmp_path / "boe_index.db")
+    try:
+        boe_legal.init_index(conn, use_fts5=False)
+        boe_legal.replace_norm(
+            conn,
+            _meta("BOE-A-1960-10906", "LPH", "Ley de Propiedad Horizontal"),
+            [boe_legal.Block(
+                "aveintidos", "precepto", "Artículo veintidós", "",
+                "Texto del artículo veintidós.", 0, "", "",
+            )],
+            use_fts5=False,
+        )
+        for key in ("22", "Artículo 22", "artículo veintidós", "veintidós", "aveintidos"):
+            row = boe_legal.find_article(conn, "BOE-A-1960-10906", key)
+            assert row is not None and row["block_id"] == "aveintidos", key
+    finally:
+        conn.close()
