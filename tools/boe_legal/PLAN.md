@@ -5,7 +5,7 @@ a time. Guiding rule: **every iteration ends with a working, testable,
 committable product** — never a half-wired feature.
 
 **Branch:** `feat/boe_legal_tool`
-**Status:** Iterations 0–3 **done**. Iteration 4 pending.
+**Status:** All iterations (0–4) **done** — v1.0.0.
 
 ---
 
@@ -149,16 +149,16 @@ Goal: prove the no-background / no-leak / no-garbage contract. ✅ DONE (v0.3.0)
 
 ---
 
-### Iteration 4 — Integration and 1.0.0
+### Iteration 4 — Integration and 1.0.0 ✅ DONE (v1.0.0)
 
-- [ ] Final Open WebUI docstrings (`:param`, single-line descriptions) and
+- [x] Final Open WebUI docstrings (`:param`, single-line descriptions) and
       `UserValves` (`max_chars`, `verbose`).
-- [ ] `README.md` final pass: methods, corpus, output example, valves,
+- [x] `README.md` final pass: methods, corpus, output example, valves,
       data-source/attribution note.
-- [ ] Root `README.md`: add the row to the Tools table with `1.0.0`.
-- [ ] Version `1.0.0`; full offline suite green; manual smoke check in an
+- [x] Root `README.md`: add the row to the Tools table with `1.0.0`.
+- [x] Version `1.0.0`; full offline suite green; manual smoke check in an
       Open WebUI instance if available.
-- [ ] `ISSUES.md` (monorepo convention) with any known limitation, e.g. the
+- [x] `ISSUES.md` (monorepo convention) with any known limitation, e.g. the
       HTML search engine is not used, historical versions are out of scope.
 
 *Commit:* `chore(boe_legal): integrate the tool into the repo docs (v1.0.0)`

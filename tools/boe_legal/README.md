@@ -4,8 +4,8 @@ An Open WebUI tool for the model to **look up and search Spanish basic
 legislation in force** using the consolidated legislation published by the
 Agencia Estatal Boletín Oficial del Estado (AEBOE).
 
-**Status:** in development — the implementation roadmap is in [PLAN.md](./PLAN.md)
-and the full design in [DESIGN.md](./DESIGN.md).
+**Status:** 1.0.0 — see [PLAN.md](./PLAN.md) for the delivered iterations and
+[DESIGN.md](./DESIGN.md) for the design and the verified BOE API facts.
 
 ## What it does
 
@@ -81,6 +81,18 @@ Installed automatically by Open WebUI on first load:
 
 Everything else (`sqlite3`, FTS5, `xml.etree`) is Python's standard library. If
 the instance's SQLite lacks FTS5, a pure-Python BM25 fallback is used.
+
+## Configuration
+
+| Valve | Default | Purpose |
+|---|---|---|
+| `max_chars` | 8000 | Default output cap (hard ceiling 32768; `0` means the ceiling) |
+| `refresh_ttl_hours` | 0 | `0` = check BOE metadata only on `refresh_index()`; >0 = inline check after the TTL |
+| `verbose` | true | Progress status events |
+| `timeout_ms` | 15000 | HTTP timeout for BOE requests |
+
+Per-user valves (chat session): `max_chars`, `verbose`. Precedence:
+method argument > user valve > admin valve > default.
 
 ## Data source
 
