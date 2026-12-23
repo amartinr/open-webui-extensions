@@ -248,9 +248,11 @@ All methods are async. Docstrings follow the Open WebUI contract: reST
   lexicon, then re-ranked by the number of query concepts covered. Strict hits
   come first. Expansion is internal and does not change output size.
 - `boe_synonyms.json`: `{"version": 1, "synonyms": {"alquiler":
-  ["arrendamiento", "arrendar"], …}}`. Read from the database directory; if
-  missing, the module copy is used/copied; malformed files are ignored with a
-  log warning. Changes apply on the next search.
+  ["arrendamiento", "arrendar"], …}}`. Read from the database directory; if it
+  is absent there but present next to `boe_legal.py`, it is copied next to the
+  database so it can be edited there; if absent everywhere the lexicon is
+  empty (stemming and OR relaxation still apply). Malformed files are ignored
+  with a log warning. Changes apply on the next search.
 - Output: one header line per hit, article text, and one source line per norm.
 
 ```
