@@ -7,78 +7,81 @@
 
 ---
 
-## Current state (single file, ~1,634 lines, 4 responsibilities)
+## Current state (single file, ~1,634 lines, 5 responsibilities)
 
 | # | Responsibility | Nature |
 |---|---|---|
-| 1 | **Manifold** | Model discovery (`GET /models`) + HTTP proxy to gateway (SSE streaming, connection pool, header templates) |
-| 2 | **Tool guard** | Detects tool-call loops/runaway, replaces tool results, UI notifications, tool blocklist, per-user `UserValves` resolution, budget-token substitution in the system prompt, rate-limited constraint watchdog |
-| 3 | **DeepSeek Reasoning Chain Fix** | Forces `reasoning_content` on assistant messages; replays real reasoning text; owns the replay patch, its evidence-based watchdog and the reasoning `DEBUG_LOG` diagnostics |
-| 4 | **Image cleanup** | Dedups/normalizes `<attached_files>` image tags per user message (UUID + content-hash), byte-stable across turns to preserve the prefix cache |
+| 1 | **Manifold** | Model discovery (`GET /models`) + cached model list |
+| 2 | **Transport / proxy** | HTTP proxy to gateway: header/auth templates, connection pool, SSE streaming and `_stream()` filtering, `_call()`, error handling, outbound `DEBUG_LOG` |
+| 3 | **Tool guard** | Detects tool-call loops/runaway, replaces the last tool result, UI notifications/status pill, `TOOL_BLOCKLIST`, per-user `UserValves` resolution, rate-limited constraint watchdog, and `{{MAX_TOOL_CALLS_PER_TURN}}` / `{{MAX_CONSECUTIVE_TOOL_CALLS}}` substitution in the system prompt |
+| 4 | **DeepSeek Reasoning Chain Fix** | Forces `reasoning_content` on assistant messages; replays real reasoning text; owns the replay patch, its evidence-based watchdog and the reasoning `DEBUG_LOG` diagnostics |
+| 5 | **Image cleanup** | Dedups/normalizes `<attached_files>` image tags per user message (UUID + content-hash), byte-stable across turns to preserve the prefix cache |
 
-## Key architectural constraint (verified against Open WebUI 0.13.5)
+## Key architectural constraints (verified against Open WebUI 0.13.5)
 
-- **Inlet filters run once per user turn, NOT on tool-call continuations** — `process_chat_payload` runs once; the tool loop reuses the processed `form_data` and rebuilds messages. `inlet` is invoked at `middleware.py:2426`. Only the pipe sees every outbound request, including continuations. This is why all four responsibilities currently live in the pipe.
-- **The filter `request` hook runs on *every* provider call**, including tool-call continuations: `process_filter_functions(..., filter_type="request", ...)` at `middleware.py:3024` (initial request), `3327` (approval/resume), `6326`/`6538` (every continuation), dispatching by hook name (`utils/filter.py:161-169`). This enables moving the pure transformations out of the pipe.
-- **Single-file deployment constraint**: Open WebUI stores each function as one `content` string and executes it as a standalone module (`utils/plugin.py:259-303`, `load_function_module_by_id`: `exec(content, module.__dict__)` from a temp file). Sibling `.py` files in this repo are **not importable** from a deployed function. Any in-code modularization must stay inside the single uploadable file (cohesive classes/sections), unless the code is moved to an external package installed via frontmatter `requirements`.
+- **Inlet filters run once per user turn, NOT on tool-call continuations** — `inlet` is invoked at `middleware.py:2426`; the tool loop reuses the processed `form_data` and rebuilds messages.
+- **The filter `request` hook runs on *every* provider call**, including tool-call continuations: `middleware.py:3024` (initial request), `3327` (approval/resume), `6326`/`6538` (every continuation). It receives `body` and `__request__`, `__user__` (with the filter's own `UserValves`), `__event_emitter__`, `__metadata__`, `__model__`; its returned body is passed to the next filter and to the pipe.
+- **`request` runs before `normalize_messages_for_model()`** (`middleware.py:3040`, `6340`: empty-block stripping and system-message merge). It sees the post-history-reconstruction, pre-normalize body — sufficient for these transformations, but tests must cover the pre-normalize shape.
+- **Single-file deployment**: Open WebUI stores each function as one `content` string and executes it standalone (`utils/plugin.py:259-303`, `load_function_module_by_id`: `exec(content, module.__dict__)`). Sibling `.py` files are **not importable** from a deployed function; extracted filters must be self-contained, and shared helpers must be duplicated per function (or shipped as an external package via frontmatter `requirements`).
+- **Filter scoping**: manifold submodels (`agent_loop_guard.<model>`) have no `info.meta.filterIds`, so filters cannot be attached to them individually from Workspace. Extracted filters must be **global + `model_pattern`** (or check `__model__["pipe"]` / the `agent_loop_guard.` id prefix), with an explicit `priority` valve.
+- **Fail-open**: a `request` filter that raises propagates and fails the request (`utils/filter.py`). Extracted filters must keep the pipe's internal try/except fail-open behavior.
 
-## Target architecture (requires Open WebUI ≥ 0.13.5; request hook verified)
+## Extraction map (responsibility → mechanism → destination)
 
-```
-Pipe (unchanged entry point):
-  └─ Manifold          (discovery + transport proxy)
-  └─ Tool guard        (loop detection, result replacement, blocklist, valve resolution, budget templating)
+| Responsibility | Current pieces | How it is extracted | Destination | Valves / notes |
+|---|---|---|---|---|
+| **Manifold** (model discovery) | `Pipe.pipes()`, `_models_cache` | **Not extracted** — pipe-only capability | `pipes/agent_loop_guard/agent_loop_guard.py` (`Pipe`) | `GATEWAY_BASE_URL`, auth header/value, custom headers; unchanged |
+| **Transport / proxy** | `_build_gateway_headers()`, `httpx.AsyncClient` pool, `_stream()`, `_call()`, gateway error handling, outbound `DEBUG_LOG` | **Not extracted** — it is the provider/transport; SSE filtering stays in `_stream()` | `pipes/agent_loop_guard/agent_loop_guard.py` (`Pipe`) | Keeps `GATEWAY_*` valves + `DEBUG_LOG` for transport diagnostics |
+| **Tool guard + budget templating + limits** | `_analyse()`, `_extract_user_valves()`, `_resolve_limit()`, `_effective_limits()`, `_apply_tool_blocklist()`, `_build_guard_message()`, message templates, `GUARD_MARKER`, `_resolve_budget_tokens_in_system_prompt()`, pipe-side block/notify/status/templating sections | **Extract the whole component** to a filter with `request` hook. It replaces the last tool result, mutates `body["tools"]`/`tool_choice`, emits notifications/status via `__event_emitter__`, resolves per-user limits, substitutes system-prompt tokens. If a hard `force-terminate` (skip the LLM call and return a string) is ever wanted, only that new capability would need the pipe; the current guard is a soft result-replacement block and does **not** skip the call. | `filters/tool_call_guard/tool_call_guard.py` (id `tool_call_guard`) | Admin `Valves`: `MAX_TOOL_CALLS_PER_TURN`, `MAX_CONSECUTIVE_TOOL_CALLS`, `TOOL_BLOCKLIST`, `DEBUG_LOG`, `model_pattern` (default `agent_loop_guard`), `priority`. `UserValves`: both limits, `0 = defer`. Always-on (no `toggle`); fail-open |
+| **DeepSeek Reasoning Chain Fix** | `_install_reasoning_replay_patch()`, `_force_reasoning_content_on_assistant()`, `_force_reasoning_on_gateway_payload()`, `_reasoning_replay_snapshot()`, `_thinking_disabled()`, `_should_warn_replay_ineffective()`, reasoning diagnostics, pipe-side replay/forcing/watchdog blocks | **Extract the whole component** to a filter with `request` hook. The hook installs the idempotent monkey-patch (already active before continuation history is rebuilt), forces `reasoning_content`, runs the evidence-based watchdog and diagnostics. `thinking` stays untouched. Verify forcing survives `normalize_messages_for_model()`. | `filters/deepseek_reasoning/deepseek_reasoning_replay.py` (id `deepseek_reasoning_replay`) | Admin `Valves`: `REPLAY_REASONING_TEXT` (default True), `DEBUG_LOG`, `model_pattern` (default `deepseek`), `priority`. No `UserValves`. Always-on; fail-open |
+| **Image cleanup** | `_parse_file_tags()`, `_count_blocks_with_file_tags()`, `_is_image_attrs()`, `_extract_uuid()`, `_canonical_type()`, `_file_dedup_key()`, `_normalize_tag()`, `_build_block()`, `_dedupe_tags()`, `_collect_image_uuids()`, `_resolve_content_hashes()`, `_cleanup_attached_files()`, `_get_public_base_url()` | **Extract the whole component** to a filter with `request` hook (uses `__request__` for `webui.url` and `Files.get_file_by_id()` for content hashes; fail-open). Optional optimization to evaluate: run in `inlet` once per turn instead of `request` since it only touches user messages and the cleaned form_data is reused across continuations; keep `request` if parity with current behavior is preferred. | `filters/attached_files_cleanup/attached_files_cleanup.py` (id `attached_files_cleanup`) | Admin `Valves`: `ATTACHED_FILES_CLEANUP`, `model_pattern` (default `agent_loop_guard`), `priority`. Always-on; deterministic/cache-safe; fail-open. Alternative: fold into `filters/image_filter` (reuses its base-URL helper, but couples two responsibilities) |
+| **Shared helpers** (`_rate_limited_warning`, message-summary helpers) | Module-level functions in `agent_loop_guard.py` | **Duplicate inside each self-contained filter** that needs them (single-file execution constraint) | Each filter file's own local helpers | No cross-file imports; pipe keeps no guard/reasoning helpers once split |
+| **Tests** | `pipes/agent_loop_guard/tests/` (6 files, 109 tests) | Move/adapt alongside each component; pipe keeps only manifold/transport coverage | `filters/tool_call_guard/tests/` (`test_valve_resolution.py`, `test_budget_templating.py`), `filters/deepseek_reasoning/tests/` (`test_reasoning_forcing.py`, `test_reasoning_replay_ab.py`, `test_replay_watchdog.py`), `filters/attached_files_cleanup/tests/` (`test_attached_files_cleanup.py`) | Update `probes/litellm/owui_misc_stub.py` usage (`OWUI_BACKEND`) |
 
-Filter A — request hook:  DeepSeek Reasoning Chain Fix
-Filter B — request hook:  Image cleanup
-```
-
-| Component | Lives in | Why |
-|---|---|---|
-| Manifold | **Pipe** | It IS the provider/transport |
-| Tool guard | **Pipe** | Needs pipe-only powers: *definitively remove tools from body* and *skip the LLM call / force-terminate* (documented in the pipe's README "Why a Pipe instead of a Filter?"); also owns the pipe's valve resolution and system-prompt budget tokens |
-| Reasoning fix | **Filter** (`request`) | Pure payload transformation; the `request` hook sees the final payload on every call incl. continuations |
-| Image cleanup | **Filter** (`request`) | Pure transformation of user messages; same coverage requirement |
-
-**Ordering** — request filters run BEFORE the pipe (the pipe is the provider), so the effective chain is:
+## Target architecture (Open WebUI 0.13.5; request hook verified)
 
 ```
-image cleanup → reasoning fix (request filters) → tool guard → transport (pipe)
+Pipe (provider, unchanged entry point):
+  └─ Manifold          (model discovery)
+  └─ Transport         (headers/auth, pool, SSE proxy, errors, outbound DEBUG_LOG)
+
+Request filters (run before the pipe on every provider call):
+  Filter — attached_files_cleanup   (user messages)
+  Filter — deepseek_reasoning_replay (assistant reasoning_content + replay patch/watchdog)
+  Filter — tool_call_guard           (tool results, tools/blocklist, notifications, budget tokens)
 ```
 
-The three transformations are pairwise **order-independent**: cleanup touches user messages only, the reasoning fix touches assistant `reasoning_content` only, the guard touches tool-result content only. The move therefore does not change behavior.
+Effective order is `cleanup → reasoning replay → tool guard → pipe`. The three transformations are pairwise independent (user messages / assistant `reasoning_content` / tool results + system-prompt budget tokens), so their relative order does not change behavior; assign explicit `priority` valves only for determinism.
 
 ## Component ownership after the split
 
-- The **ReasoningChainFix component** (filter) must own, together with the forcing logic:
-  - `REPLAY_REASONING_TEXT` valve (currently `Pipe.Valves`, default True)
-  - `_install_reasoning_replay_patch()` (idempotent monkey-patch of `middleware.get_reasoning_format`)
-  - The evidence-based replay-effectiveness watchdog (v2.17.10; rate-limited warning on silent degradation, validated live on DeepSeek)
-  - The `reasoning_content` `DEBUG_LOG` diagnostics
-- The **ImageCleanup component** (filter) needs `__request__` (base_url for the canonical tag format) and `Files` DB access for content-hash resolution — both available in the `request` hook's `extra_params`.
-- **Model scoping**: today the reasoning fix only covers models behind the pipe's manifold. As global `request` filters the components would apply to every model — each needs a `model_pattern` valve (same convention as `filters/deepseek_reasoning/*`, which already use `model_pattern`) so non-DeepSeek providers are never touched.
-- **Pipe-only pieces that stay in the pipe**: `MAX_TOOL_CALLS_PER_TURN` / `MAX_CONSECUTIVE_TOOL_CALLS` (admin + `UserValves` override with 0 = defer), `TOOL_BLOCKLIST`, the rate-limited constraint watchdog, and `{{MAX_TOOL_CALLS_PER_TURN}}` / `{{MAX_CONSECUTIVE_TOOL_CALLS}}` substitution in the system prompt.
+- **Pipe** owns only **Manifold** and **Transport**: model discovery, gateway headers/auth templates, connection pool, `_stream()` SSE filtering, `_call()`, gateway errors, outbound transport `DEBUG_LOG`.
+- **ToolCallGuard filter** owns loop/runaway detection, result replacement, notifications/status, `TOOL_BLOCKLIST`, `UserValves`/effective limits, the rate-limited constraint watchdog, and system-prompt budget-token substitution (same effective-limits source).
+- **ReasoningChainFix filter** owns `REPLAY_REASONING_TEXT`, `_install_reasoning_replay_patch()`, forcing, the evidence-based replay watchdog, and reasoning `DEBUG_LOG` diagnostics.
+- **ImageCleanup filter** owns `<attached_files>` cleanup, content-hash resolution and base-URL normalization; needs `__request__` and `Files` DB access, both available in the `request` hook.
+- **Hard skip/force-terminate**: not used by the current guard. If ever required, it is the one capability that must stay in the pipe.
 
 ## Phased execution
 
 | Phase | When | Work |
 |---|---|---|
 | ~~1. Bug fix~~ | ~~DONE (v2.17.6)~~ | ~~Remove the `thinking:disabled` strip (false premise)~~ |
-| **2. In-code modularization** | Now (any Open WebUI version) | Group the single file into 4 cohesive internal sections/classes (transport, tool guard, reasoning, image cleanup) orchestrated by the `Pipe` class — **within one uploadable `.py` file** (see deployment constraint). Must cover the post-v2.17.6 additions: valve resolution/`UserValves` overrides, budget-token templating, constraint watchdog, evidence-based replay watchdog, runaway boundary. Version-independent; makes Phase 3 a mechanical move. Its main value: groups the patch + forcing + watchdog under one owner |
-| **3. Pipe + filters split** | On 0.13.5 (current target) | Move `ReasoningChainFix` and `ImageCleanup` to Filters with the `request` hook; keep Manifold + Tool guard in the pipe. Needs `model_pattern` valves and a single-release cut-over |
+| **2. Extract components to self-contained filters** | Now (Open WebUI 0.13.5) | In order: (a) `attached_files_cleanup`, (b) `deepseek_reasoning_replay`, (c) `tool_call_guard` (including budget templating/valve resolution). Each filter is one uploadable `.py` file, self-contained, global + `model_pattern`, fail-open, with its tests moved alongside. Do **not** split into sibling `.py` modules (single-content exec constraint); only group helpers inside each filter file. |
+| **3. Cut over and slim the pipe** | Same release as Phase 2 completion | Remove the extracted copies from `agent_loop_guard.py` in the same change that deploys the filters (no double-run in steady state), bump pipe/filter versions, update READMEs (`Why a Pipe instead of a Filter?` table is obsolete for `request`), and verify integration against LiteLLM + DeepSeek. |
 
 ## Risks / notes
 
-- **Version**: target is now **0.13.5**, already in use and audited (`COMPATIBILITY.md`). The `request` hook on continuations is verified (§3; `RISKS.md` ALG-R04), so the Phase 3 dependency is met. Shipped filters still only define `inlet` (except `payload_inspector`, a passthrough `request`) and are unaffected.
-- **0.13.5 behavioral risks to keep in mind** (`RISKS.md`, all closed/accepted): `TOOL_BLOCKLIST` is bypassable via `search_tools`/`call_tool` when tool search is on (ALG-R01/R02 — accepted with tool search off; guard must handle `call_tool` batches if it is ever enabled); Open WebUI's built-in repeated-failure stop can preempt the pipe's guard (ALG-R03); `convert_output_to_messages` now emits `content=None` on tool-call assistant messages (ALG-R08); hard iteration cap 1024 is irrelevant while every model call goes through the pipe (ALG-R06); pipes gated by `ENABLE_FUNCTIONS` (ALG-R07). Replay watchdog false positives (ALG-R05) were mitigated in v2.17.10.
-- **Prefix cache**: cleanup and reasoning forcing are deterministic and byte-stable across turns; any new `request` filter must stay deterministic (ALG-R04 prefix-cache note).
-- **Regression coverage**: split the pipe's unit tests (`pipes/agent_loop_guard/tests/`, 6 files, 109 tests) across the components; add tests that reasoning fix and image cleanup run on tool-call continuations once they live in filters.
-- **`request` hook ordering**: the two filters touch different message roles, so their relative execution order is irrelevant — keep them explicitly order-independent.
-- **Transition / double-run**: while pipe and filters coexist, forcing and cleanup run twice (idempotent, but content-hash DB lookups run twice per request). Cut over in a single release: remove the pipe-side copies in the same change that adds the filters.
-- **The tool guard's "skip LLM call" remains pipe-only**: do not attempt to move it to a filter.
+- **Version**: baseline is **0.13.5**, already in use and audited (`COMPATIBILITY.md`). The `request` hook on continuations is verified (§3; `RISKS.md` ALG-R04). Shipped filters still only define `inlet` (except `payload_inspector`, a passthrough `request`) and are unaffected.
+- **0.13.5 behavioral risks to keep in mind** (`RISKS.md`, all closed/accepted): `TOOL_BLOCKLIST` is bypassable via `search_tools`/`call_tool` when tool search is on (ALG-R01/R02 — accepted with tool search off); Open WebUI's built-in repeated-failure stop can preempt the pipe's guard (ALG-R03); `convert_output_to_messages` now emits `content=None` on tool-call assistant messages (ALG-R08); hard iteration cap 1024 is irrelevant while every model call goes through the pipe (ALG-R06); pipes gated by `ENABLE_FUNCTIONS` (ALG-R07). Replay watchdog false positives (ALG-R05) were mitigated in v2.17.10.
+- **Config migration**: admin valves and per-user `UserValves` are stored per function ID. Moving the guard from the pipe to a filter requires reconfiguring its admin valves and warning users with saved per-user overrides; cleanup/reasoning valves also move to their filters. Plan the cut-over accordingly.
+- **Filter selection**: global filters with `model_pattern` (default `agent_loop_guard` for guard/cleanup; `deepseek` for reasoning) because manifold submodels cannot be individually assigned filters. Non-matching models must be skipped untouched.
+- **Prefix cache**: cleanup and reasoning forcing are deterministic and byte-stable across turns; guard blocklist/budget tokens are deterministic per valve state; any new `request` filter must stay deterministic (ALG-R04 prefix-cache note).
+- **Transition / double-run**: while pipe and filters coexist, forcing, cleanup and guard run twice (idempotent in principle, but hash DB lookups and notifications/status could duplicate). Cut over in a single release; because deployed functions cannot share imports, duplicate helpers per file and remove the pipe copies atomically.
+- **`request` hook ordering**: transformations touch different fields/roles; keep them explicitly order-independent and assign distinct `priority` values only for determinism.
 - **Single-file packaging**: if separate modules are ever required, the only deployment-compatible path is an external package installed via frontmatter `requirements`; do not assume sibling-file imports.
+- **Pre-normalize body**: filters see `form_data` before `normalize_messages_for_model()` (empty-block strip, system-message merge). Verify reasoning forcing, cleanup and guard analysis against that shape; pipe-side `_stream()`/transport remains unchanged.
 
-## What must NOT be touched (either phase)
+## What must NOT be touched
 
 | Piece | Reason |
 |---|---|
@@ -94,6 +97,6 @@ The three transformations are pairwise **order-independent**: cleanup touches us
 ## Verification steps
 
 1. ✅ **DONE (v2.17.6)**: `thinking: {"type": "disabled"}` passes through unchanged — covered by `test_payload_forcing_preserves_thinking_control`; gateway verified working with the param (direct curl, streaming and non-streaming, with tools and tool-call history).
-2. **Phase 2**: `OWUI_BACKEND=/work/open-webui/backend python3 -m pytest pipes/agent_loop_guard/tests/ -q` — all green after the in-file modularization. Current baseline: **109 passed** (the env var points `probes/litellm/owui_misc_stub.py` at the repo's `open-webui/` 0.13.5 clone; without it `test_reasoning_replay_ab.py` fails collection).
-3. **Phase 3**: tool-call continuations still get reasoning forcing + image cleanup (now via `request` filters) — integration against LiteLLM + DeepSeek.
-4. **Phase 3 regression**: thinking disabled in UI → gateway receives `thinking: disabled` → response has NO `reasoning_content`; thinking enabled → forcing + replay still work (assistant history carries the field).
+2. **Per-filter extraction**: tests moved alongside each filter stay green; run `OWUI_BACKEND=/work/open-webui/backend python3 -m pytest filters/ pipes/agent_loop_guard/tests/ -q` — current baseline **109 passed** in the pipe suite (the env var points `probes/litellm/owui_misc_stub.py` at the repo's `open-webui/` 0.13.5 clone; without it `test_reasoning_replay_ab.py` fails collection).
+3. **Phase 3**: tool-call continuations still get reasoning forcing + image cleanup + tool guard (now via `request` filters) — integration against LiteLLM + DeepSeek (streaming and non-streaming, with tools and tool-call history).
+4. **Phase 3 regression**: thinking disabled in UI → gateway receives `thinking: disabled` → response has NO `reasoning_content`; thinking enabled → forcing + replay still work (assistant history carries the field); guard fires on loop/runaway with notifications; blocklist removes configured tools; budget tokens resolve to effective limits; cleanup stays byte-stable.
