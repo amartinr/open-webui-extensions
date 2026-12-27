@@ -10,9 +10,10 @@ LLM agents with tool access can repeat tool calls:
 
 - calling the same tool with the same arguments repeatedly;
 - chaining expensive tools until Open WebUI's hard iteration limit
-  (default **256**) stops them.
+  (default **1024** in Open WebUI 0.13.5; **256** in ≤0.11.x) stops them.
 
-Open WebUI's built-in `CHAT_RESPONSE_MAX_TOOL_CALL_ITERATIONS` (256) is a
+Open WebUI's built-in `CHAT_RESPONSE_MAX_TOOL_CALL_ITERATIONS` (1024 in
+0.13.5, 256 in ≤0.11.x) is a
 brute-force ceiling: it lets the agent exhaust all iterations before
 stopping. The Agent Loop Guard stops earlier, on a more specific signal
 (repeated calls), not on a raw iteration count.
@@ -51,7 +52,7 @@ User message → Open WebUI → Agent Loop Guard pipe()
                                │     └─ Replace last tool result with
                                │        "[Tool call budget exhausted] - loop detected"
                                │
-                               ├─ Runaway? (total ≥ MAX_TOOL_CALLS_PER_TURN)
+                               ├─ Runaway? (total > MAX_TOOL_CALLS_PER_TURN)
                                │     └─ Replace last tool result with
                                │        "[Tool call budget exhausted] - turn limit reached"
                                │
@@ -65,8 +66,8 @@ User message → Open WebUI → Agent Loop Guard pipe()
 
 | State | Condition | Action |
 |:-----:|:---------:|--------|
-| **Loop** | Consecutive identical tool calls (same name **and** same arguments) reach `MAX_CONSECUTIVE_TOOL_CALLS` | Tool result replaced with loop-specific message naming the tool |
-| **Runaway** | Total tool calls in the turn reach `MAX_TOOL_CALLS_PER_TURN` (only if no loop detected) | Tool result replaced with runaway message |
+| **Loop** | Consecutive identical tool calls seen by the pipe (same name **and** same arguments) reach `MAX_CONSECUTIVE_TOOL_CALLS`. On 0.13.5, identical **failed** retries are stopped earlier by Open WebUI (see [Failed-retry cap](#failed-retry-cap-open-webui-0135)) | Tool result replaced with loop-specific message naming the tool |
+| **Runaway** | Total tool calls in the turn **exceed** `MAX_TOOL_CALLS_PER_TURN` (the limit itself is allowed — only if no loop detected) | Result of the first call **beyond** the limit replaced with runaway message |
 
 - There is **no escalation ladder** — the guard fires at the configured
   threshold without intermediate warnings.
@@ -91,9 +92,9 @@ User message → Open WebUI → Agent Loop Guard pipe()
 | `GATEWAY_AUTH_HEADER` | `"Authorization"` | HTTP header name for the API key |
 | `GATEWAY_AUTH_VALUE` | `""` | API key/credential (password field) |
 | `GATEWAY_CUSTOM_HEADERS` | `""` | JSON object of extra headers. Supports `{{USER_NAME}}`, `{{USER_ID}}`, `{{USER_EMAIL}}`, `{{USER_ROLE}}`, `{{CHAT_ID}}`, `{{MESSAGE_ID}}` |
-| `MAX_TOOL_CALLS_PER_TURN` | `15` | Max tool calls before runaway guard fires. `0` = disabled |
-| `MAX_CONSECUTIVE_TOOL_CALLS` | `4` | Consecutive identical calls before loop guard fires (min 3) |
-| `TOOL_BLOCKLIST` | `""` | Comma/newline-separated tool names to remove from the agent's tool list. Example: `"delete_file, terminal_execute"` |
+| `MAX_TOOL_CALLS_PER_TURN` | `15` | Max tool calls allowed per turn before the runaway guard fires on the next call (the call beyond the limit is blocked). Counts provider calls: if Open WebUI tool search is enabled, one `call_tool` batch is one unit. `0` = disabled |
+| `MAX_CONSECUTIVE_TOOL_CALLS` | `4` | Consecutive identical calls seen by the pipe before the loop guard fires (min 3). On Open WebUI 0.13.5, identical **failed** retries are stopped by Open WebUI before the pipe runs; successful repeats are still governed by this valve (see [Failed-retry cap](#failed-retry-cap-open-webui-0135)) |
+| `TOOL_BLOCKLIST` | `""` | Comma/newline-separated tool names to remove from the agent's tool list. Example: `"delete_file, terminal_execute"`. This is a model-surface hint, not a security boundary: with Open WebUI tool search enabled, `call_tool` can still reach a blocked tool through `metadata["tools"]` (see [Tool search](#tool-search-open-webui-0135)) |
 | `ATTACHED_FILES_CLEANUP` | `True` | Collapse and deduplicate `<attached_files>` blocks within each user message (see [Attached-Files Cleanup](#attached-files-cleanup)). `False` = forward payloads unchanged |
 | `DEBUG_LOG` | `False` | Per-request diagnostics: `R0`/`R{n}` flags in the messages summary, last assistant's reasoning_content, and the full outbound request. For debugging reasoning behavior only |
 | `REPLAY_REASONING_TEXT` | `True` | Replay the REAL reasoning text on tool-call continuations by monkey-patching Open WebUI's `get_reasoning_format` for pipe models. Off = placeholder forcing only (safe); on = richer continuation reasoning (~19% more per A/B probe) but depends on Open WebUI internals (fails open). **On by default** |
@@ -102,18 +103,66 @@ User message → Open WebUI → Agent Loop Guard pipe()
 > `MAX_CONSECUTIVE_TOOL_CALLS` when both are enabled. Open WebUI rejects
 > the configuration otherwise.
 
+### Failed-retry cap (Open WebUI 0.13.5)
+
+Open WebUI 0.13.5 stops the 3rd identical call after two consecutive
+**failed** results (`tool_repetition_error()`), *before* the pipe is
+invoked, and then appends a final-answer user prompt
+(`final_answer_payload()`). The pipe's `_analyse()` stops at that trailing
+user message, so the loop guard does not fire and its notification/status
+pill is not shown for this case. The model receives Open WebUI's own
+"the same tool call failed twice" result and finishes with the collected
+results.
+
+`MAX_CONSECUTIVE_TOOL_CALLS` therefore governs the calls the pipe actually
+sees — notably **successful** repeats and the per-turn budget — not failed
+retries. This is accepted behaviour (OWUI owns failed-retry policy); see
+[`RISKS.md`](./RISKS.md) → ALG-R03.
+
+### Tool search (Open WebUI 0.13.5)
+
+`ENABLE_TOOL_SEARCH` remains **disabled** (the Open WebUI default, and the
+deployment decision). If it is ever enabled, two pipe semantics change:
+
+- `TOOL_BLOCKLIST` is only a model-surface hint. `call_tool` resolves the
+  target against `metadata["tools"]`, so a blocked tool can still be
+  invoked (accepted as ALG-R01, conditional on the feature staying off).
+- `MAX_TOOL_CALLS_PER_TURN` counts provider calls. A `call_tool` batch with
+  N sub-calls is one unit, and when the guard fires it replaces the merged
+  batch result (accepted as ALG-R02, same condition).
+
+Re-open both risks before turning tool search on; see
+[`RISKS.md`](./RISKS.md) → ALG-R01/R02.
+
 ### User valves (Pipe.UserValves)
 
-Configured per workspace model. A value of `0` defers to the admin default.
+Configured per **user** (Open WebUI `UserValves`): on every request Open
+WebUI delivers the user's override to the pipe inside `__user__["valves"]`
+(a `Pipe.UserValves` instance). A value of `0` defers to the function's
+admin valve (`self.valves`, which Open WebUI fills with the stored admin
+configuration on every request).
 
 | Valve | Default | Description |
 |-------|---------|-------------|
-| `MAX_TOOL_CALLS_PER_TURN` | `0` | Per-model override. `0` = use admin default. |
-| `MAX_CONSECUTIVE_TOOL_CALLS` | `0` | Per-model override. `0` = use admin default. |
+| `MAX_TOOL_CALLS_PER_TURN` | `0` | Per-user override of the runaway limit. `0` = use the admin value. |
+| `MAX_CONSECUTIVE_TOOL_CALLS` | `0` | Per-user override of the loop threshold. `0` = use the admin value. |
 
-If the effective limits violate the `runaway > loop` constraint, a warning
-is logged at runtime and the pipe continues (runaway may fire before loop
-detection).
+Effective limit = user override when non-zero, otherwise the admin value.
+An admin `MAX_TOOL_CALLS_PER_TURN` of `0` disables the runaway guard; a
+non-zero per-user override re-enables it for that user only.
+
+**Constraint watchdog.** The admin configuration is validated at save time
+(`runaway > loop` when both are enabled — rejected otherwise). Per-user
+overrides are **not** pre-validated: the effective pair (admin + user mixed
+per field) can violate the constraint at runtime — e.g. user
+`MAX_TOOL_CALLS_PER_TURN=3` over an admin `MAX_CONSECUTIVE_TOOL_CALLS=4`
+gives an effective `(3, 4)`. When that happens on a request with tool
+activity, a **rate-limited warning is logged** (once per 5 minutes per
+user, naming the user and the effective numbers) and the pipe continues:
+with `loop >= runaway` the loop threshold is effectively unreachable (the
+runaway cap fires first; a loop can only trip on an all-identical history
+at the boundary), so blocks are reported as `runaway`. Fix the admin or
+per-user configuration.
 
 ### Custom headers with templates
 
@@ -129,6 +178,69 @@ detection).
 Template variables resolve at runtime with the current user's data. Unlike
 Open WebUI's global `ENABLE_FORWARD_USER_INFO_HEADERS` (native OpenAI/Ollama
 routing only), this works inside the pipe for any gateway destination.
+
+## Tool budget in the system prompt
+
+By default the model only discovers the tool-call budget **reactively**: it
+keeps calling tools until the guard fires with
+`[Tool call budget exhausted]`. To let the model self-regulate **before**
+exhausting the budget, the pipe can substitute the effective limits into
+the workspace model's system prompt — no new valves, the admin valves stay
+the single source of truth.
+
+### Usage
+
+1. In **Workspace → Models**, edit the model's **System Prompt** and write
+the budget tokens where you want the numbers to appear:
+
+   ```
+   You operate under a tool-call budget:
+   - At most {{MAX_TOOL_CALLS_PER_TURN}} tool calls per turn.
+   - At most {{MAX_CONSECUTIVE_TOOL_CALLS}} consecutive identical calls.
+   Plan your tool usage so you do not exhaust this budget.
+   ```
+
+2. Save. On every request through the pipe — including every tool-call
+iteration — the tokens are replaced with the **effective** limits before
+the payload reaches the gateway:
+
+   | Token | Replaced with |
+   |-------|---------------|
+   | `{{MAX_TOOL_CALLS_PER_TURN}}` | Effective runaway limit (per-user override when set, else the admin valve) |
+   | `{{MAX_CONSECUTIVE_TOOL_CALLS}}` | Effective loop threshold (per-user override when set, else the admin valve) |
+   | either token, effective limit `0` (runaway disabled) | `unlimited` |
+
+### Semantics and guarantees
+
+- **Same source as the guard**: the substituted numbers come from the same
+  `_effective_limits()` resolution the guard enforces, so the prompt can
+  never tell the model a budget different from the one applied.
+- **Per-user aware**: the admin valve is the base; a user's
+  `Pipe.UserValves` override (`> 0`) is substituted for that user's requests.
+- **Backwards compatible**: no tokens in the system prompt → no-op, payload
+  unchanged.
+- **Cache-safe**: substitution is deterministic per valve state; between
+  requests with unchanged valves the outgoing system prompt is
+  byte-identical, so the provider prefix cache is not invalidated. Only an
+  admin/per-user valve change alters the output — which is exactly when the
+  model should see a new budget.
+- **Fail-open**: any unexpected condition logs a warning and forwards the
+  payload unchanged.
+
+> The tokens are NOT Open WebUI variables. Open WebUI resolves only its own
+> template families (`{{CURRENT_DATE}}`, `{{USER_NAME}}`, `{{USER_GROUPS}}`,
+> `{{chat.variables.*}}`, `{{user.variables.*}}`, `{{prompt}}`) and leaves
+> any other `{{...}}` token as literal text, so the tokens arrive intact at
+> the pipe (verified in `backend/open_webui/utils/payload.py`,
+> `resolve_system_prompt`).
+
+### Debugging
+
+Enable `DEBUG_LOG` and each substituted request logs:
+
+```
+agent-loop-guard: system-prompt budget tokens replaced=2 (max_calls=15, max_consecutive=4)
+```
 
 ## Attached-Files Cleanup
 
@@ -206,7 +318,9 @@ tool-calling history. When Open WebUI executes a tool call, it rebuilds the
 assistant `tool_calls` message from stored output items and omits
 `reasoning_content` (OpenAI-compatible providers — LiteLLM included — replay
 the reasoning without that field), and the request goes straight back to the
-pipe — filter inlets do **not** run on tool-call continuations.
+pipe — filter inlets do **not** run on tool-call continuations. (Open WebUI
+0.13.5 does run filters' `request` hook there; the filters shipped here
+implement only `inlet`, so this pipe is still the last hop.)
 
 This is the **DeepSeek API contract**, not a gateway quirk: LiteLLM itself
 warns about it (`transformation.py`, "DeepSeek thinking mode"):
@@ -239,7 +353,10 @@ reasoning is ~19% richer and continues the previous chain instead of
 re-deriving from scratch. Trade-off: depends on Open WebUI private internals
 (`middleware.get_reasoning_format`); a future Open WebUI release can break or
 supersede it — the pipe then degrades to placeholder forcing (rate-limited
-warning).
+warning). Since v2.17.10 that warning is evidence-based: it fires only when
+no assistant in the tool-call history carried a `reasoning_content` field
+before forcing, the patch was not just installed by this request, and
+`thinking` is not disabled.
 
 Validated with the LiteLLM probes in `probes/litellm/` (see `01_toolcall_ab.js`
 and its verdict in `probes/litellm/README.md`).
@@ -304,11 +421,25 @@ not validated with this pipe):
   `reasoning_content` (blank reasoning chain) — the pipe's forcing step
   exists for exactly that.
 
+### Open WebUI 0.13.5
+
+Source-level audit against Open WebUI **0.13.5** (`926f826`): no hard
+interface break in the main path — pipe dispatch, user valves, model dicts,
+`get_reasoning_format` (the replay patch), `Config`/`Files` APIs, event
+emitter, and SSE framing are unchanged. See
+[`COMPATIBILITY.md`](./COMPATIBILITY.md) for the full audit and the
+behavioral caveats introduced in 0.13.x (built-in tool-repetition stop,
+inlet filters on continuations, tool-search/`call_tool` bypassing
+`TOOL_BLOCKLIST`, and the replay-watchdog false positive). A live staging
+smoke test is still recommended before rollout.
+
 ## File Layout
 
 ```
 pipes/agent_loop_guard/
 ├── README.md              ← This file
+├── COMPATIBILITY.md       # Open WebUI 0.13.5 compatibility audit
+├── RISKS.md               # 0.13.5 risk register (per-risk decisions)
 ├── DESIGN.md              # Full design document (reference)
 ├── EXAMPLE.md             # Before/after walkthrough
 ├── agent_loop_guard.py    # Single-file pipe

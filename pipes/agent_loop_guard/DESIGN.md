@@ -146,8 +146,10 @@ selector.
 
 ```python
 def __init__(self):
+    # self.valves is overwritten by Open WebUI with the stored admin
+    # configuration on every request; per-user overrides arrive in
+    # __user__["valves"] (no _admin_valves twin is kept).
     self.valves = self.Valves()
-    self._admin_valves = self.Valves()
     self._models_cache: list[dict] = []
 
 async def pipes(self):
@@ -205,7 +207,7 @@ new list.
 ### 7.1 `_analyse()` — Single-pass analysis
 
 ```python
-def _analyse(self, body: dict) -> tuple[bool, str | None, str, int, int]:
+def _analyse(self, body: dict, user_valves=None, user_id=None) -> tuple[bool, str | None, str, int, int]:
 ```
 
 Returns `(should_block, tool_to_blame, block_kind, total, max_calls)`.
@@ -213,24 +215,37 @@ Returns `(should_block, tool_to_blame, block_kind, total, max_calls)`.
 **Algorithm:**
 
 1. **Determine limits** — resolve user vs admin valve values using
-   `_resolve_limit()` (user value wins if > 0, otherwise admin default).
-2. **Identify guarded results** — scan messages backwards from the end,
+   `_resolve_limit()`. The user values come from the per-user override in
+   `__user__["valves"]` (extracted by `_extract_user_valves()`; None when
+   absent); the admin values from `self.valves` (the function's stored
+   admin config). User value wins if > 0, otherwise the admin value.
+2. **Constraint watchdog** — per-user overrides are not pre-validated, so
+   the resolved pair can violate `runaway > loop`. On a request with tool
+   traffic (tool history or `body["tools"]`), if the runaway is enabled and
+   `loop >= runaway`, log a rate-limited warning (once per 5 min per user
+   slot) and continue — with `loop >= runaway` the loop guard can never
+   fire: `consecutive <= total`, so the total always reaches the runaway
+   cap before the identical-call count reaches the loop threshold.
+3. **Identify guarded results** — scan messages backwards from the end,
    stopping at the last user message. Collect `tool_call_id` values of any
    tool result whose `content` contains `GUARD_MARKER`. These calls were
    already handled by the guard and should be excluded from the consecutive
    count.
-3. **Collect real tool calls** — scan backwards again, collecting every
+4. **Collect real tool calls** — scan backwards again, collecting every
    assistant `tool_call` whose `id` is NOT in the guarded set. Parse
    `function.arguments` as JSON. Reverse the list so it's in chronological
    order.
-4. **Count consecutive identical calls** — from the end of the history,
+5. **Count consecutive identical calls** — from the end of the history,
    count how many consecutive calls share the same `name` **AND** `args`
    (both must match). If at least 2, record the `bad_tool` name.
-5. **Decide**:
+6. **Decide**:
    - **Loop**: if `consecutive >= MAX_CONSECUTIVE_TOOL_CALLS > 0` and
      `bad_tool` is set → block with `kind="loop"`.
-   - **Runaway**: if `total >= MAX_TOOL_CALLS_PER_TURN > 0` (and no loop
-     was detected) → block with `kind="runaway"`.
+   - **Runaway**: if `total > MAX_TOOL_CALLS_PER_TURN > 0` (and no loop
+     was detected) → block with `kind="runaway"`. The budget itself is
+     allowed — calls 1..max_calls return their real results and the model
+     may finish cleanly; the guard fires on the first call BEYOND the
+     limit, replacing that extra call's result.
    - Otherwise → no block (`should_block=False`).
 
 ### Why both name AND args must match?
@@ -363,8 +378,11 @@ counter so the user knows how many tool calls remain.
 
 ## 13. Valves
 
-> **Admin valves** are configured in the Function admin panel.
-> **User valves** (`UserValves`) can be overridden per workspace model.
+> **Admin valves** are configured in the Function admin panel. On every
+> request Open WebUI overwrites `self.valves` with the stored admin
+> configuration (`open_webui/functions.py`, `get_function_module_by_id`).
+> **User valves** (`UserValves`) are configured per user; Open WebUI
+> delivers them in `__user__["valves"]` on every request.
 > A user valve value of `0` means "use admin default".
 
 ### Admin valves (Pipe.Valves)
@@ -375,7 +393,7 @@ counter so the user knows how many tool calls remain.
 | `GATEWAY_AUTH_HEADER` | `"Authorization"` | HTTP header name for the API key |
 | `GATEWAY_AUTH_VALUE` | `""` | Credential value (password field) |
 | `GATEWAY_CUSTOM_HEADERS` | `""` | JSON object of extra headers with template variable support |
-| `MAX_TOOL_CALLS_PER_TURN` | `15` | Max tool calls before runaway guard fires. `0` = disabled |
+| `MAX_TOOL_CALLS_PER_TURN` | `15` | Max tool calls allowed per turn before the runaway guard fires on the next call (the call beyond the limit is blocked). `0` = disabled |
 | `MAX_CONSECUTIVE_TOOL_CALLS` | `4` | Consecutive identical calls before loop guard fires (min 3) |
 | `TOOL_BLOCKLIST` | `""` | Comma/newline-separated tool names to remove |
 | `ATTACHED_FILES_CLEANUP` | `True` | Collapse and deduplicate `<attached_files>` blocks **within each user message** (per-turn: the core's block and the image_filter's current-turn block for the same upload merge to one tag; re-uploads in later turns keep their own block). Cache-safe: historical messages stay byte-stable between turns. `False` = forward payloads unchanged |
@@ -389,12 +407,23 @@ a clear error message.
 
 | Valve | Default | Description |
 |-------|---------|-------------|
-| `MAX_TOOL_CALLS_PER_TURN` | `0` | Per-model override. `0` = use admin default. |
-| `MAX_CONSECUTIVE_TOOL_CALLS` | `0` | Per-model override. `0` = use admin default. |
+| `MAX_TOOL_CALLS_PER_TURN` | `0` | Per-user override of the runaway limit. `0` = use the admin value. |
+| `MAX_CONSECUTIVE_TOOL_CALLS` | `0` | Per-user override of the loop threshold. `0` = use the admin value. |
 
-If the user's effective limits violate the `runaway > loop` constraint at
-runtime, a warning is logged and the pipe continues (runaway may fire before
-loop detection).
+Effective limit = user override when non-zero, otherwise the admin value.
+An admin `MAX_TOOL_CALLS_PER_TURN` of `0` disables the runaway guard; a
+non-zero per-user override re-enables it for that user only.
+
+**Constraint watchdog.** Per-user overrides are not pre-validated, so the
+effective pair (admin + user mixed per field) can violate the `runaway >
+loop` rule at runtime. On a request with tool activity the pipe logs a
+**rate-limited warning** (once per 5 minutes per user slot, with the user
+id and the effective numbers) and continues: with `loop >= runaway` the
+loop threshold is effectively unreachable (the runaway cap fires first; a
+loop can only trip on an all-identical history at the boundary), so blocks
+are reported as `runaway`. The watchdog is deliberately a warning, not
+an error — the request keeps working while the admin fixes the
+configuration.
 
 ---
 
@@ -625,3 +654,63 @@ file ref(s)` + `reused this-turn upload 7f1d4ae9... (content hash match)`
 `dropping duplicate tag id:7f1d4ae9...` + `kept 1 (1 dropped as
 duplicates)`. Model sees one image; the tool-iteration turn keeps the
 single absolute-URL tag.
+
+---
+
+## 19. System-Prompt Budget Templating
+
+### 19.1 Problem
+
+The model discovers the tool-call budget only **reactively**: it calls tools
+until the guard fires with `[Tool call budget exhausted]`. The guard message
+is intentionally transient (context drift erases it — the model should not
+be permanently limited by one past loop), but the *standing* budget should be
+declarative: the model should know the limits up front and self-regulate
+before exhausting them.
+
+### 19.2 Why tokens survive to the pipe
+
+Open WebUI resolves only its own variable families in a model's system
+prompt (`resolve_system_prompt()` in `backend/open_webui/utils/payload.py`):
+
+- `render_chat_variables` — regex-scoped to `{{chat.variables.X}}`;
+- `render_user_variables` — regex-scoped to `{{user.variables.X}}`;
+- `prompt_variables_template` — replaces only the exact pairs supplied in
+  `metadata["variables"]`;
+- `prompt_template` — exact `.replace()` of `{{CURRENT_DATE}}`,
+  `{{USER_NAME}}`, `{{USER_GROUPS}}`, … plus the `{{prompt}}` family.
+
+None is a catch-all, so any other `{{...}}` token survives byte-identical
+into `body["messages"]` as a `role:"system"` message with string content.
+`apply_system_prompt_to_body` runs again on every tool-call iteration
+(messages are rebuilt per request), so the token reappears every time and
+the pipe substitution must be idempotent and cheap.
+
+### 19.3 Design
+
+- Admin writes `{{MAX_TOOL_CALLS_PER_TURN}}` / `{{MAX_CONSECUTIVE_TOOL_CALLS}}`
+  in the model's system prompt.
+- `Pipe._effective_limits(user_valves)` resolves the effective pair — the
+  SAME single source of truth `_analyse()` uses for the guard thresholds —
+  so prompt numbers and enforcement can never disagree. Per-user overrides
+  (`Pipe.UserValves`, `> 0` wins, `0` defers) apply per request.
+- Module-level `_resolve_budget_tokens_in_system_prompt(messages, max_calls,
+  max_consecutive)` replaces the tokens in `role:"system"` string messages
+  only (multimodal list content skipped defensively). Effective limit `0`
+  (runaway disabled) renders as `"unlimited"` — never tell the model to make
+  zero calls.
+- `pipe()` runs it after `_analyse()` and the reasoning forcing, right
+  before `payload = {**body, ...}`, in a fail-open try/except; `DEBUG_LOG`
+  reports `replaced=N (max_calls=…, max_consecutive=…)`.
+
+### 19.4 Properties
+
+- **Deterministic per valve state** → between requests with unchanged
+  valves the outgoing system prompt is byte-identical; provider prefix
+  cache is not churned. Only an admin/per-user valve change alters the
+  output — exactly when the model should see a new budget.
+- **Backwards compatible**: no token → no-op, payload untouched.
+- **Fail-open**: errors log `budget templating failed (fail-open)` and the
+  payload is forwarded unchanged.
+- **Scope**: system messages only — user/assistant/tool messages are never
+  modified (no exposure of the budget to user content).

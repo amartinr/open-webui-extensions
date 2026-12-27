@@ -34,3 +34,6 @@ htmlcov/
 
 # Pi Coding Agent
 .pi/
+
+# Vendored Open WebUI source clone (compatibility audits; not part of the package)
+/open-webui/

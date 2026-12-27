@@ -22,9 +22,10 @@ Typical usage::
     'Visit [us](http://redlib.private/page)'
 """
 
+from html import unescape
 from html.parser import HTMLParser
 import re
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 
 # ── Whitelist ────────────────────────────────────────────────────────────────
@@ -69,28 +70,6 @@ BLOCK_CONTAINERS = frozenset({
 LIST_TAGS = frozenset({"ul", "ol"})
 
 
-# ── HTML entity map (common subset) ──────────────────────────────────────────
-
-_HTML_ENTITIES = {
-    "amp": "&",
-    "lt": "<",
-    "gt": ">",
-    "quot": '"',
-    "apos": "'",
-    "nbsp": "\u00a0",
-    "bull": "\u2022",
-    "hellip": "\u2026",
-    "mdash": "\u2014",
-    "ndash": "\u2013",
-    "laquo": "\u00ab",
-    "raquo": "\u00bb",
-    "lsquo": "\u2018",
-    "rsquo": "\u2019",
-    "ldquo": "\u201c",
-    "rdquo": "\u201d",
-}
-
-
 # ═════════════════════════════════════════════════════════════════════════════
 #  Parser
 # ═════════════════════════════════════════════════════════════════════════════
@@ -131,7 +110,7 @@ class SkimmdParser(HTMLParser):
         self._a_is_external = False
 
         # Configuration
-        self._base_url = base_url.rstrip("/") if base_url else None
+        self._base_url = base_url
         self._strip_external = strip_external
         self._origin: str | None = None
         if strip_external and base_url:
@@ -148,9 +127,17 @@ class SkimmdParser(HTMLParser):
         return parsed.hostname != self._origin
 
     def _resolve(self, url: str) -> str:
-        if self._base_url and url and url.startswith("/"):
-            return self._base_url + url
-        return url
+        # Fragments stay local, and absolute URLs (scheme:...) are already
+        # resolved. Everything else — root-relative ("/r/x"), path-relative
+        # ("r/x"), protocol-relative ("//host/x"), "?page=2" — is joined
+        # against the page URL so its own path and query never leak into the
+        # result. Concatenating the page URL with the href duplicated the page
+        # path inside every link (e.g. /r/singularity + /r/singularity).
+        if not self._base_url or not url or url.startswith("#"):
+            return url
+        if urlparse(url).scheme:
+            return url
+        return urljoin(self._base_url, url)
 
     def _emit(self, text: str) -> None:
         """Append text to the current block buffer."""
@@ -247,17 +234,16 @@ class SkimmdParser(HTMLParser):
             return
         if self._strip_external and self._a_is_external:
             return
-        self._emit(_HTML_ENTITIES.get(name, f"&{name};"))
+        self._emit(unescape(f"&{name};"))
 
     def handle_charref(self, name: str) -> None:
         if self._skip_depth:
             return
         if self._strip_external and self._a_is_external:
             return
-        try:
-            self._emit(chr(int(name)))
-        except (ValueError, OverflowError):
-            self._emit(f"&#{name};")
+        # ``html.unescape`` understands both decimal (``#39``) and hex
+        # (``#x2022``) references; the old int(name) path left hex untouched.
+        self._emit(unescape(f"&#{name};"))
 
     def handle_comment(self, data: str) -> None:
         pass  # Discard comments.

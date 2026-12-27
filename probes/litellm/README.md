@@ -125,3 +125,19 @@ reasoning_format=None vs 'reasoning_content'. Decision: the pipe got an
 REPLAY_REASONING_TEXT valve (now default on) that reinstalls the
 get_reasoning_format monkey patch for pipe models; fails open to
 placeholder forcing.
+
+### Running the unit probes against a specific Open WebUI tree
+
+`owui_misc_stub.py` loads the real `convert_output_to_messages()` from a
+clone and reads `OWUI_BACKEND` (default `/tmp/open-webui/backend`):
+
+```bash
+# against the vendored 0.13.5 clone in this repo
+OWUI_BACKEND=/work/open-webui/backend \
+  python3 -m pytest pipes/agent_loop_guard/tests/ -q
+```
+
+Since 0.13.5, `utils/misc.py` imports `fastapi.HTTPException` and
+`open_webui.utils.tool_calling` at module level; the stub provides a
+minimal `HTTPException` shim (when FastAPI is absent) and loads the
+pure-stdlib `tool_calling` module from the same clone.

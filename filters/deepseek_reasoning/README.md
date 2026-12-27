@@ -17,11 +17,12 @@ by the administrator.
   absent. Filter 0 disables it globally so only explicit opt-in enables it.
 - Open WebUI re-applies model advanced parameters after filter inlets execute
   (`apply_model_params_to_body_openai` in `routers/openai.py` and, for
-  pipe-based models, `functions.py`). Therefore `reasoning_effort` and
-  `thinking` **must not** be configured in the model's advanced parameters:
-  any value set there would overwrite the values injected by these filters.
-- For this reason, per-model defaults are managed through Filter 1's admin
-  valve `model_effort_map`, not through model configuration.
+  pipe-based models, `functions.py`). That helper only fills keys that are
+  **absent** from the body, so the values injected here win. Still, leave
+  `reasoning_effort` and `thinking` unset in the model's advanced parameters
+  to keep a single source of truth.
+- Per-model defaults are managed through Filter 1's admin valve
+  `model_effort_map`, not through model configuration.
 
 ## Request Flow
 
@@ -132,6 +133,13 @@ Resolution examples:
   to the gateway. Required to satisfy DeepSeek's `reasoning_content` pass-back
   requirement during tool-call turns.
 - **Open WebUI ≥ 0.9.0**: required (`UserValves` + `self.toggle` API).
+- **Open WebUI 0.13.5**: validated. The filter pipeline, priority ordering,
+  inlet arguments, user valves, and post-inlet model-param behavior are
+  unchanged from 0.11.1. Note that 0.13.5 gates filters on `ENABLE_FUNCTIONS`
+  (default `True`; `ENABLE_PLUGINS` is still the master switch) and that the
+  Responses API does not translate top-level `thinking` / `reasoning_effort`
+  — use a Chat Completions connection. See
+  [`COMPATIBILITY.md`](./COMPATIBILITY.md) for the audit and caveats.
 
 ## Effort Mapping (DeepSeek API)
 

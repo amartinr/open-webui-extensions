@@ -7,7 +7,7 @@ git_url: https://github.com/amartinr/open-webui-extensions.git
 description: Pipe function that prevents AI agents from entering infinite tool-calling loops, without wasting tool results or burning LLM tokens. For DeepSeek-class models it also forces reasoning_content on assistant messages of tool-calling histories (required by the DeepSeek API contract, missing field silently degrades multi-turn reasoning). Opt-in per-request diagnostics behind the DEBUG_LOG valve.
 required_open_webui_version: 0.5.0
 requirements: httpx, pydantic
-version: 2.17.6
+version: 2.17.10
 licence: MIT
 """
 
@@ -26,20 +26,26 @@ GUARD_MARKER = "[Tool call budget exhausted]"
 
 
 _REASONING_REPLAY_PATCHED = False
-_LAST_PATCH_WARN = 0.0
+# Per-slot throttle for _rate_limited_warning: {slot key: last emission}.
+_RATE_LIMITED_WARN_LAST: dict[str, float] = {}
+_RATE_LIMITED_WARN_INTERVAL = 300.0
 
 
-def _rate_limited_warning(level: str, msg: str, exc: str = "") -> bool:
-    """Emit a log line at most once per 5 minutes (module-wide).
+def _rate_limited_warning(key: str, level: str, msg: str, *args) -> bool:
+    """Emit a log line at most once per 5 minutes, PER WARNING SLOT.
+
+    `key` names the warning site (and, where useful, its subject — e.g. the
+    user id) so independent warnings never throttle each other: the first
+    emission arms the slot for _RATE_LIMITED_WARN_INTERVAL seconds.
 
     Returns True when the line was actually emitted.
     """
-    global _LAST_PATCH_WARN
     now = time.monotonic()
-    if now - _LAST_PATCH_WARN < 300.0:
+    last = _RATE_LIMITED_WARN_LAST.get(key, 0.0)
+    if now - last < _RATE_LIMITED_WARN_INTERVAL:
         return False
-    _LAST_PATCH_WARN = now
-    (log.warning if level == "warning" else log.info)(msg, exc)
+    _RATE_LIMITED_WARN_LAST[key] = now
+    (log.warning if level == "warning" else log.info)(msg, *args)
     return True
 
 
@@ -107,6 +113,7 @@ def _install_reasoning_replay_patch() -> bool:
         # Rate-limited: with the valve on and the failure persistent, this
         # would otherwise fire on every request.
         _rate_limited_warning(
+            "reasoning_replay_patch_install",
             "warning",
             "agent-loop-guard: could not install reasoning replay patch "
             "(falling back to placeholder forcing): %s",
@@ -256,6 +263,136 @@ def _force_reasoning_on_gateway_payload(body: dict) -> int:
     if not (has_tools or _history_has_tool_calls(messages)):
         return 0
     return _force_reasoning_content_on_assistant(messages)
+
+
+def _reasoning_replay_snapshot(messages: list) -> tuple[int, int, int, int]:
+    """Snapshot assistant reasoning state BEFORE the forcing step mutates it.
+
+    The forced placeholder overwrites missing/empty reasoning_content with a
+    single space, so the watchdog must inspect the rebuilt history first.
+
+    Returns (assistants, tool_call_assistants, with_reasoning_field,
+    real_reasoning). `with_reasoning_field` counts assistant messages that
+    already carry a reasoning_content key, including the explicit empty string
+    Open WebUI 0.13.5 adds to a tool-call turn when the reasoning format is
+    active. Any such key is evidence that the replay patch was applied.
+    """
+    assistants = tool_call_assistants = with_reasoning_field = real_reasoning = 0
+    for msg in messages if isinstance(messages, list) else []:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        assistants += 1
+        if isinstance(msg.get("tool_calls"), list) and msg["tool_calls"]:
+            tool_call_assistants += 1
+        if "reasoning_content" in msg:
+            with_reasoning_field += 1
+            value = msg.get("reasoning_content")
+            if isinstance(value, str) and value:
+                real_reasoning += 1
+    return (
+        assistants,
+        tool_call_assistants,
+        with_reasoning_field,
+        real_reasoning,
+    )
+
+
+def _thinking_disabled(body: dict) -> bool:
+    """True when the request explicitly disables provider-side reasoning."""
+    thinking = body.get("thinking")
+    return isinstance(thinking, dict) and thinking.get("type") == "disabled"
+
+
+def _should_warn_replay_ineffective(
+    *,
+    replay_enabled: bool,
+    patch_active: bool,
+    patch_newly_installed: bool,
+    forced: int,
+    history_has_tool_calls: bool,
+    thinking_disabled: bool,
+    assistants_with_reasoning_field: int,
+) -> bool:
+    """Whether the replay watchdog should emit its degradation warning.
+
+    Warn only when the patch is active, it was not installed by this very
+    request (whose history was rebuilt before installation), the request is
+    not deliberately thinking-disabled, and NO assistant already carried a
+    reasoning_content field before forcing. Any field (including "") is
+    evidence that Open WebUI applied the reasoning format; forcing then only
+    fills the legitimate empty cases.
+    """
+    return bool(
+        replay_enabled
+        and patch_active
+        and not patch_newly_installed
+        and forced > 0
+        and history_has_tool_calls
+        and not thinking_disabled
+        and assistants_with_reasoning_field == 0
+    )
+
+
+# --------------------------------------------------------------------------
+# System-prompt budget templating (effective valves -> system prompt)
+# --------------------------------------------------------------------------
+#
+# Open WebUI resolves only its OWN variables in a model's system prompt
+# ({{CURRENT_DATE}}, {{USER_NAME}}, {{chat.variables.*}}, {{user.variables.*}},
+# {{prompt}}...) — verified in backend/open_webui/utils/payload.py
+# resolve_system_prompt(): render_chat_variables / render_user_variables /
+# prompt_variables_template / prompt_template are all scoped to their own
+# token families, none is a catch-all, so ANY other {{...}} token survives
+# byte-identical and arrives in body["messages"] as a role:"system" message
+# with string content.
+#
+# The pipe substitutes the EFFECTIVE guard limits here, at the last hop, so
+# the model sees the same numbers the guard enforces (both derive from the
+# same valves via Pipe._effective_limits). Deterministic per valve state →
+# the provider prefix cache is not churned between requests (only an admin
+# or per-user valve change alters the output — exactly when the model
+# SHOULD see a new budget). Fail-open: no system message or no token →
+# payload untouched.
+
+_SYSTEM_TOKEN_MAX_CALLS = "{{MAX_TOOL_CALLS_PER_TURN}}"
+_SYSTEM_TOKEN_MAX_CONSECUTIVE = "{{MAX_CONSECUTIVE_TOOL_CALLS}}"
+
+
+def _resolve_budget_tokens_in_system_prompt(
+    messages: list,
+    max_calls: int,
+    max_consecutive: int,
+) -> int:
+    """Replace budget tokens in the system prompt with effective values.
+
+    `max_calls` / `max_consecutive` are the EFFECTIVE limits (user override
+    already applied by the caller via _effective_limits). A limit of 0
+    (disabled) renders as the word "unlimited" so the model is never told to
+    make zero calls. Only role:"system" messages with string content are
+    touched (multimodal list content is skipped defensively); user/assistant/
+    tool messages are never modified.
+
+    Returns the number of (message, token) pairs replaced (diagnostics).
+    """
+    replacements = {
+        _SYSTEM_TOKEN_MAX_CALLS: "unlimited" if max_calls <= 0 else str(max_calls),
+        _SYSTEM_TOKEN_MAX_CONSECUTIVE: (
+            "unlimited" if max_consecutive <= 0 else str(max_consecutive)
+        ),
+    }
+    replaced = 0
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "system":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, str):
+            continue  # defensive: list/multimodal content is never touched
+        for token, value in replacements.items():
+            if token in content:
+                content = content.replace(token, value)
+                replaced += 1
+        msg["content"] = content
+    return replaced
 
 
 # --------------------------------------------------------------------------
@@ -718,7 +855,8 @@ class Pipe:
         )
         MAX_TOOL_CALLS_PER_TURN: int = Field(
             default=15,
-            description="Max tool calls in a turn before the guard fires. Set to 0 to disable.",
+            description="Max tool calls ALLOWED in a turn; the guard fires on "
+            "the first call beyond the limit. Set to 0 to disable.",
         )
         MAX_CONSECUTIVE_TOOL_CALLS: int = Field(
             default=4,
@@ -783,8 +921,14 @@ class Pipe:
         )
 
     def __init__(self):
+        # `self.valves` starts from the class defaults, but on EVERY request
+        # Open WebUI overwrites it with the function's stored ADMIN valve
+        # configuration (open_webui/functions.py — get_function_module_by_id).
+        # Per-user overrides are NOT merged in here: Open WebUI delivers them
+        # separately under `__user__["valves"]` as a Pipe.UserValves instance
+        # (see _extract_user_valves). No `_admin_valves` twin is kept —
+        # `self.valves` IS the admin configuration at request time.
         self.valves = self.Valves()
-        self._admin_valves = self.Valves()
         self._models_cache: list[dict] = []
         # Shared connection pool: reused across requests and tool-call
         # iterations (no fresh DNS+TLS handshake per call). httpx reuses
@@ -920,16 +1064,93 @@ class Pipe:
     # ------------------------------------------------------------------
     # Valve resolution
     # ------------------------------------------------------------------
+    #
+    # Two valve scopes feed the guard limits:
+    #   - ADMIN: self.valves (Pipe.Valves) — the function's stored admin
+    #     configuration, which Open WebUI overwrites on every request. A
+    #     MAX_TOOL_CALLS_PER_TURN of 0 means "runaway guard disabled".
+    #   - USER:  Pipe.UserValves — per-user overrides delivered by Open
+    #     WebUI inside `__user__["valves"]` on every request. A value of
+    #     0 means "no override: use the admin value".
+    # Effective limit = user override when non-zero, else the admin value.
+
+    def _extract_user_valves(self, __user__: Optional[dict]):
+        """Return the request's Pipe.UserValves override, or None.
+
+        Open WebUI passes per-user pipe valves as an instance of this pipe's
+        `UserValves` under `__user__["valves"]` (verified in
+        open_webui/functions.py, v0.11.x and main). Requests that bypass the
+        normal pipe path carry no such key — None means "no user override",
+        so the admin values in self.valves apply as-is.
+
+        Defensive about shape (UserValves instance, plain dict, or any
+        BaseModel with model_dump()) and fail-open: unknown keys are dropped
+        and validation errors degrade to None — a malformed user valve must
+        never break the request.
+        """
+        if not isinstance(__user__, dict):
+            return None
+        raw = __user__.get("valves")
+        if raw is None:
+            return None
+        if isinstance(raw, self.UserValves):
+            return raw
+        if isinstance(raw, dict):
+            payload = {k: v for k, v in raw.items() if v is not None}
+        else:
+            dump = getattr(raw, "model_dump", None)
+            if not callable(dump):
+                return None
+            payload = {k: v for k, v in dump().items() if v is not None}
+        try:
+            return self.UserValves(**payload)
+        except Exception:
+            return None
 
     def _resolve_limit(self, user_val: int, admin_val: int) -> int:
+        """Effective limit: the user's non-zero override, else the admin value.
+
+        `user_val` comes from the per-user Pipe.UserValves (0 = defer);
+        `admin_val` from the function's admin valves in self.valves. An admin
+        MAX_TOOL_CALLS_PER_TURN of 0 (runaway disabled) is preserved when the
+        user defers, and replaced when the user sets a non-zero value.
+        """
         return user_val if user_val > 0 else admin_val
+
+    def _effective_limits(self, user_valves=None) -> tuple[int, int]:
+        """(max_calls, max_consecutive) EFFECTIVE limits — single source of truth.
+
+        Admin values come from self.valves (the function's stored admin
+        config); a non-zero per-user override (Pipe.UserValves, 0 = defer)
+        replaces the admin value. Used by BOTH _analyse() (the thresholds the
+        guard enforces) and the system-prompt budget templating, so the
+        numbers substituted into the prompt can never disagree with the
+        guard.
+        """
+        user_max = (
+            user_valves.MAX_TOOL_CALLS_PER_TURN if user_valves is not None else 0
+        )
+        user_loop = (
+            user_valves.MAX_CONSECUTIVE_TOOL_CALLS
+            if user_valves is not None
+            else 0
+        )
+        return (
+            self._resolve_limit(user_max, self.valves.MAX_TOOL_CALLS_PER_TURN),
+            self._resolve_limit(user_loop, self.valves.MAX_CONSECUTIVE_TOOL_CALLS),
+        )
 
     # ------------------------------------------------------------------
     # Tool-call analysis
     # ------------------------------------------------------------------
 
-    def _analyse(self, body: dict) -> tuple[bool, str | None, str, int, int]:
+    def _analyse(self, body: dict, user_valves=None, user_id: Optional[str] = None) -> tuple[bool, str | None, str, int, int]:
         """Analyse tool calls and decide if the guard should fire.
+
+        `user_valves` is the per-user Pipe.UserValves override (None when the
+        request carries none): non-zero fields replace the admin values,
+        0 defers to the admin valves in self.valves. `user_id` is only used
+        to tag the rate-limited constraint warning.
 
         Returns (should_block, tool_to_blame, block_kind, total, max_calls).
 
@@ -937,14 +1158,7 @@ class Pipe:
         the other return values are meaningless.
         """
         messages = body.get("messages", [])
-        max_calls = self._resolve_limit(
-            self.valves.MAX_TOOL_CALLS_PER_TURN,
-            self._admin_valves.MAX_TOOL_CALLS_PER_TURN,
-        )
-        max_consecutive = self._resolve_limit(
-            self.valves.MAX_CONSECUTIVE_TOOL_CALLS,
-            self._admin_valves.MAX_CONSECUTIVE_TOOL_CALLS,
-        )
+        max_calls, max_consecutive = self._effective_limits(user_valves)
 
         # Extract real tool calls (skip those whose result was replaced by the guard)
         history: list[dict] = []
@@ -976,6 +1190,40 @@ class Pipe:
 
         total = len(history)
 
+        # --- Constraint watchdog (rate-limited) -------------------------------
+        # Effective limits are resolved PER FIELD (user override > 0 else the
+        # admin value), so the pair can violate the admin-side rule
+        # "runaway > loop": UserValves has no validator of its own, and the
+        # admin model_validator only ever sees the admin scope. With
+        # loop >= runaway the loop threshold is effectively unreachable — the
+        # runaway cap fires first (a loop can only trip on an all-identical
+        # history exactly at the cap boundary) — so blocks are reported as
+        # 'runaway'. Warn (once per 5 min per user slot, keyed by user id)
+        # and continue: requests keep working and the guard still caps the
+        # turn. Gated on actual tool traffic so plain chats from a
+        # misconfigured user stay silent.
+        has_tool_traffic = bool(history) or (
+            isinstance(body.get("tools"), list) and len(body["tools"]) > 0
+        )
+        if (
+            has_tool_traffic
+            and max_calls > 0
+            and max_consecutive >= max_calls
+        ):
+            _rate_limited_warning(
+                f"limits_constraint:{user_id or '-'}",
+                "warning",
+                "agent-loop-guard: effective limits violate the "
+                "runaway > loop constraint (user=%s, runaway=%d, loop=%d) — "
+                "with loop >= runaway the loop threshold is effectively "
+                "unreachable (the runaway cap fires first unless every call "
+                "is identical); requests will usually block as 'runaway'. "
+                "Fix the admin or per-user valves.",
+                user_id or "-",
+                max_calls,
+                max_consecutive,
+            )
+
         # Count consecutive identical calls
         consecutive = 0
         bad_tool = None
@@ -993,8 +1241,12 @@ class Pipe:
         if max_consecutive > 0 and consecutive >= max_consecutive and bad_tool:
             return True, bad_tool, "loop", total, max_calls
 
-        # Runaway: total >= max_calls (only if no loop)
-        if max_calls > 0 and total >= max_calls:
+        # Runaway: total > max_calls — the budget itself is ALLOWED: calls
+        # 1..max_calls return their real results and the model may finish
+        # cleanly within budget. The guard fires on the first call BEYOND the
+        # limit, replacing that extra call's result. Only checked if no loop
+        # fired first.
+        if max_calls > 0 and total > max_calls:
             return True, None, "runaway", total, max_calls
 
         return False, None, "", total, max_calls
@@ -1091,8 +1343,20 @@ class Pipe:
         # otherwise the forcing step below can only inject a single-space
         # placeholder. Installed lazily here (first call installs it before any
         # continuation is rebuilt) and idempotent.
-        if getattr(self.valves, "REPLAY_REASONING_TEXT", False):
+        replay_enabled = bool(getattr(self.valves, "REPLAY_REASONING_TEXT", False))
+        patch_was_active = _REASONING_REPLAY_PATCHED
+        if replay_enabled:
             _install_reasoning_replay_patch()
+        # A patch installed by THIS request is too late for the history that
+        # Open WebUI already rebuilt for it: skip one watchdog cycle instead of
+        # reporting a guaranteed transient degradation.
+        patch_newly_installed = (
+            replay_enabled and not patch_was_active and _REASONING_REPLAY_PATCHED
+        )
+        # Must be captured before the forcing below mutates every assistant.
+        replay_snapshot = (
+            _reasoning_replay_snapshot(messages) if replay_enabled else (0, 0, 0, 0)
+        )
 
         # NOTE: we intentionally do NOT rewrite the "model" field in the
         # upstream response. Open WebUI's frontend persists the assistant
@@ -1108,7 +1372,19 @@ class Pipe:
         url = f"{self.valves.GATEWAY_BASE_URL.rstrip('/')}/chat/completions"
 
         # --- Analyse tool calls ---------------------------------------------
-        should_block, bad_tool, kind, total, max_calls = self._analyse(body)
+        # Per-user valve overrides arrive via __user__["valves"] (Open WebUI
+        # injects a Pipe.UserValves instance there on every request; 0 =
+        # defer). Resolve them BEFORE analysing so the guard fires on the
+        # effective limits — self.valves already holds the admin config here.
+        user_valves = self._extract_user_valves(__user__)
+        user_id = (
+            str(__user__.get("id", ""))
+            if isinstance(__user__, dict) and __user__.get("id")
+            else None
+        )
+        should_block, bad_tool, kind, total, max_calls = self._analyse(
+            body, user_valves, user_id=user_id
+        )
 
         log.info(
             "Agent Loop Guard → %s (block=%s, kind=%s, tool=%s, total=%s, max=%s)",
@@ -1209,6 +1485,7 @@ class Pipe:
         # filter inlets, so this pipe is the only hop that sees every outbound
         # request to the gateway. Validated against LiteLLM (its own warning,
         # transformation.py) and Bifrost.
+        forced = 0
         try:
             forced = _force_reasoning_on_gateway_payload(body)
             has_tools = isinstance(body.get("tools"), list) and len(body["tools"]) > 0
@@ -1261,24 +1538,60 @@ class Pipe:
         # --- Replay-effectiveness watchdog (silent-degradation case) ---------
         # With REPLAY_REASONING_TEXT on, Open WebUI should replay the real
         # reasoning text and `forced` should stay 0 on tool-call continuations.
-        # If we still force placeholders on a tool-call history, the patch is
-        # installed but ineffective (Open WebUI internals changed in a way the
-        # patch does not cover) — the degradation is otherwise silent. Rate-
-        # limited so it does not spam on every request.
-        if (
-            getattr(self.valves, "REPLAY_REASONING_TEXT", False)
-            and forced > 0
-            and _history_has_tool_calls(messages)
+        # But `forced` also counts legitimate empty reasoning (thinking
+        # disabled, non-reasoning turns, plain assistants). The snapshot above
+        # distinguishes the cases: if ANY assistant already carried a
+        # reasoning_content field before forcing, the patch was applied. Warn
+        # only when there is no such evidence, the patch was not just installed
+        # by this request, and thinking is not deliberately disabled.
+        if _should_warn_replay_ineffective(
+            replay_enabled=replay_enabled,
+            patch_active=_REASONING_REPLAY_PATCHED,
+            patch_newly_installed=patch_newly_installed,
+            forced=forced,
+            history_has_tool_calls=_history_has_tool_calls(messages),
+            thinking_disabled=_thinking_disabled(body),
+            assistants_with_reasoning_field=replay_snapshot[2],
         ):
             _rate_limited_warning(
+                "replay_effectiveness_watchdog",
                 "warning",
-                "agent-loop-guard: REPLAY_REASONING_TEXT is on but assistant "
-                "messages still carry placeholder reasoning (forced=%d on a "
-                "tool-call history) — the get_reasoning_format patch appears "
-                "ineffective (Open WebUI internals may have changed); enable "
-                "DEBUG_LOG to inspect. Degrading to placeholder forcing: %s",
-                f"forced={forced}",
+                "agent-loop-guard: REPLAY_REASONING_TEXT is on and the patch is "
+                "installed, but no assistant in this tool-call history carried "
+                "a reasoning_content field before forcing (forced=%d, "
+                "tool_call_assistants=%d, real_reasoning=%d) — Open WebUI may "
+                "not be replaying reasoning on this request (internals changed, "
+                "or the history was rebuilt before the patch was installed). "
+                "Enable DEBUG_LOG to inspect. Degrading to placeholder forcing.",
+                forced,
+                replay_snapshot[1],
+                replay_snapshot[3],
             )
+
+        # --- System-prompt budget templating (fail-open) ---------------------
+        # Substitutes {{MAX_TOOL_CALLS_PER_TURN}} / {{MAX_CONSECUTIVE_TOOL_CALLS}}
+        # in the model's system prompt with the EFFECTIVE limits, so the model
+        # knows the budget up front instead of discovering it reactively when
+        # the guard fires. Runs after _analyse (limits resolved from the same
+        # _effective_limits source) and before the payload is built; it re-runs
+        # on every tool-call iteration because Open WebUI rebuilds messages per
+        # iteration (the token reappears — substitution is idempotent).
+        # Fail-open: any error forwards the payload unchanged.
+        try:
+            max_calls_eff, max_consecutive_eff = self._effective_limits(user_valves)
+            replaced = _resolve_budget_tokens_in_system_prompt(
+                messages, max_calls_eff, max_consecutive_eff
+            )
+            if getattr(self.valves, "DEBUG_LOG", False):
+                log.info(
+                    "agent-loop-guard: system-prompt budget tokens replaced=%d "
+                    "(max_calls=%s, max_consecutive=%s)",
+                    replaced,
+                    max_calls_eff,
+                    max_consecutive_eff,
+                )
+        except Exception as exc:
+            log.warning("budget templating failed (fail-open): %s", exc)
 
         payload = {**body, "model": real_model, "messages": messages}
 

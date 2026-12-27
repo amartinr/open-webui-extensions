@@ -8,7 +8,7 @@ Collection of filters, pipes, tools, and adapters for [Open WebUI](https://docs.
 
 | Component | Version | Purpose |
 |---|---|---|
-| [Agent Loop Guard](pipes/agent_loop_guard/) | 2.17.5 | Intercepts tool-calling loops; proxies requests to the gateway; forces `reasoning_content` on tool-call continuations (DeepSeek contract) and optionally replays the real reasoning text. |
+| [Agent Loop Guard](pipes/agent_loop_guard/) | 2.17.10 | Intercepts tool-calling loops; proxies requests to the gateway; forces `reasoning_content` on tool-call continuations (DeepSeek contract) and optionally replays the real reasoning text. |
 
 ### Filters
 
@@ -22,8 +22,10 @@ Collection of filters, pipes, tools, and adapters for [Open WebUI](https://docs.
 
 | Component | Version | Purpose |
 |---|---|---|
-| [Smart Fetch URL](tools/smart_fetch_url/) | 0.10.0 | Fetches URLs with TLS fingerprinting and content extraction. |
-| [YouTube Search](tools/youtube_search/) | 1.2.0 | Searches videos, channels, and playlists via the YouTube API. |
+| [Open WebUI Meta-Tool](tools/owui_meta/) | 0.25.0 | Queries Open WebUI's internal API for the requesting user's own data (chats, files, prompts, tools, models, knowledge); token-authenticated, allowlisted, read-only except user-authorized file deletion. |
+| [BOE Legal](tools/boe_legal/) | 1.7.0 | Answers questions about Spanish basic legislation in force from the BOE consolidated legislation; returns the matching articles (not whole laws) with citations, from a local per-article index; resolves unindexed norms by title and reads single articles without the full bundle. |
+| [Smart Fetch URL](tools/smart_fetch_url/) | 0.12.2 | Fetches URLs with TLS fingerprinting and content extraction. |
+| [YouTube Search](tools/youtube_search/) | 1.4.0 | Searches videos, channels, and playlists via the YouTube API. |
 
 ### Adapters
 
@@ -53,6 +55,12 @@ gateway quirk — LiteLLM emits its own warning ("DeepSeek thinking mode")
 when a tool-call continuation replays an assistant without it. A/B probes
 live in `probes/litellm/` (placeholder vs real reasoning replay, thinking
 `disabled` behavior, and the reasoning-replay verdict).
+
+The [DeepSeek reasoning filters](filters/deepseek_reasoning/) were audited
+separately against Open WebUI **0.13.5** and behave identically to 0.11.1 on
+the filter path. See
+[`filters/deepseek_reasoning/COMPATIBILITY.md`](filters/deepseek_reasoning/COMPATIBILITY.md);
+the reproducible probe is in [`probes/owui_filters/`](probes/owui_filters/).
 
 ## Development
 
