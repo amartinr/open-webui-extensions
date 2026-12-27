@@ -8,7 +8,7 @@ budget tokens into the system prompt.
 
 Extracted from the `agent_loop_guard` pipe (transitional phase: the pipe keeps
 its legacy implementation behind the global flag `ENABLE_PIPE_TOOL_CALL_GUARD`,
-default `True`, until the filter is validated).
+default `False`, until the filter is validated).
 
 ## How it runs
 
@@ -93,10 +93,10 @@ and the request continues (blocks report as `runaway`).
    `is_active = true`).
 2. Copy admin valves (`MAX_TOOL_CALLS_PER_TURN`, `MAX_CONSECUTIVE_TOOL_CALLS`,
    `TOOL_BLOCKLIST`, `DEBUG_LOG`) to the filter.
-3. To validate the filter without double-run, set
-   `ENABLE_PIPE_TOOL_CALL_GUARD = False` in
-   `pipes/agent_loop_guard/agent_loop_guard.py`.
-4. If anything fails, restore the flag to `True` to recover the legacy pipe
+3. The pipe's legacy guard is disabled by default
+   (`ENABLE_PIPE_TOOL_CALL_GUARD = False` in
+   `pipes/agent_loop_guard/agent_loop_guard.py`), so there is no double-run.
+4. If anything fails, set the flag to `True` to recover the legacy pipe
    behavior without redeploying.
 5. Migrate saved per-user `UserValves` overrides from `agent_loop_guard` to
    `tool_call_guard` when cutting over.

@@ -103,9 +103,9 @@ on tool-call continuations).
   (rate-limited warning + original body returned on error), deterministic.
 - Does **not** touch `thinking` (user control, forwarded unchanged).
 - **Transitional phase**: the pipe keeps its legacy implementation behind the
-  global flag `ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY` (default `True`). Set it
-  to `False` in `pipes/agent_loop_guard/agent_loop_guard.py` to validate this
-  filter without double-run; restore it to `True` to fall back.
+  global flag `ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY` (default `False`). The legacy pipe
+  block is off, so there is no double-run; set it to `True` in
+  `pipes/agent_loop_guard/agent_loop_guard.py` to fall back.
 
 ### Valves (admin)
 

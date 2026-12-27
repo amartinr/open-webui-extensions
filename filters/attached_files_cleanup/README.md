@@ -7,7 +7,7 @@ caching.
 
 Extracted from the `agent_loop_guard` pipe (transitional phase: the pipe keeps
 its legacy implementation behind the global flag
-`ENABLE_PIPE_ATTACHED_FILES_CLEANUP`, default `True`, until the filter is
+`ENABLE_PIPE_ATTACHED_FILES_CLEANUP`, default `False`, until the filter is
 validated).
 
 ## How it runs
@@ -54,10 +54,10 @@ validated).
 
 1. Install the filter as a global active filter (`is_global = true`,
    `is_active = true`).
-2. To validate the filter without double-run, set
-   `ENABLE_PIPE_ATTACHED_FILES_CLEANUP = False` in
-   `pipes/agent_loop_guard/agent_loop_guard.py`.
-3. If anything fails, set the flag back to `True` to restore the legacy pipe
+2. The pipe's legacy cleanup is disabled by default
+   (`ENABLE_PIPE_ATTACHED_FILES_CLEANUP = False` in
+   `pipes/agent_loop_guard/agent_loop_guard.py`), so there is no double-run.
+3. If anything fails, set the flag to `True` to restore the legacy pipe
    behavior without redeploying the pipe.
 4. Remove the flag and the legacy pipe code only after validation.
 

@@ -26,11 +26,11 @@ def _body_with_duplicate_attached_files():
     }
 
 
-def test_pipe_cleanup_flag_default_on():
-    assert alg.ENABLE_PIPE_ATTACHED_FILES_CLEANUP is True
+def test_pipe_cleanup_flag_default_off():
+    assert alg.ENABLE_PIPE_ATTACHED_FILES_CLEANUP is False
 
 
-def test_pipe_cleanup_flag_disables_legacy_cleanup(monkeypatch):
+def test_pipe_cleanup_flag_enables_legacy_cleanup(monkeypatch):
     pipe = Pipe()
     pipe.valves.GATEWAY_BASE_URL = "http://gateway.test"
 
@@ -40,22 +40,22 @@ def test_pipe_cleanup_flag_disables_legacy_cleanup(monkeypatch):
     monkeypatch.setattr(pipe, "_call", fake_call)
     body = _body_with_duplicate_attached_files()
 
-    # Default flag on: legacy pipe cleanup still runs.
-    out_on = asyncio.run(pipe.pipe(copy.deepcopy(body)))
-    assert out_on["messages"][0]["content"].count("<file") == 1
-
-    # Flag off: legacy pipe leaves the body untouched for the extracted filter.
-    monkeypatch.setattr(alg, "ENABLE_PIPE_ATTACHED_FILES_CLEANUP", False)
+    # Default flag off: legacy pipe leaves the body untouched for the filter.
     original = copy.deepcopy(body)
     out_off = asyncio.run(pipe.pipe(copy.deepcopy(body)))
     assert out_off["messages"] == original["messages"]
 
+    # Flag on: legacy pipe cleanup still runs as fallback.
+    monkeypatch.setattr(alg, "ENABLE_PIPE_ATTACHED_FILES_CLEANUP", True)
+    out_on = asyncio.run(pipe.pipe(copy.deepcopy(body)))
+    assert out_on["messages"][0]["content"].count("<file") == 1
 
-def test_pipe_reasoning_replay_flag_default_on():
-    assert alg.ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY is True
+
+def test_pipe_reasoning_replay_flag_default_off():
+    assert alg.ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY is False
 
 
-def test_pipe_reasoning_replay_flag_disables_legacy_forcing(monkeypatch):
+def test_pipe_reasoning_replay_flag_enables_legacy_forcing(monkeypatch):
     pipe = Pipe()
     pipe.valves.GATEWAY_BASE_URL = "http://gateway.test"
     pipe.valves.REPLAY_REASONING_TEXT = False
@@ -85,19 +85,19 @@ def test_pipe_reasoning_replay_flag_disables_legacy_forcing(monkeypatch):
         "stream": False,
     }
 
-    out_on = asyncio.run(pipe.pipe(copy.deepcopy(body)))
-    assert out_on["messages"][1]["reasoning_content"] == " "
-
-    monkeypatch.setattr(alg, "ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY", False)
     out_off = asyncio.run(pipe.pipe(copy.deepcopy(body)))
     assert "reasoning_content" not in out_off["messages"][1]
 
+    monkeypatch.setattr(alg, "ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY", True)
+    out_on = asyncio.run(pipe.pipe(copy.deepcopy(body)))
+    assert out_on["messages"][1]["reasoning_content"] == " "
 
-def test_pipe_tool_call_guard_flag_default_on():
-    assert alg.ENABLE_PIPE_TOOL_CALL_GUARD is True
+
+def test_pipe_tool_call_guard_flag_default_off():
+    assert alg.ENABLE_PIPE_TOOL_CALL_GUARD is False
 
 
-def test_pipe_tool_call_guard_flag_disables_legacy_guard(monkeypatch):
+def test_pipe_tool_call_guard_flag_enables_legacy_guard(monkeypatch):
     pipe = Pipe()
     pipe.valves.GATEWAY_BASE_URL = "http://gateway.test"
     pipe.valves.REPLAY_REASONING_TEXT = False
@@ -129,9 +129,9 @@ def test_pipe_tool_call_guard_flag_disables_legacy_guard(monkeypatch):
         "stream": False,
     }
 
-    out_on = asyncio.run(pipe.pipe(copy.deepcopy(body)))
-    assert alg.GUARD_MARKER in out_on["messages"][-1]["content"]
-
-    monkeypatch.setattr(alg, "ENABLE_PIPE_TOOL_CALL_GUARD", False)
     out_off = asyncio.run(pipe.pipe(copy.deepcopy(body)))
     assert out_off["messages"][-1]["content"] == "result 3"
+
+    monkeypatch.setattr(alg, "ENABLE_PIPE_TOOL_CALL_GUARD", True)
+    out_on = asyncio.run(pipe.pipe(copy.deepcopy(body)))
+    assert alg.GUARD_MARKER in out_on["messages"][-1]["content"]

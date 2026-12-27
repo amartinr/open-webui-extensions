@@ -26,12 +26,13 @@ GUARD_MARKER = "[Tool call budget exhausted]"
 
 
 # Transitional feature flags for the gradual extraction into request filters.
-# Keep the legacy pipe implementation intact; flip the corresponding flag to
-# False to avoid double-run while validating the extracted filter. The legacy
-# code is removed only after the filter is validated.
-ENABLE_PIPE_ATTACHED_FILES_CLEANUP = True
-ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY = True
-ENABLE_PIPE_TOOL_CALL_GUARD = True
+# Legacy pipe implementations are kept intact but DISABLED by default so the
+# extracted filters own the behavior (no double-run). Flip a flag to True if
+# the corresponding filter fails and you need to fall back. The legacy code is
+# removed only after the filter is validated.
+ENABLE_PIPE_ATTACHED_FILES_CLEANUP = False
+ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY = False
+ENABLE_PIPE_TOOL_CALL_GUARD = False
 
 
 _REASONING_REPLAY_PATCHED = False
