@@ -25,6 +25,13 @@ log = logging.getLogger(__name__)
 GUARD_MARKER = "[Tool call budget exhausted]"
 
 
+# Transitional feature flags for the gradual extraction into request filters.
+# Keep the legacy pipe implementation intact; flip the corresponding flag to
+# False to avoid double-run while validating the extracted filter. The legacy
+# code is removed only after the filter is validated.
+ENABLE_PIPE_ATTACHED_FILES_CLEANUP = True
+
+
 _REASONING_REPLAY_PATCHED = False
 # Per-slot throttle for _rate_limited_warning: {slot key: last emission}.
 _RATE_LIMITED_WARN_LAST: dict[str, float] = {}
@@ -1460,7 +1467,9 @@ class Pipe:
         self._apply_tool_blocklist(body)
 
         # --- Attached-files cleanup (fail-open, cache-safe) -----------------
-        if getattr(self.valves, "ATTACHED_FILES_CLEANUP", True):
+        if ENABLE_PIPE_ATTACHED_FILES_CLEANUP and getattr(
+            self.valves, "ATTACHED_FILES_CLEANUP", True
+        ):
             try:
                 base_url = (
                     await self._get_public_base_url(__request__)

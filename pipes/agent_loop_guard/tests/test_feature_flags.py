@@ -1,0 +1,51 @@
+"""Transitional feature flags in agent_loop_guard keep legacy behavior
+disableable while the extracted request filters are validated."""
+
+import asyncio
+import copy
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import agent_loop_guard as alg  # noqa: E402
+from agent_loop_guard import Pipe  # noqa: E402
+
+
+def _body_with_duplicate_attached_files():
+    f1 = "11111111-2222-4333-8444-555555555555"
+    text = (
+        f'<attached_files>\n<file type="image" id="{f1}" url="/api/v1/files/{f1}/content"/>\n</attached_files>\n\n'
+        f'<attached_files>\n<file type="image" id="{f1}" url="http://h/api/v1/files/{f1}/content"/>\n</attached_files>\n\n'
+        "Hi"
+    )
+    return {
+        "model": "agent_loop_guard.deepseek/deepseek-v4-flash",
+        "messages": [{"role": "user", "content": text}],
+        "stream": False,
+    }
+
+
+def test_pipe_cleanup_flag_default_on():
+    assert alg.ENABLE_PIPE_ATTACHED_FILES_CLEANUP is True
+
+
+def test_pipe_cleanup_flag_disables_legacy_cleanup(monkeypatch):
+    pipe = Pipe()
+    pipe.valves.GATEWAY_BASE_URL = "http://gateway.test"
+
+    async def fake_call(payload, headers, url):
+        return payload
+
+    monkeypatch.setattr(pipe, "_call", fake_call)
+    body = _body_with_duplicate_attached_files()
+
+    # Default flag on: legacy pipe cleanup still runs.
+    out_on = asyncio.run(pipe.pipe(copy.deepcopy(body)))
+    assert out_on["messages"][0]["content"].count("<file") == 1
+
+    # Flag off: legacy pipe leaves the body untouched for the extracted filter.
+    monkeypatch.setattr(alg, "ENABLE_PIPE_ATTACHED_FILES_CLEANUP", False)
+    original = copy.deepcopy(body)
+    out_off = asyncio.run(pipe.pipe(copy.deepcopy(body)))
+    assert out_off["messages"] == original["messages"]
