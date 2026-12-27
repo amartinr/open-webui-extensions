@@ -91,3 +91,47 @@ def test_pipe_reasoning_replay_flag_disables_legacy_forcing(monkeypatch):
     monkeypatch.setattr(alg, "ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY", False)
     out_off = asyncio.run(pipe.pipe(copy.deepcopy(body)))
     assert "reasoning_content" not in out_off["messages"][1]
+
+
+def test_pipe_tool_call_guard_flag_default_on():
+    assert alg.ENABLE_PIPE_TOOL_CALL_GUARD is True
+
+
+def test_pipe_tool_call_guard_flag_disables_legacy_guard(monkeypatch):
+    pipe = Pipe()
+    pipe.valves.GATEWAY_BASE_URL = "http://gateway.test"
+    pipe.valves.REPLAY_REASONING_TEXT = False
+
+    async def fake_call(payload, headers, url):
+        return payload
+
+    monkeypatch.setattr(pipe, "_call", fake_call)
+    msgs = [{"role": "user", "content": "hi"}]
+    for i in range(4):
+        cid = f"call-{i}"
+        msgs.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": cid,
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": "{}"},
+                    }
+                ],
+            }
+        )
+        msgs.append({"role": "tool", "tool_call_id": cid, "content": f"result {i}"})
+    body = {
+        "model": "agent_loop_guard.deepseek/deepseek-v4-flash",
+        "messages": msgs,
+        "stream": False,
+    }
+
+    out_on = asyncio.run(pipe.pipe(copy.deepcopy(body)))
+    assert alg.GUARD_MARKER in out_on["messages"][-1]["content"]
+
+    monkeypatch.setattr(alg, "ENABLE_PIPE_TOOL_CALL_GUARD", False)
+    out_off = asyncio.run(pipe.pipe(copy.deepcopy(body)))
+    assert out_off["messages"][-1]["content"] == "result 3"

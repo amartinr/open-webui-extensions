@@ -31,6 +31,7 @@ GUARD_MARKER = "[Tool call budget exhausted]"
 # code is removed only after the filter is validated.
 ENABLE_PIPE_ATTACHED_FILES_CLEANUP = True
 ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY = True
+ENABLE_PIPE_TOOL_CALL_GUARD = True
 
 
 _REASONING_REPLAY_PATCHED = False
@@ -1380,93 +1381,94 @@ class Pipe:
         }
         url = f"{self.valves.GATEWAY_BASE_URL.rstrip('/')}/chat/completions"
 
-        # --- Analyse tool calls ---------------------------------------------
-        # Per-user valve overrides arrive via __user__["valves"] (Open WebUI
-        # injects a Pipe.UserValves instance there on every request; 0 =
-        # defer). Resolve them BEFORE analysing so the guard fires on the
-        # effective limits — self.valves already holds the admin config here.
-        user_valves = self._extract_user_valves(__user__)
-        user_id = (
-            str(__user__.get("id", ""))
-            if isinstance(__user__, dict) and __user__.get("id")
-            else None
-        )
-        should_block, bad_tool, kind, total, max_calls = self._analyse(
-            body, user_valves, user_id=user_id
-        )
+        if ENABLE_PIPE_TOOL_CALL_GUARD:
+            # --- Analyse tool calls ---------------------------------------------
+            # Per-user valve overrides arrive via __user__["valves"] (Open WebUI
+            # injects a Pipe.UserValves instance there on every request; 0 =
+            # defer). Resolve them BEFORE analysing so the guard fires on the
+            # effective limits — self.valves already holds the admin config here.
+            user_valves = self._extract_user_valves(__user__)
+            user_id = (
+                str(__user__.get("id", ""))
+                if isinstance(__user__, dict) and __user__.get("id")
+                else None
+            )
+            should_block, bad_tool, kind, total, max_calls = self._analyse(
+                body, user_valves, user_id=user_id
+            )
 
-        log.info(
-            "Agent Loop Guard → %s (block=%s, kind=%s, tool=%s, total=%s, max=%s)",
-            url,
-            should_block,
-            kind,
-            bad_tool,
-            total,
-            max_calls,
-        )
+            log.info(
+                "Agent Loop Guard → %s (block=%s, kind=%s, tool=%s, total=%s, max=%s)",
+                url,
+                should_block,
+                kind,
+                bad_tool,
+                total,
+                max_calls,
+            )
 
-        # --- Block: replace last tool result --------------------------------
-        if should_block:
-            guard_msg = _build_guard_message(kind, bad_tool, total, max_calls)
-            if guard_msg:
-                for i in range(len(messages) - 1, -1, -1):
-                    if messages[i].get("role") == "tool":
-                        messages[i]["content"] = guard_msg
-                        log.info(
-                            "Tool result replaced with guard (kind=%s, tool=%s)",
-                            kind,
-                            bad_tool,
-                        )
-                        break
+            # --- Block: replace last tool result --------------------------------
+            if should_block:
+                guard_msg = _build_guard_message(kind, bad_tool, total, max_calls)
+                if guard_msg:
+                    for i in range(len(messages) - 1, -1, -1):
+                        if messages[i].get("role") == "tool":
+                            messages[i]["content"] = guard_msg
+                            log.info(
+                                "Tool result replaced with guard (kind=%s, tool=%s)",
+                                kind,
+                                bad_tool,
+                            )
+                            break
 
-            if __event_emitter__:
+                if __event_emitter__:
+                    try:
+                        if kind == "loop":
+                            await __event_emitter__(
+                                {
+                                    "type": "notification",
+                                    "data": {
+                                        "type": "error",
+                                        "content": MSG_NOTIFY_LOOP.format(tool=bad_tool),
+                                    },
+                                }
+                            )
+                        elif kind == "runaway":
+                            await __event_emitter__(
+                                {
+                                    "type": "notification",
+                                    "data": {
+                                        "type": "error",
+                                        "content": MSG_NOTIFY_RUNAWAY.format(
+                                            total=total, max_calls=max_calls
+                                        ),
+                                    },
+                                }
+                            )
+                    except Exception:
+                        log.warning("Failed to emit event (non-fatal)", exc_info=True)
+
+            # --- Always show counter pill if there are tool calls ---------------
+            if __event_emitter__ and max_calls > 0 and total > 0:
+                remaining = max(0, max_calls - total)
                 try:
-                    if kind == "loop":
-                        await __event_emitter__(
-                            {
-                                "type": "notification",
-                                "data": {
-                                    "type": "error",
-                                    "content": MSG_NOTIFY_LOOP.format(tool=bad_tool),
-                                },
-                            }
-                        )
-                    elif kind == "runaway":
-                        await __event_emitter__(
-                            {
-                                "type": "notification",
-                                "data": {
-                                    "type": "error",
-                                    "content": MSG_NOTIFY_RUNAWAY.format(
-                                        total=total, max_calls=max_calls
-                                    ),
-                                },
-                            }
-                        )
+                    await __event_emitter__(
+                        {
+                            "type": "status",
+                            "data": {
+                                "description": MSG_COUNTER.format(
+                                    remaining=remaining, max_calls=max_calls
+                                ),
+                                "done": True,
+                                "hidden": False,
+                            },
+                        }
+                    )
                 except Exception:
-                    log.warning("Failed to emit event (non-fatal)", exc_info=True)
+                    pass
 
-        # --- Always show counter pill if there are tool calls ---------------
-        if __event_emitter__ and max_calls > 0 and total > 0:
-            remaining = max(0, max_calls - total)
-            try:
-                await __event_emitter__(
-                    {
-                        "type": "status",
-                        "data": {
-                            "description": MSG_COUNTER.format(
-                                remaining=remaining, max_calls=max_calls
-                            ),
-                            "done": True,
-                            "hidden": False,
-                        },
-                    }
-                )
-            except Exception:
-                pass
-
-        # --- Apply blocklist -----------------------------------------------
-        self._apply_tool_blocklist(body)
+            # --- Apply blocklist -----------------------------------------------
+            self._apply_tool_blocklist(body)
 
         # --- Attached-files cleanup (fail-open, cache-safe) -----------------
         if ENABLE_PIPE_ATTACHED_FILES_CLEANUP and getattr(
@@ -1581,30 +1583,31 @@ class Pipe:
                     replay_snapshot[3],
                 )
 
-        # --- System-prompt budget templating (fail-open) ---------------------
-        # Substitutes {{MAX_TOOL_CALLS_PER_TURN}} / {{MAX_CONSECUTIVE_TOOL_CALLS}}
-        # in the model's system prompt with the EFFECTIVE limits, so the model
-        # knows the budget up front instead of discovering it reactively when
-        # the guard fires. Runs after _analyse (limits resolved from the same
-        # _effective_limits source) and before the payload is built; it re-runs
-        # on every tool-call iteration because Open WebUI rebuilds messages per
-        # iteration (the token reappears — substitution is idempotent).
-        # Fail-open: any error forwards the payload unchanged.
-        try:
-            max_calls_eff, max_consecutive_eff = self._effective_limits(user_valves)
-            replaced = _resolve_budget_tokens_in_system_prompt(
-                messages, max_calls_eff, max_consecutive_eff
-            )
-            if getattr(self.valves, "DEBUG_LOG", False):
-                log.info(
-                    "agent-loop-guard: system-prompt budget tokens replaced=%d "
-                    "(max_calls=%s, max_consecutive=%s)",
-                    replaced,
-                    max_calls_eff,
-                    max_consecutive_eff,
+        if ENABLE_PIPE_TOOL_CALL_GUARD:
+            # --- System-prompt budget templating (fail-open) ---------------------
+            # Substitutes {{MAX_TOOL_CALLS_PER_TURN}} / {{MAX_CONSECUTIVE_TOOL_CALLS}}
+            # in the model's system prompt with the EFFECTIVE limits, so the model
+            # knows the budget up front instead of discovering it reactively when
+            # the guard fires. Runs after _analyse (limits resolved from the same
+            # _effective_limits source) and before the payload is built; it re-runs
+            # on every tool-call iteration because Open WebUI rebuilds messages per
+            # iteration (the token reappears — substitution is idempotent).
+            # Fail-open: any error forwards the payload unchanged.
+            try:
+                max_calls_eff, max_consecutive_eff = self._effective_limits(user_valves)
+                replaced = _resolve_budget_tokens_in_system_prompt(
+                    messages, max_calls_eff, max_consecutive_eff
                 )
-        except Exception as exc:
-            log.warning("budget templating failed (fail-open): %s", exc)
+                if getattr(self.valves, "DEBUG_LOG", False):
+                    log.info(
+                        "agent-loop-guard: system-prompt budget tokens replaced=%d "
+                        "(max_calls=%s, max_consecutive=%s)",
+                        replaced,
+                        max_calls_eff,
+                        max_consecutive_eff,
+                    )
+            except Exception as exc:
+                log.warning("budget templating failed (fail-open): %s", exc)
 
         payload = {**body, "model": real_model, "messages": messages}
 
