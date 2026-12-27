@@ -5,10 +5,8 @@ deduplicates `<attached_files>` blocks **within each user message** (one
 message = one turn), keeping historical messages byte-stable for prefix
 caching.
 
-Extracted from the `agent_loop_guard` pipe (transitional phase: the pipe keeps
-its legacy implementation behind the global flag
-`ENABLE_PIPE_ATTACHED_FILES_CLEANUP`, default `False`, until the filter is
-validated).
+Extracted from the `agent_loop_guard` pipe (v3.0.0); the pipe no longer
+contains the cleanup implementation.
 
 ## How it runs
 
@@ -50,16 +48,13 @@ validated).
 - Multiple blocks in one message collapse into one; historical blocks stay
   byte-stable between turns (deterministic, idempotent, cache-safe).
 
-## Testing alongside the pipe
+## Installation / migration
 
 1. Install the filter as a global active filter (`is_global = true`,
    `is_active = true`).
-2. The pipe's legacy cleanup is disabled by default
-   (`ENABLE_PIPE_ATTACHED_FILES_CLEANUP = False` in
-   `pipes/agent_loop_guard/agent_loop_guard.py`), so there is no double-run.
-3. If anything fails, set the flag to `True` to restore the legacy pipe
-   behavior without redeploying the pipe.
-4. Remove the flag and the legacy pipe code only after validation.
+2. Copy the old pipe valve `ATTACHED_FILES_CLEANUP` (and the intended
+   `priority`/`model_pattern`) to the filter's admin valves.
+3. The pipe no longer performs cleanup, so there is no double-run.
 
 ## Tests
 

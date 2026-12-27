@@ -102,10 +102,9 @@ on tool-call continuations).
 - **Global always-on** (`is_global = true`, `is_active = true`), **fail-open**
   (rate-limited warning + original body returned on error), deterministic.
 - Does **not** touch `thinking` (user control, forwarded unchanged).
-- **Transitional phase**: the pipe keeps its legacy implementation behind the
-  global flag `ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY` (default `False`). The legacy pipe
-  block is off, so there is no double-run; set it to `True` in
-  `pipes/agent_loop_guard/agent_loop_guard.py` to fall back.
+- **Extraction complete**: the `agent_loop_guard` pipe (v3.0.0) no longer
+  contains the reasoning replay/forcing implementation, so there is no
+  double-run.
 
 ### Valves (admin)
 

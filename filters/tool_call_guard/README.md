@@ -6,9 +6,8 @@ tool result with a guard message, emits notifications/status, applies
 `TOOL_BLOCKLIST`, resolves per-user limit overrides, and substitutes effective
 budget tokens into the system prompt.
 
-Extracted from the `agent_loop_guard` pipe (transitional phase: the pipe keeps
-its legacy implementation behind the global flag `ENABLE_PIPE_TOOL_CALL_GUARD`,
-default `False`, until the filter is validated).
+Extracted from the `agent_loop_guard` pipe (v3.0.0); the pipe no longer
+contains the guard implementation.
 
 ## How it runs
 
@@ -87,20 +86,16 @@ and the request continues (blocks report as `runaway`).
   admin-only valve defaulting to `False`, with a minimal marker-stripping
   escape hatch in the pipe.
 
-## Testing alongside the pipe
+## Installation / migration
 
 1. Install the filter as a global active filter (`is_global = true`,
    `is_active = true`).
 2. Copy admin valves (`MAX_TOOL_CALLS_PER_TURN`, `MAX_CONSECUTIVE_TOOL_CALLS`,
-   `TOOL_BLOCKLIST`, `DEBUG_LOG`) to the filter.
-3. The pipe's legacy guard is disabled by default
-   (`ENABLE_PIPE_TOOL_CALL_GUARD = False` in
-   `pipes/agent_loop_guard/agent_loop_guard.py`), so there is no double-run.
-4. If anything fails, set the flag to `True` to recover the legacy pipe
-   behavior without redeploying.
-5. Migrate saved per-user `UserValves` overrides from `agent_loop_guard` to
-   `tool_call_guard` when cutting over.
-6. Remove the flag and legacy pipe code only after validation.
+   `TOOL_BLOCKLIST`, `DEBUG_LOG`) to the filter's admin valves.
+3. Migrate saved per-user `UserValves` overrides from the old pipe id
+   (`agent_loop_guard`) to `tool_call_guard`.
+4. The pipe no longer performs guard/blocklist/templating work, so there is
+   no double-run.
 
 ## Tests
 
