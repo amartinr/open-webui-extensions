@@ -22,7 +22,7 @@
 
 Reduce the pipe to **Manifold + Transport** by extracting the other responsibilities into self-contained `request` filters:
 
-| Priority | Filter id | Destination | Owns | `model_pattern` default |
+| Priority | Filter id | Destination | Owns | `model_pattern` (secondary) |
 |---:|---|---|---|---|
 | 10 | `attached_files_cleanup` | `filters/attached_files_cleanup/attached_files_cleanup.py` | `<attached_files>` dedup/normalize (UUID + content hash), base URL, `Files` DB | `agent_loop_guard` |
 | 20 | `deepseek_reasoning_replay` | `filters/deepseek_reasoning/deepseek_reasoning_replay.py` | `reasoning_content` forcing, replay monkey-patch, evidence-based watchdog, reasoning diagnostics | `deepseek` |
@@ -36,10 +36,11 @@ The pipe keeps model discovery (`pipes()`), gateway headers/auth, `httpx` pool, 
 
 - **Single-file Open WebUI functions**: each function is stored as one `content` string and executed with `exec(content, ...)` (`open-webui/backend/open_webui/utils/plugin.py:259-303`). Sibling `.py` imports do not work; every filter must be self-contained and helpers duplicated locally.
 - **Hook `request`**: runs on every provider call (initial, approval/resume, every tool continuation), always before the pipe. It sees the body **before** `normalize_messages_for_model()` (empty-block strip + system-message merge). Signals: `__request__`, `__user__` (with the filter's own `UserValves`), `__event_emitter__`, `__metadata__`, `__model__`.
-- **Global + `model_pattern`**: manifold submodels (`agent_loop_guard.<model>`) have no `info.meta.filterIds`; filters must be global active with `model_pattern` (or check `__model__["pipe"]`/id prefix) and skip non-matching models untouched.
-- **Fail-open**: a raising `request` filter fails the whole request (`utils/filter.py`). Keep try/except returning the original body.
+- **Global active + `__model__` gate (not `body["model"]`)**: the raw manifold submodel dicts have no `info.meta.filterIds`; a Workspace model wrapping a submodel DOES carry `meta.filterIds`, but direct submodel selections do not. Filters must be global active (`is_global=True`) and gate on the runtime model dict: require `__model__.get("pipe")` and resolve the effective id via `__model__.get("info", {}).get("base_model_id") or body.get("model")`. At the `request` hook `body["model"]` is still the Workspace UUID (`base_model_id` is substituted later in `functions.py:265-266`), so never match on it alone. `model_pattern` is only a secondary discriminator against the resolved id.
+- **Fail-open**: a raising `request` filter fails the whole request (`utils/filter.py`). Keep try/except returning the original body. For `tool_call_guard` this is a semantic change (the current pipe guard is NOT fail-open): emit a critical rate-limited warning and document that the guard degrades to open on error.
 - **Always-on**: no `toggle`/user chip for the extracted filters. Own `Filter.Valves` (admin), own `DEBUG_LOG` where needed; `Filter.UserValves` only for guard limits (`0 = defer`).
 - **Deterministic/cache-safe**: same input/valves → byte-identical body; no timestamps/random IDs; don't rewrite history beyond owned fields.
+- **Guard marker is per-call only (0.13.5)**: `process_messages_with_output` shallow-copies tool messages (`dict(message)`, `middleware.py:2062`), so `GUARD_MARKER` does NOT persist into the next iteration's history. The guard still re-fires on repeated calls; the `guarded_ids` grace period does not apply. Correct `DESIGN.md` §6.2/README and re-validate re-fire in live integration.
 - **Tests migrate with each component**:
   - `test_attached_files_cleanup.py` → cleanup filter tests
   - `test_reasoning_forcing.py`, `test_reasoning_replay_ab.py`, `test_replay_watchdog.py` → reasoning filter tests
@@ -61,11 +62,12 @@ The pipe keeps model discovery (`pipes()`), gateway headers/auth, `httpx` pool, 
 ## Next steps
 
 1. Implement extraction in order: `attached_files_cleanup` → `deepseek_reasoning_replay` → `tool_call_guard` (include budget templating + valve resolution in guard). Create each filter with README + tests alongside (follow Filter contract in PLAN.md). Verify behavior against pre-normalize `form_data`.
-2. Do NOT leave duplicate behavior in steady state: cut-over is one release — deploy filters, configure them global with `model_pattern` + priorities 10/20/30, migrate admin valves and per-user `UserValves` from pipe id to filter ids, then remove legacy code from `agent_loop_guard.py` atomically.
-3. Update docs: `pipes/agent_loop_guard/README.md` (the "Why a Pipe instead of a Filter?" table/claims are outdated re: `request` hook), `PLAN.md` status, probes.
+2. Do NOT leave duplicate behavior in steady state: cut-over is one release — deploy filters, configure them global active (`is_global=True`) + priorities 10/20/30, verify the `__model__["pipe"]`/`base_model_id` gate for both direct submodel selections and Workspace wrappers, migrate admin valves and per-user `UserValves` from pipe id to filter ids, then remove legacy code from `agent_loop_guard.py` atomically.
+3. Update docs: `pipes/agent_loop_guard/README.md` (the "Why a Pipe instead of a Filter?" table/claims are outdated re: `request` hook) and `DESIGN.md` §6.2 (the "message dicts are shared across iterations" claim is false in 0.13.5 — tool messages are shallow-copied), `PLAN.md` status, probes.
 4. Verify:
    - `OWUI_BACKEND=/work/open-webui/backend /work/.venv/bin/python -m pytest filters/ pipes/agent_loop_guard/tests/ -q`
    - live integration: streaming + non-streaming, tool-call continuations, thinking enabled/disabled, loop/runaway + notifications, blocklist, budget tokens, cleanup byte-stability.
+   - model matching: confirm filters fire for BOTH a direct `agent_loop_guard.<model>` selection and a Workspace-wrapped model; confirm the guard re-fires on repeated calls in 0.13.5 (no marker persistence).
 5. Commit on `refactor/agent_loop_guard`; push to origin. User communicates in Spanish; final replies should be concise Spanish.
 
 ## Useful references
