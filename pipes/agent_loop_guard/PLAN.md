@@ -26,6 +26,52 @@
 - **Filter scoping**: manifold submodels (`agent_loop_guard.<model>`) have no `info.meta.filterIds`, so filters cannot be attached to them individually from Workspace. Extracted filters must be **global + `model_pattern`** (or check `__model__["pipe"]` / the `agent_loop_guard.` id prefix), with an explicit `priority` valve.
 - **Fail-open**: a `request` filter that raises propagates and fails the request (`utils/filter.py`). Extracted filters must keep the pipe's internal try/except fail-open behavior.
 
+## Hook lifecycle (Open WebUI 0.13.5)
+
+```
+Petición del usuario (UI → POST /api/chat/completions)
+│
+├─ process_chat_payload()
+│   1. Reconstrucción del historial (process_messages_with_output / get_reasoning_format),
+│      system prompt, conversión de imágenes a base64
+│   2. Pipeline inlet + filtros  ──►  HOOK inlet        (1 vez por turno; priority asc, empate por id)
+│   3. Inyección de features/RAG/memoria y tool schema
+│   4. Filtros                   ──►  HOOK request      (cada llamada al provider; priority asc)
+│      · attached_files_cleanup           (10)
+│      · deepseek_reasoning_replay        (20)
+│      · tool_call_guard                  (30)
+│      · payload_inspector                (999, si tap_point="request")
+│   5. normalize_messages_for_model() + compaction
+│
+├─ chat_completion_handler → generate_chat_completion → dispatch
+│   └─ Si el modelo es un pipe: generate_function_chat_completion → Pipe.pipe()
+│        └─ Manifold + transporte httpx → gateway (SSE o JSON)
+│             (en streaming, pipe._stream() filtra el SSE del gateway ANTES de OWUI)
+│
+└─ process_chat_response(response, ctx)
+    ├─ RESPUESTA STREAMING: streaming_chat_response_handler
+    │    · Por cada chunk/evento: HOOK stream (por chunk; hoy ninguno en el repo)
+    │    · Acumulación de output, eventos UI, persistencia
+    │    · Si hay tool_calls: ejecutar tools → reconstruir mensajes
+    │        → HOOK request de nuevo (continuación, 6326/6538) → normalize
+    │        → generate_chat_completion → Pipe.pipe()
+    │        (el bucle se repite hasta respuesta final / límite / final_answer_payload;
+    │         el hook inlet NO se repite; aprobaciones/resume pasan por request en 3327)
+    ├─ RESPUESTA NO STREAMING: dict de respuesta → salida → sin stream por chunk
+    └─ FIN DEL TURNO: outlet_filter_handler ──► HOOK outlet (1 vez)
+         · payload_inspector (passthrough, 999)
+         · persiste contenido modificado y emite chat:outlet
+```
+
+Filtros existentes relevantes (los de RAG quedan fuera de este plan):
+
+| Filtro existente | Hook | Priority | Toggle / ámbito | Función |
+|---|---|---:|---|---|
+| `deepseek_thinking_default_off` | `inlet` | 0 | Siempre activo · global · `model_pattern: deepseek` | Fija `thinking: disabled` por defecto |
+| `deepseek_reasoning_effort_filter` | `inlet` | 1 | Toggleable (chip) · global · `model_pattern: deepseek` · `UserValves` | Selecciona `reasoning_effort` y activa thinking si el usuario lo pide |
+| `image_to_file_storage` | `inlet` | 0 | Siempre activo · sin `model_pattern` | Persiste imágenes como ficheros e inyecta `<attached_files>` del turno |
+| `payload_inspector` | `inlet` + `request` + `outlet` (passthrough) | 999 | Debug · `tap_point` elige si vuelca en `inlet` o `request` | Inspección del payload; no transforma |
+
 ## Extraction map (responsibility → mechanism → destination)
 
 | Responsibility | Current pieces | How it is extracted | Destination | Valves / notes |
@@ -44,14 +90,25 @@
 Pipe (provider, unchanged entry point):
   └─ Manifold          (model discovery)
   └─ Transport         (headers/auth, pool, SSE proxy, errors, outbound DEBUG_LOG)
+  └─ [future] force-terminate escape hatch (admin valve, default False; not implemented)
 
 Request filters (run before the pipe on every provider call):
-  Filter — attached_files_cleanup   (user messages)
-  Filter — deepseek_reasoning_replay (assistant reasoning_content + replay patch/watchdog)
-  Filter — tool_call_guard           (tool results, tools/blocklist, notifications, budget tokens)
+  priority 10 — attached_files_cleanup    (user messages)
+  priority 20 — deepseek_reasoning_replay (assistant reasoning_content + replay patch/watchdog)
+  priority 30 — tool_call_guard           (tool results, tools/blocklist, notifications, budget tokens)
 ```
 
-Effective order is `cleanup → reasoning replay → tool guard → pipe`. The three transformations are pairwise independent (user messages / assistant `reasoning_content` / tool results + system-prompt budget tokens), so their relative order does not change behavior; the explicit default `priority` values (`attached_files_cleanup=10`, `deepseek_reasoning_replay=20`, `tool_call_guard=30`, lower runs first) only make the order deterministic and mirror the pipe's late-stage transformation order (cleanup → forcing/watchdog → budget templating). Existing DeepSeek filters use priorities 0/1 but are `inlet` (a separate, earlier hook phase), so they do not compete.
+Effective order is `cleanup → reasoning replay → tool guard → pipe`. The three transformations are pairwise independent (user messages / assistant `reasoning_content` / tool results + system-prompt budget tokens), so their relative order does not change behavior; the explicit default `priority` values (`10`, `20`, `30`; lower runs first) only make the order deterministic and mirror the pipe's late-stage transformation order (cleanup → forcing/watchdog → budget templating). Existing DeepSeek filters use priorities 0/1 but are `inlet` (a separate, earlier hook phase), so they do not compete; `payload_inspector` in 999 runs after the new `request` filters when configured with `tap_point="request"`.
+
+## Filter contract (mandatory for every extracted filter)
+
+- **One self-contained `.py` file** per filter, uploadable as an Open WebUI function. No sibling-file imports; duplicate small helpers locally.
+- **`request` hook** for the three extracted components; global active filter + `model_pattern` valve (defaults `agent_loop_guard` for cleanup/guard, `deepseek` for reasoning); skip non-matching models untouched.
+- **Explicit `priority` valve** (10/20/30) and **always-on** (no `toggle`, no user chip).
+- **Fail-open internally**: wrap the transformation in try/except, log a rate-limited warning and return the original body on error (a raised filter fails the request).
+- **Own valves only**: `Filter.Valves` for admin config (including own `DEBUG_LOG` where needed), `Filter.UserValves` only for guard limit overrides (`0 = defer`). No dependence on pipe state/module globals.
+- **Deterministic/cache-safe output**: same input/valves → byte-identical body; no timestamps, random IDs or history rewriting beyond the owned fields.
+- **Tests alongside the filter** (`filters/<name>/tests/`) and README in `filters/<name>/`.
 
 ## Component ownership after the split
 
@@ -66,16 +123,33 @@ Effective order is `cleanup → reasoning replay → tool guard → pipe`. The t
 | Phase | When | Work |
 |---|---|---|
 | ~~1. Bug fix~~ | ~~DONE (v2.17.6)~~ | ~~Remove the `thinking:disabled` strip (false premise)~~ |
-| **2. Extract components to self-contained filters** | Now (Open WebUI 0.13.5) | In order: (a) `attached_files_cleanup`, (b) `deepseek_reasoning_replay`, (c) `tool_call_guard` (including budget templating/valve resolution). Each filter is one uploadable `.py` file, self-contained, global + `model_pattern`, fail-open, with its tests moved alongside. Do **not** split into sibling `.py` modules (single-content exec constraint); only group helpers inside each filter file. |
+| **2. Extract components to self-contained filters** | Now (Open WebUI 0.13.5) | In order: (a) `attached_files_cleanup`, (b) `deepseek_reasoning_replay`, (c) `tool_call_guard` (including budget templating/valve resolution). Each filter follows the Filter contract above and moves its tests alongside. Do **not** split into sibling `.py` modules (single-content exec constraint); only group helpers inside each filter file. |
 | **3. Cut over and slim the pipe** | Same release as Phase 2 completion | Remove the extracted copies from `agent_loop_guard.py` in the same change that deploys the filters (no double-run in steady state), bump pipe/filter versions, update READMEs (`Why a Pipe instead of a Filter?` table is obsolete for `request`), and verify integration against LiteLLM + DeepSeek. |
+
+## Cut-over checklist
+
+- [ ] Extract each filter with its tests and README; verify each transformation against pre-normalize `form_data`.
+- [ ] Configure filters as global active with `model_pattern`, priorities 10/20/30 and admin valves; confirm they are selected for manifold model ids (`agent_loop_guard.<model>`).
+- [ ] Migrate admin valves and per-user `UserValves` from the pipe id to the new filter ids; notify users with saved limit overrides.
+- [ ] Remove legacy copies from `agent_loop_guard.py` in the same deployment (atomic cut-over; no double-run, no shared imports).
+- [ ] Bump versions; update `README.md`, `pipes/agent_loop_guard/README.md`, `PLAN.md` and probes.
+- [ ] Run unit tests (`OWUI_BACKEND=/work/open-webui/backend`) and live integration (streaming/non-streaming, tool continuations, thinking on/off, loop/runaway, blocklist, budget tokens, cleanup byte-stability).
+- [ ] Confirm `force-terminate` remains unimplemented; if implemented later, enforce admin-only/default-False and marker stripping.
+
+## Out of scope
+
+- Implementing the hard `force-terminate` now (only the design rule is documented).
+- RAG filters (`rag_default_off` / `rag_enable`) — not used; untouched.
+- Moving Manifold, Transport/proxy or `_stream()` SSE filtering out of the pipe.
+- New `stream`/`outlet` transformations for these responsibilities (`outlet` stays a passthrough in `payload_inspector`).
+- Multi-file importable modules (incompatible with Open WebUI single-content function execution).
 
 ## Risks / notes
 
-- **Version**: baseline is **0.13.5**, already in use and audited (`COMPATIBILITY.md`). The `request` hook on continuations is verified (§3; `RISKS.md` ALG-R04). Shipped filters still only define `inlet` (except `payload_inspector`, a passthrough `request`) and are unaffected.
+- **Version**: baseline is **0.13.5**, already in use and audited (`COMPATIBILITY.md`). The `request` hook on continuations is verified (§3; `RISKS.md` ALG-R04). Existing non-RAG filters are `inlet` (plus `payload_inspector`, which also has passthrough `request`/`outlet`) and are unaffected.
 - **0.13.5 behavioral risks to keep in mind** (`RISKS.md`, all closed/accepted): `TOOL_BLOCKLIST` is bypassable via `search_tools`/`call_tool` when tool search is on (ALG-R01/R02 — accepted with tool search off); Open WebUI's built-in repeated-failure stop can preempt the pipe's guard (ALG-R03); `convert_output_to_messages` now emits `content=None` on tool-call assistant messages (ALG-R08); hard iteration cap 1024 is irrelevant while every model call goes through the pipe (ALG-R06); pipes gated by `ENABLE_FUNCTIONS` (ALG-R07). Replay watchdog false positives (ALG-R05) were mitigated in v2.17.10.
 - **Config migration**: admin valves and per-user `UserValves` are stored per function ID. Moving the guard from the pipe to a filter requires reconfiguring its admin valves and warning users with saved per-user overrides; cleanup/reasoning valves also move to their filters. Plan the cut-over accordingly.
-- **Filter selection**: global filters with `model_pattern` (default `agent_loop_guard` for guard/cleanup; `deepseek` for reasoning) because manifold submodels cannot be individually assigned filters. Non-matching models must be skipped untouched.
-- **Prefix cache**: cleanup and reasoning forcing are deterministic and byte-stable across turns; guard blocklist/budget tokens are deterministic per valve state; any new `request` filter must stay deterministic (ALG-R04 prefix-cache note).
+- **Prefix cache**: cleanup and reasoning forcing are deterministic and byte-stable across turns; guard blocklist/budget tokens are deterministic per valve state; any new `request` filter must stay deterministic (ALG-R04 prefix-cache note). A future force-terminate does not alter previously cached prefixes; it only skips the extra LLM call (no cache warming of the pending tool batch).
 - **Transition / double-run**: while pipe and filters coexist, forcing, cleanup and guard run twice (idempotent in principle, but hash DB lookups and notifications/status could duplicate). Cut over in a single release; because deployed functions cannot share imports, duplicate helpers per file and remove the pipe copies atomically.
 - **`request` hook ordering**: transformations touch different fields/roles; keep them explicitly order-independent and assign distinct `priority` values only for determinism.
 - **Single-file packaging**: if separate modules are ever required, the only deployment-compatible path is an external package installed via frontmatter `requirements`; do not assume sibling-file imports.
