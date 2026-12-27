@@ -161,11 +161,11 @@ def test_with_patch_multitool_every_subturn_reasons():
     assert assistants[1]["tool_calls"][0]["function"]["name"] == "get_weather"
 
 
-# --- the monkey patch itself (agent_loop_guard._install_reasoning_replay_patch)
+# --- the monkey patch itself (deepseek_reasoning_replay._install_reasoning_replay_patch)
 
 import types  # noqa: E402
 
-import agent_loop_guard as alg  # noqa: E402
+import deepseek_reasoning_replay as alg  # noqa: E402
 
 
 def _fresh_middleware():

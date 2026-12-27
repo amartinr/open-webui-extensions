@@ -30,6 +30,7 @@ GUARD_MARKER = "[Tool call budget exhausted]"
 # False to avoid double-run while validating the extracted filter. The legacy
 # code is removed only after the filter is validated.
 ENABLE_PIPE_ATTACHED_FILES_CLEANUP = True
+ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY = True
 
 
 _REASONING_REPLAY_PATCHED = False
@@ -1342,28 +1343,29 @@ class Pipe:
         if not messages:
             return ""
 
-        # --- Reasoning replay (opt-in) -------------------------------------
-        # Open WebUI discards the real reasoning text when rebuilding assistant
-        # history for OpenAI-compatible models (get_reasoning_format -> None).
-        # With REPLAY_REASONING_TEXT on, patch get_reasoning_format so the real
-        # text is replayed as reasoning_content on tool-call continuations;
-        # otherwise the forcing step below can only inject a single-space
-        # placeholder. Installed lazily here (first call installs it before any
-        # continuation is rebuilt) and idempotent.
-        replay_enabled = bool(getattr(self.valves, "REPLAY_REASONING_TEXT", False))
-        patch_was_active = _REASONING_REPLAY_PATCHED
-        if replay_enabled:
-            _install_reasoning_replay_patch()
-        # A patch installed by THIS request is too late for the history that
-        # Open WebUI already rebuilt for it: skip one watchdog cycle instead of
-        # reporting a guaranteed transient degradation.
-        patch_newly_installed = (
-            replay_enabled and not patch_was_active and _REASONING_REPLAY_PATCHED
-        )
-        # Must be captured before the forcing below mutates every assistant.
-        replay_snapshot = (
-            _reasoning_replay_snapshot(messages) if replay_enabled else (0, 0, 0, 0)
-        )
+        if ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY:
+            # --- Reasoning replay (opt-in) -------------------------------------
+            # Open WebUI discards the real reasoning text when rebuilding assistant
+            # history for OpenAI-compatible models (get_reasoning_format -> None).
+            # With REPLAY_REASONING_TEXT on, patch get_reasoning_format so the real
+            # text is replayed as reasoning_content on tool-call continuations;
+            # otherwise the forcing step below can only inject a single-space
+            # placeholder. Installed lazily here (first call installs it before any
+            # continuation is rebuilt) and idempotent.
+            replay_enabled = bool(getattr(self.valves, "REPLAY_REASONING_TEXT", False))
+            patch_was_active = _REASONING_REPLAY_PATCHED
+            if replay_enabled:
+                _install_reasoning_replay_patch()
+            # A patch installed by THIS request is too late for the history that
+            # Open WebUI already rebuilt for it: skip one watchdog cycle instead of
+            # reporting a guaranteed transient degradation.
+            patch_newly_installed = (
+                replay_enabled and not patch_was_active and _REASONING_REPLAY_PATCHED
+            )
+            # Must be captured before the forcing below mutates every assistant.
+            replay_snapshot = (
+                _reasoning_replay_snapshot(messages) if replay_enabled else (0, 0, 0, 0)
+            )
 
         # NOTE: we intentionally do NOT rewrite the "model" field in the
         # upstream response. Open WebUI's frontend persists the assistant
@@ -1488,94 +1490,96 @@ class Pipe:
             except Exception as exc:
                 log.warning("attached_files cleanup failed (fail-open): %s", exc)
 
-        # --- DeepSeek reasoning forcing (transport-independent) -------------
-        # Forces reasoning_content on every assistant once tool-calling is in
-        # scope. Must run here — Open WebUI tool-call continuations bypass
-        # filter inlets, so this pipe is the only hop that sees every outbound
-        # request to the gateway. Validated against LiteLLM (its own warning,
-        # transformation.py) and Bifrost.
-        forced = 0
-        try:
-            forced = _force_reasoning_on_gateway_payload(body)
-            has_tools = isinstance(body.get("tools"), list) and len(body["tools"]) > 0
-            # All diagnostics are gated behind DEBUG_LOG (default off): with
-            # the valve disabled no per-request line is emitted.
-            if getattr(self.valves, "DEBUG_LOG", False):
-                params = {
-                    k: v
-                    for k, v in body.items()
-                    if k not in ("messages", "tools", "model", "metadata", "files")
-                }
-                log.info(
-                    "agent-loop-guard: forced=%d "
-                    "(model=%s, tools=%s, history_has_tool_calls=%s) "
-                    "| messages: %s | params: %s",
-                    forced,
-                    real_model,
-                    has_tools,
-                    _history_has_tool_calls(messages),
-                    _messages_summary(messages, verbose=True),
-                    params,
-                )
-                # What does the LAST assistant carry as reasoning_content?
-                # R0 (empty) replayed to DeepSeek means the model gets a blank
-                # reasoning chain for this turn (LiteLLM warns about exactly
-                # this).
-                last_rc = None
-                for m in reversed(messages):
-                    if isinstance(m, dict) and m.get("role") == "assistant":
-                        last_rc = m.get("reasoning_content")
-                        break
-                if isinstance(last_rc, str):
-                    preview = last_rc[:80].replace("\n", "\\n")
+        if ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY:
+            # --- DeepSeek reasoning forcing (transport-independent) -------------
+            # Forces reasoning_content on every assistant once tool-calling is in
+            # scope. Must run here — Open WebUI tool-call continuations bypass
+            # filter inlets, so this pipe is the only hop that sees every outbound
+            # request to the gateway. Validated against LiteLLM (its own warning,
+            # transformation.py) and Bifrost.
+            forced = 0
+            try:
+                forced = _force_reasoning_on_gateway_payload(body)
+                has_tools = isinstance(body.get("tools"), list) and len(body["tools"]) > 0
+                # All diagnostics are gated behind DEBUG_LOG (default off): with
+                # the valve disabled no per-request line is emitted.
+                if getattr(self.valves, "DEBUG_LOG", False):
+                    params = {
+                        k: v
+                        for k, v in body.items()
+                        if k not in ("messages", "tools", "model", "metadata", "files")
+                    }
                     log.info(
-                        "agent-loop-guard: last assistant reasoning_content len=%d empty=%s preview=%r",
-                        len(last_rc),
-                        last_rc == "",
-                        preview,
+                        "agent-loop-guard: forced=%d "
+                        "(model=%s, tools=%s, history_has_tool_calls=%s) "
+                        "| messages: %s | params: %s",
+                        forced,
+                        real_model,
+                        has_tools,
+                        _history_has_tool_calls(messages),
+                        _messages_summary(messages, verbose=True),
+                        params,
                     )
-                elif last_rc is None:
-                    log.info("agent-loop-guard: last assistant has NO reasoning_content field")
-                else:
-                    log.info(
-                        "agent-loop-guard: last assistant reasoning_content is non-string (%s)",
-                        type(last_rc).__name__,
-                    )
-        except Exception as exc:
-            log.warning("reasoning forcing failed (fail-open): %s", exc)
+                    # What does the LAST assistant carry as reasoning_content?
+                    # R0 (empty) replayed to DeepSeek means the model gets a blank
+                    # reasoning chain for this turn (LiteLLM warns about exactly
+                    # this).
+                    last_rc = None
+                    for m in reversed(messages):
+                        if isinstance(m, dict) and m.get("role") == "assistant":
+                            last_rc = m.get("reasoning_content")
+                            break
+                    if isinstance(last_rc, str):
+                        preview = last_rc[:80].replace("\n", "\\n")
+                        log.info(
+                            "agent-loop-guard: last assistant reasoning_content len=%d empty=%s preview=%r",
+                            len(last_rc),
+                            last_rc == "",
+                            preview,
+                        )
+                    elif last_rc is None:
+                        log.info("agent-loop-guard: last assistant has NO reasoning_content field")
+                    else:
+                        log.info(
+                            "agent-loop-guard: last assistant reasoning_content is non-string (%s)",
+                            type(last_rc).__name__,
+                        )
+            except Exception as exc:
+                log.warning("reasoning forcing failed (fail-open): %s", exc)
 
-        # --- Replay-effectiveness watchdog (silent-degradation case) ---------
-        # With REPLAY_REASONING_TEXT on, Open WebUI should replay the real
-        # reasoning text and `forced` should stay 0 on tool-call continuations.
-        # But `forced` also counts legitimate empty reasoning (thinking
-        # disabled, non-reasoning turns, plain assistants). The snapshot above
-        # distinguishes the cases: if ANY assistant already carried a
-        # reasoning_content field before forcing, the patch was applied. Warn
-        # only when there is no such evidence, the patch was not just installed
-        # by this request, and thinking is not deliberately disabled.
-        if _should_warn_replay_ineffective(
-            replay_enabled=replay_enabled,
-            patch_active=_REASONING_REPLAY_PATCHED,
-            patch_newly_installed=patch_newly_installed,
-            forced=forced,
-            history_has_tool_calls=_history_has_tool_calls(messages),
-            thinking_disabled=_thinking_disabled(body),
-            assistants_with_reasoning_field=replay_snapshot[2],
-        ):
-            _rate_limited_warning(
-                "replay_effectiveness_watchdog",
-                "warning",
-                "agent-loop-guard: REPLAY_REASONING_TEXT is on and the patch is "
-                "installed, but no assistant in this tool-call history carried "
-                "a reasoning_content field before forcing (forced=%d, "
-                "tool_call_assistants=%d, real_reasoning=%d) — Open WebUI may "
-                "not be replaying reasoning on this request (internals changed, "
-                "or the history was rebuilt before the patch was installed). "
-                "Enable DEBUG_LOG to inspect. Degrading to placeholder forcing.",
-                forced,
-                replay_snapshot[1],
-                replay_snapshot[3],
-            )
+        if ENABLE_PIPE_DEEPSEEK_REASONING_REPLAY:
+            # --- Replay-effectiveness watchdog (silent-degradation case) ---------
+            # With REPLAY_REASONING_TEXT on, Open WebUI should replay the real
+            # reasoning text and `forced` should stay 0 on tool-call continuations.
+            # But `forced` also counts legitimate empty reasoning (thinking
+            # disabled, non-reasoning turns, plain assistants). The snapshot above
+            # distinguishes the cases: if ANY assistant already carried a
+            # reasoning_content field before forcing, the patch was applied. Warn
+            # only when there is no such evidence, the patch was not just installed
+            # by this request, and thinking is not deliberately disabled.
+            if _should_warn_replay_ineffective(
+                replay_enabled=replay_enabled,
+                patch_active=_REASONING_REPLAY_PATCHED,
+                patch_newly_installed=patch_newly_installed,
+                forced=forced,
+                history_has_tool_calls=_history_has_tool_calls(messages),
+                thinking_disabled=_thinking_disabled(body),
+                assistants_with_reasoning_field=replay_snapshot[2],
+            ):
+                _rate_limited_warning(
+                    "replay_effectiveness_watchdog",
+                    "warning",
+                    "agent-loop-guard: REPLAY_REASONING_TEXT is on and the patch is "
+                    "installed, but no assistant in this tool-call history carried "
+                    "a reasoning_content field before forcing (forced=%d, "
+                    "tool_call_assistants=%d, real_reasoning=%d) — Open WebUI may "
+                    "not be replaying reasoning on this request (internals changed, "
+                    "or the history was rebuilt before the patch was installed). "
+                    "Enable DEBUG_LOG to inspect. Degrading to placeholder forcing.",
+                    forced,
+                    replay_snapshot[1],
+                    replay_snapshot[3],
+                )
 
         # --- System-prompt budget templating (fail-open) ---------------------
         # Substitutes {{MAX_TOOL_CALLS_PER_TURN}} / {{MAX_CONSECUTIVE_TOOL_CALLS}}
