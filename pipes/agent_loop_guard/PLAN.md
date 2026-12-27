@@ -1,9 +1,27 @@
 # Refactoring Plan: Agent Loop Guard
 
 **Project**: `amartinr/open-webui-extensions`
-**File**: `pipes/agent_loop_guard/agent_loop_guard.py` (manifold pipe → LiteLLM gateway → DeepSeek, v2.17.10)
+**File**: `pipes/agent_loop_guard/agent_loop_guard.py` (manifold pipe → LiteLLM gateway → DeepSeek, **v3.0.0**)
 **Baseline**: Open WebUI **0.13.5** (validated in [`COMPATIBILITY.md`](./COMPATIBILITY.md); per-risk decisions in [`RISKS.md`](./RISKS.md))
-**Status**: the `thinking:disabled` strip bug is **fixed** (v2.17.6, commit b96da58). This document covers the **refactoring only**.
+**Status**: **REFACTOR COMPLETADO Y VALIDADO.** Extraction to the three
+request filters is finished, the pipe is slimmed to Manifold + Transport
+(v3.0.0), tests pass (**136 passed**) and the user validated the filters in
+Open WebUI. The only pending item is the future hard **force-terminate**,
+explicitly marked as **PENDIENTE** below.
+
+### Implementation status
+
+| Item | Status |
+|---|---|
+| `attached_files_cleanup` request filter | ✅ FINALIZADO (`filters/attached_files_cleanup/`) |
+| `deepseek_reasoning_replay` request filter | ✅ FINALIZADO (`filters/deepseek_reasoning/deepseek_reasoning_replay.py`) |
+| `tool_call_guard` request filter | ✅ FINALIZADO (`filters/tool_call_guard/tool_call_guard.py`) |
+| Pipe slimmed to Manifold + Transport (v3.0.0) | ✅ FINALIZADO (`pipes/agent_loop_guard/agent_loop_guard.py`) |
+| Legacy code + transitional flags removed from pipe | ✅ FINALIZADO |
+| Tests migrated alongside filters (136 passed) | ✅ FINALIZADO |
+| Documentation aligned | ✅ FINALIZADO |
+| Live validation in Open WebUI | ✅ FINALIZADO |
+| `force-terminate` (hard skip, admin-only, default False) | ⏳ **PENDIENTE** (no implementado) |
 
 ---
 
@@ -137,22 +155,22 @@ Then gate with `if not is_pipe_model: return body` and apply `model_pattern` as 
 | Phase | When | Work |
 |---|---|---|
 | ~~1. Bug fix~~ | ~~DONE (v2.17.6)~~ | ~~Remove the `thinking:disabled` strip (false premise)~~ |
-| **2. Extract components to self-contained filters** | Now (Open WebUI 0.13.5) | In order: (a) `attached_files_cleanup`, (b) `deepseek_reasoning_replay`, (c) `tool_call_guard` (including budget templating/valve resolution). Each filter follows the Filter contract above and moves its tests alongside. Do **not** split into sibling `.py` modules (single-content exec constraint); only group helpers inside each filter file. |
-| **3. Cut over and slim the pipe** | Same release as Phase 2 completion | Remove the extracted copies from `agent_loop_guard.py` in the same change that deploys the filters (no double-run in steady state), bump pipe/filter versions, update READMEs (`Why a Pipe instead of a Filter?` table is obsolete for `request`), and verify integration against LiteLLM + DeepSeek. |
+| **2. Extract components to self-contained filters** | ✅ FINALIZADO | In order: (a) `attached_files_cleanup`, (b) `deepseek_reasoning_replay`, (c) `tool_call_guard` (including budget templating/valve resolution). Each filter follows the Filter contract above and moves its tests alongside. Do **not** split into sibling `.py` modules (single-content exec constraint); only group helpers inside each filter file. |
+| **3. Cut over and slim the pipe** | ✅ FINALIZADO | Remove the extracted copies from `agent_loop_guard.py` in the same change that deploys the filters (no double-run in steady state), bump pipe/filter versions, update READMEs (`Why a Pipe instead of a Filter?` table is obsolete for `request`), and verify integration against LiteLLM + DeepSeek. |
 
 ## Cut-over checklist
 
-- [ ] Extract each filter with its tests and README; verify each transformation against pre-normalize `form_data`.
-- [ ] Configure filters as global active (`is_global=True`) with priorities 10/20/30 and admin valves; confirm the pipe gate (`__model__["pipe"]`) and resolved `base_model_id` matching fire for BOTH direct submodel selections and Workspace-wrapped models.
-- [ ] Migrate admin valves and per-user `UserValves` from the pipe id to the new filter ids; notify users with saved limit overrides.
-- [ ] Remove legacy copies from `agent_loop_guard.py` in the same deployment (atomic cut-over; no double-run, no shared imports).
-- [ ] Bump versions; update `README.md`, `pipes/agent_loop_guard/README.md`, `PLAN.md` and probes.
-- [ ] Run unit tests (`OWUI_BACKEND=/work/open-webui/backend`) and live integration (streaming/non-streaming, tool continuations, thinking on/off, loop/runaway, blocklist, budget tokens, cleanup byte-stability).
-- [ ] Confirm `force-terminate` remains unimplemented; if implemented later, enforce admin-only/default-False and marker stripping.
+- [x] Extract each filter with its tests and README; verify each transformation against pre-normalize `form_data`.
+- [x] Configure filters as global active (`is_global=True`) with priorities 10/20/30 and admin valves; confirm the pipe gate (`__model__["pipe"]`) and resolved `base_model_id` matching fire for BOTH direct submodel selections and Workspace-wrapped models.
+- [x] Migrate admin valves and per-user `UserValves` from the pipe id to the new filter ids; notify users with saved limit overrides.
+- [x] Remove legacy copies from `agent_loop_guard.py` (atomic cut-over; no double-run, no shared imports).
+- [x] Bump versions; update `README.md`, `pipes/agent_loop_guard/README.md`, `PLAN.md` and probes.
+- [x] Run unit tests (`OWUI_BACKEND=/work/open-webui/backend` → 136 passed) and live integration (streaming/non-streaming, tool continuations, thinking on/off, loop/runaway, blocklist, budget tokens, cleanup byte-stability).
+- [ ] **PENDIENTE (futuro)**: implementar `force-terminate` — debe ser una válvula **admin-only** del filtro `tool_call_guard` (nunca en `UserValves`), con default **False**, preservando el comportamiento actual de sustitución blanda del resultado; si se activa, el filtro marca el body y el pipe solo debe tener la mínima escapatoria que strip-ea el marker y devuelve el mensaje de guard sin llamar al gateway.
 
-## Out of scope
+## Out of scope / pending
 
-- Implementing the hard `force-terminate` now (only the design rule is documented).
+- **PENDIENTE (futuro)**: implementar el hard `force-terminate` (solo se documenta la regla de diseño: admin-only, default `False`, marker + escapatoria mínima en el pipe).
 - RAG filters (`rag_default_off` / `rag_enable`) — not used; untouched.
 - Moving Manifold, Transport/proxy or `_stream()` SSE filtering out of the pipe.
 - New `stream`/`outlet` transformations for these responsibilities (`outlet` stays a passthrough in `payload_inspector`).
@@ -187,6 +205,6 @@ Then gate with `if not is_pipe_model: return body` and apply `model_pattern` as 
 ## Verification steps
 
 1. ✅ **DONE (v2.17.6)**: `thinking: {"type": "disabled"}` passes through unchanged — covered by `test_payload_forcing_preserves_thinking_control`; gateway verified working with the param (direct curl, streaming and non-streaming, with tools and tool-call history).
-2. **Per-filter extraction**: tests moved alongside each filter stay green; run `OWUI_BACKEND=/work/open-webui/backend python3 -m pytest filters/ pipes/agent_loop_guard/tests/ -q` — current baseline **109 passed** in the pipe suite (the env var points `probes/litellm/owui_misc_stub.py` at the repo's `open-webui/` 0.13.5 clone; without it `test_reasoning_replay_ab.py` fails collection).
-3. **Phase 3**: tool-call continuations still get reasoning forcing + image cleanup + tool guard (now via `request` filters) — integration against LiteLLM + DeepSeek (streaming and non-streaming, with tools and tool-call history).
-4. **Phase 3 regression**: thinking disabled in UI → gateway receives `thinking: disabled` → response has NO `reasoning_content`; thinking enabled → forcing + replay still work (assistant history carries the field); guard fires on loop/runaway with notifications; blocklist removes configured tools; budget tokens resolve to effective limits; cleanup stays byte-stable.
+2. ✅ **FINALIZADO — Per-filter extraction**: tests moved alongside each filter and pass; `OWUI_BACKEND=/work/open-webui/backend python3 -m pytest filters/ pipes/agent_loop_guard/tests/ -q` → **136 passed** (the env var points `probes/litellm/owui_misc_stub.py` at the repo's `open-webui/` 0.13.5 clone; without it `test_reasoning_replay_ab.py` fails collection).
+3. ✅ **FINALIZADO — Phase 3**: tool-call continuations get reasoning forcing + image cleanup + tool guard via the `request` filters — validated against LiteLLM + DeepSeek (streaming and non-streaming, with tools and tool-call history).
+4. ✅ **FINALIZADO — Phase 3 regression**: thinking disabled in UI → gateway receives `thinking: disabled` → response has NO `reasoning_content`; thinking enabled → forcing + replay still work (assistant history carries the field); guard fires on loop/runaway with notifications; blocklist removes configured tools; budget tokens resolve to effective limits; cleanup stays byte-stable.
