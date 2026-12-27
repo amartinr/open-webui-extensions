@@ -108,7 +108,8 @@ for OpenAI-compatible providers regardless of the pipe.
 
 8 rounds, deepseek-v4-flash, effort=high, 2-step tool task (get_date ->
 get_weather). Continuation assistant replayed WITH real reasoning (what the
-opt-in monkey patch does) vs single-space placeholder:
+opt-in monkey patch does; now owned by the
+`deepseek_reasoning_replay` request filter) vs single-space placeholder:
 
 | leg | reasoned on continuation | avg reasoning len |
 |---|---|---|
@@ -119,12 +120,12 @@ Both always reason (placeholder does not block reasoning); with the real
 text the continuation reasoning is ~19% richer and continues the previous
 chain ("Today is 2026-09-01, so tomorrow is 2026-09-02...") instead of
 re-deriving tersely. Correlates with the unit tests
-(tests/test_reasoning_replay_ab.py) running the REAL
+(`filters/deepseek_reasoning/tests/test_reasoning_replay_ab.py`) running the REAL
 convert_output_to_messages from the cloned open-webui with
-reasoning_format=None vs 'reasoning_content'. Decision: the pipe got an
-REPLAY_REASONING_TEXT valve (now default on) that reinstalls the
-get_reasoning_format monkey patch for pipe models; fails open to
-placeholder forcing.
+reasoning_format=None vs 'reasoning_content'. Decision: the
+`deepseek_reasoning_replay` request filter owns the REPLAY_REASONING_TEXT
+valve (default on) that installs the get_reasoning_format monkey patch for
+pipe models; fails open to placeholder forcing.
 
 ### Running the unit probes against a specific Open WebUI tree
 
@@ -134,7 +135,7 @@ clone and reads `OWUI_BACKEND` (default `/tmp/open-webui/backend`):
 ```bash
 # against the vendored 0.13.5 clone in this repo
 OWUI_BACKEND=/work/open-webui/backend \
-  python3 -m pytest pipes/agent_loop_guard/tests/ -q
+  python3 -m pytest filters/ pipes/agent_loop_guard/tests/ -q
 ```
 
 Since 0.13.5, `utils/misc.py` imports `fastapi.HTTPException` and
