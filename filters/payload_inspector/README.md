@@ -31,12 +31,18 @@ resolution.
 
 ## Output
 
-- **Console**: full payload, one JSON document per request, via the standard
+- **Console**: payload, one JSON document per request, via the standard
   stdlib logger. Visibility follows Open WebUI's `GLOBAL_LOG_LEVEL`
   (`INFO` or `DEBUG` required).
 - **Chat**: truncated preview (capped at 4000 characters) posted as a `status`
   event. The status line is rendered by the UI as a single clamped line of
   plain text, so the console output is the canonical source.
+
+Text content longer than `preview_chars` is truncated. Multimodal list content
+is walked part by part; base64 data URIs (`data:...;base64,...`) are replaced
+with their header plus the total length so images/audio are visible in the dump
+without bloating the logs. `content: None` (e.g. tool-call assistant messages)
+is left as-is.
 
 ## Setup
 
@@ -47,7 +53,5 @@ resolution.
 
 ## Limitations
 
-- Message contents that are lists (multimodal parts) are not handled; the
-  filter expects string `content`.
 - The `status` preview renders as a single-line, non-markdown status entry in
   the UI.
