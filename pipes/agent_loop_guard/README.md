@@ -1,8 +1,24 @@
 # Agent Loop Guard
 
-Open WebUI **Pipe Function** that interrupts tool-calling loops in LLM
-agents by replacing the offending tool result with a guard message, without
-discarding the tool results already collected.
+Open WebUI **Pipe Function** (v3.0.0) that provides **Manifold + Transport**
+for gateway-backed models. It discovers gateway models, builds templated
+gateway headers/auth, proxies requests, and filters SSE streams.
+
+The request transformations formerly bundled in the pipe are now
+self-contained global **request filters** that run on every provider call
+(initial request, approval/resume, every tool-call continuation) before the
+pipe:
+
+| Priority | Filter | File | Owns |
+|---:|---|---|---|
+| 10 | `attached_files_cleanup` | [`filters/attached_files_cleanup/`](../../filters/attached_files_cleanup/) | `<attached_files>` dedup/normalize, base URL, `Files` DB |
+| 20 | `deepseek_reasoning_replay` | [`filters/deepseek_reasoning/`](../../filters/deepseek_reasoning/) | `reasoning_content` forcing, replay monkey-patch/watchdog |
+| 30 | `tool_call_guard` | [`filters/tool_call_guard/`](../../filters/tool_call_guard/) | loop/runaway analysis, result replacement, notifications/status, `TOOL_BLOCKLIST`, `UserValves` limits, budget tokens |
+
+The pipe keeps only Manifold + Transport (and the future admin-only
+force-terminate escape hatch). See each filter's README for its valves and
+setup; the detailed behavior sections below describe the features now owned
+by those filters.
 
 ## Problem
 
@@ -20,14 +36,18 @@ stopping. The Agent Loop Guard stops earlier, on a more specific signal
 
 ## Solution
 
-The pipe sits between the UI and the LLM gateway (LiteLLM or any
-OpenAI-compatible proxy). It:
+The request filters sit between the UI and the LLM gateway (LiteLLM or any
+OpenAI-compatible proxy); the pipe is the gateway transport. On every
+provider call:
 
-1. analyses each request for consecutive identical tool calls;
-2. replaces the last tool result with a guard message when a loop or
-   runaway is detected, instructing the model to stop and summarise;
-3. preserves the tool results already collected;
-4. caps runaway with a configurable tool-call limit per turn.
+1. `attached_files_cleanup` deduplicates/normalizes `<attached_files>`;
+2. `deepseek_reasoning_replay` forces `reasoning_content` and replays real
+   reasoning text;
+3. `tool_call_guard` analyses consecutive identical tool calls, replaces the
+   last tool result with a guard message when a loop or runaway is detected,
+   preserves already-collected results, and caps runaway with a configurable
+   per-turn limit;
+4. the pipe strips the manifold prefix and forwards the body to the gateway.
 
 ### Result replacement vs. force-terminate
 
@@ -40,26 +60,25 @@ re-fires if it persists.
 ## How it works
 
 ```
-User message → Open WebUI → Agent Loop Guard pipe()
+User message → Open WebUI → request filters (priority 10 → 20 → 30)
                                │
-                               ├─ Analyse tool calls via _analyse()
+                               ├─ attached_files_cleanup (10)
+                               ├─ deepseek_reasoning_replay (20)
+                               ├─ tool_call_guard (30)
+                               │    ├─ Analyse tool calls via _analyse()
                                │    ├─ Scan messages backwards from end
-                               │    ├─ Skip previously guarded calls
+                               │    ├─ Skip guarded calls (marker is per-call in 0.13.5)
                                │    ├─ Count consecutive identical calls
-                               │    └─ Decide: loop? runaway? none?
+                               │    ├─ Decide: loop? runaway? none?
+                               │    ├─ Loop/runaway? Replace last tool result
+                               │    ├─ Emit UI notification + status pill
+                               │    ├─ Apply tool blocklist
+                               │    └─ Substitute system-prompt budget tokens
                                │
-                               ├─ Loop detected? (consecutive ≥ threshold)
-                               │     └─ Replace last tool result with
-                               │        "[Tool call budget exhausted] - loop detected"
-                               │
-                               ├─ Runaway? (total > MAX_TOOL_CALLS_PER_TURN)
-                               │     └─ Replace last tool result with
-                               │        "[Tool call budget exhausted] - turn limit reached"
-                               │
-                               ├─ Emit UI notification + status pill
-                               ├─ Apply tool blocklist
-                               └─ Forward to gateway (with modified messages)
-                                     → LLM responds (ideally summarises)
+                               └─ Agent Loop Guard pipe()
+                                    ├─ Strip pipe prefix from model
+                                    └─ Forward to gateway (with modified messages)
+                                          → LLM responds (ideally summarises)
 ```
 
 ### Detection logic
@@ -77,14 +96,35 @@ User message → Open WebUI → Agent Loop Guard pipe()
 ## Installation
 
 1. Open WebUI → **Admin Panel → Functions → Create Function**
-2. Select **Pipe** as the function type
-3. Paste the contents of `agent_loop_guard.py`
-4. Save. The function registers one sub-pipe per model from your gateway.
+2. Select **Pipe** as the function type, paste `agent_loop_guard.py`, save.
+   The function registers one sub-pipe per model from your gateway.
+3. Create the three **Filter** functions:
+   - [`attached_files_cleanup.py`](../../filters/attached_files_cleanup/attached_files_cleanup.py)
+   - [`deepseek_reasoning_replay.py`](../../filters/deepseek_reasoning/deepseek_reasoning_replay.py)
+   - [`tool_call_guard.py`](../../filters/tool_call_guard/tool_call_guard.py)
+4. Configure all three filters as **global active** (`is_global = true`,
+   `is_active = true`) with priorities `10` / `20` / `30`. They gate
+   themselves on `__model__["pipe"]` plus the resolved
+   `base_model_id`/model id, so they cover both direct submodel selections
+   and Workspace-wrapped models.
 5. Create **Workspace Models** pointing at the protected sub-pipes.
+
+### Cut-over / migration status
+
+The pipe v3.0.0 no longer contains the legacy cleanup/guard/reasoning code.
+Admin valves and per-user `UserValves` live on the filters:
+
+- `tool_call_guard`: `MAX_TOOL_CALLS_PER_TURN`, `MAX_CONSECUTIVE_TOOL_CALLS`,
+  `TOOL_BLOCKLIST`, `DEBUG_LOG`, `model_pattern`, `priority`; per-user
+  `UserValves` for the two limits.
+- `deepseek_reasoning_replay`: `REPLAY_REASONING_TEXT`, `DEBUG_LOG`,
+  `model_pattern`, `priority`.
+- `attached_files_cleanup`: `ATTACHED_FILES_CLEANUP`, `model_pattern`,
+  `priority`.
 
 ## Configuration
 
-### Admin valves (Pipe.Valves)
+### Admin valves (Pipe.Valves — transport only)
 
 | Valve | Default | Description |
 |-------|---------|-------------|
@@ -92,37 +132,37 @@ User message → Open WebUI → Agent Loop Guard pipe()
 | `GATEWAY_AUTH_HEADER` | `"Authorization"` | HTTP header name for the API key |
 | `GATEWAY_AUTH_VALUE` | `""` | API key/credential (password field) |
 | `GATEWAY_CUSTOM_HEADERS` | `""` | JSON object of extra headers. Supports `{{USER_NAME}}`, `{{USER_ID}}`, `{{USER_EMAIL}}`, `{{USER_ROLE}}`, `{{CHAT_ID}}`, `{{MESSAGE_ID}}` |
-| `MAX_TOOL_CALLS_PER_TURN` | `15` | Max tool calls allowed per turn before the runaway guard fires on the next call (the call beyond the limit is blocked). Counts provider calls: if Open WebUI tool search is enabled, one `call_tool` batch is one unit. `0` = disabled |
-| `MAX_CONSECUTIVE_TOOL_CALLS` | `4` | Consecutive identical calls seen by the pipe before the loop guard fires (min 3). On Open WebUI 0.13.5, identical **failed** retries are stopped by Open WebUI before the pipe runs; successful repeats are still governed by this valve (see [Failed-retry cap](#failed-retry-cap-open-webui-0135)) |
-| `TOOL_BLOCKLIST` | `""` | Comma/newline-separated tool names to remove from the agent's tool list. Example: `"delete_file, terminal_execute"`. This is a model-surface hint, not a security boundary: with Open WebUI tool search enabled, `call_tool` can still reach a blocked tool through `metadata["tools"]` (see [Tool search](#tool-search-open-webui-0135)) |
-| `ATTACHED_FILES_CLEANUP` | `True` | Collapse and deduplicate `<attached_files>` blocks within each user message (see [Attached-Files Cleanup](#attached-files-cleanup)). `False` = forward payloads unchanged |
-| `DEBUG_LOG` | `False` | Per-request diagnostics: `R0`/`R{n}` flags in the messages summary, last assistant's reasoning_content, and the full outbound request. For debugging reasoning behavior only |
-| `REPLAY_REASONING_TEXT` | `True` | Replay the REAL reasoning text on tool-call continuations by monkey-patching Open WebUI's `get_reasoning_format` for pipe models. Off = placeholder forcing only (safe); on = richer continuation reasoning (~19% more per A/B probe) but depends on Open WebUI internals (fails open). **On by default** |
+| `DEBUG_LOG` | `False` | Transport diagnostics: full outbound request and response stream event counters |
 
-> **Validation**: `MAX_TOOL_CALLS_PER_TURN` must be **greater than**
-> `MAX_CONSECUTIVE_TOOL_CALLS` when both are enabled. Open WebUI rejects
-> the configuration otherwise.
+Feature valves live on the extracted filters (see their READMEs):
+[`tool_call_guard`](../../filters/tool_call_guard/README.md),
+[`deepseek_reasoning_replay`](../../filters/deepseek_reasoning/README.md) and
+[`attached_files_cleanup`](../../filters/attached_files_cleanup/README.md).
+
+> **Validation (tool_call_guard)**: `MAX_TOOL_CALLS_PER_TURN` must be
+> **greater than** `MAX_CONSECUTIVE_TOOL_CALLS` when both are enabled. The
+> filter's Pydantic validator rejects the configuration otherwise.
 
 ### Failed-retry cap (Open WebUI 0.13.5)
 
 Open WebUI 0.13.5 stops the 3rd identical call after two consecutive
-**failed** results (`tool_repetition_error()`), *before* the pipe is
-invoked, and then appends a final-answer user prompt
+**failed** results (`tool_repetition_error()`), *before* the tool guard
+filter runs, and then appends a final-answer user prompt
 (`final_answer_payload()`). The pipe's `_analyse()` stops at that trailing
 user message, so the loop guard does not fire and its notification/status
 pill is not shown for this case. The model receives Open WebUI's own
 "the same tool call failed twice" result and finishes with the collected
 results.
 
-`MAX_CONSECUTIVE_TOOL_CALLS` therefore governs the calls the pipe actually
-sees — notably **successful** repeats and the per-turn budget — not failed
+`MAX_CONSECUTIVE_TOOL_CALLS` therefore governs the calls the guard filter
+actually sees — notably **successful** repeats and the per-turn budget — not failed
 retries. This is accepted behaviour (OWUI owns failed-retry policy); see
 [`RISKS.md`](./RISKS.md) → ALG-R03.
 
 ### Tool search (Open WebUI 0.13.5)
 
 `ENABLE_TOOL_SEARCH` remains **disabled** (the Open WebUI default, and the
-deployment decision). If it is ever enabled, two pipe semantics change:
+deployment decision). If it is ever enabled, two tool-guard semantics change:
 
 - `TOOL_BLOCKLIST` is only a model-surface hint. `call_tool` resolves the
   target against `metadata["tools"]`, so a blocked tool can still be
@@ -134,13 +174,13 @@ deployment decision). If it is ever enabled, two pipe semantics change:
 Re-open both risks before turning tool search on; see
 [`RISKS.md`](./RISKS.md) → ALG-R01/R02.
 
-### User valves (Pipe.UserValves)
+### User valves (`tool_call_guard` `Filter.UserValves`)
 
-Configured per **user** (Open WebUI `UserValves`): on every request Open
-WebUI delivers the user's override to the pipe inside `__user__["valves"]`
-(a `Pipe.UserValves` instance). A value of `0` defers to the function's
-admin valve (`self.valves`, which Open WebUI fills with the stored admin
-configuration on every request).
+Configured per **user** on the `tool_call_guard` filter (Open WebUI
+`UserValves`): on every request Open WebUI delivers the user's override
+inside `__user__["valves"]` (a `Filter.UserValves` instance). A value of `0`
+defers to the filter's admin valve (`self.valves`, which Open WebUI fills
+with the stored admin configuration on every request).
 
 | Valve | Default | Description |
 |-------|---------|-------------|
@@ -158,7 +198,7 @@ per field) can violate the constraint at runtime — e.g. user
 `MAX_TOOL_CALLS_PER_TURN=3` over an admin `MAX_CONSECUTIVE_TOOL_CALLS=4`
 gives an effective `(3, 4)`. When that happens on a request with tool
 activity, a **rate-limited warning is logged** (once per 5 minutes per
-user, naming the user and the effective numbers) and the pipe continues:
+user, naming the user and the effective numbers) and the request continues:
 with `loop >= runaway` the loop threshold is effectively unreachable (the
 runaway cap fires first; a loop can only trip on an all-identical history
 at the boundary), so blocks are reported as `runaway`. Fix the admin or
@@ -184,8 +224,8 @@ routing only), this works inside the pipe for any gateway destination.
 By default the model only discovers the tool-call budget **reactively**: it
 keeps calling tools until the guard fires with
 `[Tool call budget exhausted]`. To let the model self-regulate **before**
-exhausting the budget, the pipe can substitute the effective limits into
-the workspace model's system prompt — no new valves, the admin valves stay
+exhausting the budget, the `tool_call_guard` filter substitutes the effective
+limits into the workspace model's system prompt — no new valves, the admin valves stay
 the single source of truth.
 
 ### Usage
@@ -216,7 +256,7 @@ the payload reaches the gateway:
   `_effective_limits()` resolution the guard enforces, so the prompt can
   never tell the model a budget different from the one applied.
 - **Per-user aware**: the admin valve is the base; a user's
-  `Pipe.UserValves` override (`> 0`) is substituted for that user's requests.
+  `Filter.UserValves` override (`> 0`) is substituted for that user's requests.
 - **Backwards compatible**: no tokens in the system prompt → no-op, payload
   unchanged.
 - **Cache-safe**: substitution is deterministic per valve state; between
@@ -250,7 +290,8 @@ the last user message, and the core's `add_file_context()` prepends one
 block per stored user message with files. Within a turn the same upload can
 be tagged twice (core + filter).
 
-The cleanup (`ATTACHED_FILES_CLEANUP`) collapses duplicates **within each
+The cleanup (`attached_files_cleanup` filter, valve `ATTACHED_FILES_CLEANUP`)
+collapses duplicates **within each
 user message** (one message = one turn) and keeps historical messages
 byte-stable between turns. Cache-safe: the history prefix stays
 byte-identical (deterministic, idempotent, fail-open).
@@ -270,8 +311,8 @@ byte-identical (deterministic, idempotent, fail-open).
 
 With the image filter at **v2.12.x**, pasted images are announced only in
 the turn they are pasted, and the filter converges on the current upload's
-UUID — the pipe's remaining job is collapsing the core's per-message block
-with the filter's current-turn block in the same message.
+UUID — `attached_files_cleanup` collapses the core's per-message block with
+the filter's current-turn block in the same message.
 
 See `DESIGN.md` §18 and `filters/image_filter/DESIGN.md` →
 "Attached-Files Accumulation" for details, and `EXAMPLE.md` for a
@@ -317,10 +358,10 @@ DeepSeek requires `reasoning_content` on **every** assistant message of a
 tool-calling history. When Open WebUI executes a tool call, it rebuilds the
 assistant `tool_calls` message from stored output items and omits
 `reasoning_content` (OpenAI-compatible providers — LiteLLM included — replay
-the reasoning without that field), and the request goes straight back to the
-pipe — filter inlets do **not** run on tool-call continuations. (Open WebUI
-0.13.5 does run filters' `request` hook there; the filters shipped here
-implement only `inlet`, so this pipe is still the last hop.)
+the reasoning without that field). Filter **inlets** do **not** run on
+tool-call continuations, but the `request` hook does (Open WebUI 0.13.5);
+`deepseek_reasoning_replay` runs there on every provider call, before
+`normalize_messages_for_model()` and before the pipe.
 
 This is the **DeepSeek API contract**, not a gateway quirk: LiteLLM itself
 warns about it (`transformation.py`, "DeepSeek thinking mode"):
@@ -330,8 +371,8 @@ warns about it (`transformation.py`, "DeepSeek thinking mode"):
 > blank reasoning chain for this turn, which may silently degrade multi-turn
 > response quality.
 
-The pipe forces the field on every outbound payload once tool-calling is in
-scope (request `tools` or tool-call history):
+`deepseek_reasoning_replay` forces the field on every outbound payload once
+tool-calling is in scope (request `tools` or tool-call history):
 
 - `reasoning_content` is set to `" "` (single space) when missing or empty —
   enough for DeepSeek to keep reasoning, and exactly the placeholder LiteLLM
@@ -344,15 +385,15 @@ scope (request `tools` or tool-call history):
 The forcing above can only inject a placeholder: Open WebUI discards the real
 reasoning text when rebuilding assistant history for OpenAI-compatible
 models (`get_reasoning_format` returns `None` — verified in the open-webui
-source). The pipe monkey-patches `get_reasoning_format` (default:
-`REPLAY_REASONING_TEXT` on) so pipe models replay the REAL text as
+source). `deepseek_reasoning_replay` monkey-patches `get_reasoning_format`
+(default: `REPLAY_REASONING_TEXT` on) so pipe models replay the REAL text as
 `reasoning_content` (scoped to pipe models, fails open, idempotent). A/B
 probe against LiteLLM (`probes/litellm/03_replay_ab.py`): both modes reason
 on every continuation (8/8), but with the real text the continuation
 reasoning is ~19% richer and continues the previous chain instead of
 re-deriving from scratch. Trade-off: depends on Open WebUI private internals
 (`middleware.get_reasoning_format`); a future Open WebUI release can break or
-supersede it — the pipe then degrades to placeholder forcing (rate-limited
+supersede it — the filter then degrades to placeholder forcing (rate-limited
 warning). Since v2.17.10 that warning is evidence-based: it fires only when
 no assistant in the tool-call history carried a `reasoning_content` field
 before forcing, the patch was not just installed by this request, and
@@ -372,26 +413,31 @@ payload, based on the assumption that Open WebUI injects that field on
 server-side tool-call continuations. That assumption is **false** — the field
 is the user's explicit choice — and the strip silently annulled the user's
 option to run the model without reasoning. The strip was removed; the pipe now
-forwards `thinking` unchanged.
+forwards `thinking` unchanged (the filter does not touch it).
 
 ## Architecture
 
-### Why a Pipe instead of a Filter?
+### Why a Pipe + request filters?
 
-| Capability | Filter (`inlet`) | Pipe (`pipe`) |
-|-----------|:----------------:|:--------------:|
-| Called on each tool-call iteration | ✅ | ✅ |
-| Detect consecutive duplicates | ✅ | ✅ |
-| Inject warning messages | ✅ | ✅ |
-| **Remove tools from body** | ❌ Unreliable | ✅ **Definitive** |
-| **Skip LLM call / force-terminate** | ❌ Must return body | ✅ Returns string (soft-block preferred) |
+Since Open WebUI's filter `request` hook runs on every provider call
+(including tool-call continuations, approval/resume and final-answer
+requests), request body transformations belong in self-contained **request
+filters**:
+
+| Capability | Request filter (`request`) | Pipe (`pipe`) |
+|-----------|:--------------------------:|:-------------:|
+| Called on every provider call / tool-call continuation | ✅ | ✅ |
+| Analyse tool calls, replace tool result, inject warnings | ✅ | ✅ |
+| Remove tools from body (`body["tools"][:]`) | ✅ | ✅ |
 | **Manifold** (dynamic model discovery) | ❌ | ✅ |
-| **Proxy + prefix stripping** | ❌ | ✅ |
+| **Gateway proxy + prefix stripping** | ❌ | ✅ |
+| **SSE stream filtering** | ❌ | ✅ |
+| **Skip LLM call / return a string (force-terminate)** | ❌ Must return body | ✅ (future admin-only escape hatch) |
 
-Since [commit 5064506](https://github.com/open-webui/open-webui/commit/5064506de4eb6c0aae560c82b79fcf8f1a56c123),
-both Filters and Pipes run on every tool-call iteration. Only a Pipe can
-**definitively remove tools** from the request body and **skip the LLM
-call entirely** when needed.
+The pipe remains for the capabilities only a Pipe provides: manifold model
+discovery, direct `httpx` gateway proxy with templated headers/auth, SSE
+filtering, and the possible future hard force-terminate (admin-only valve,
+default `False`). The request transformations run in filters before the pipe.
 
 ### Router bypass
 
@@ -409,17 +455,17 @@ to the gateway via `httpx.AsyncClient`:
 
 ## Compatibility
 
-Validated against Open WebUI **0.11.1** + LiteLLM (`http://litellm.private`)
+Validated against Open WebUI **0.13.5** + LiteLLM (`http://litellm.private`)
 + DeepSeek **v4 flash/pro** (Claude Haiku 4.5 is exposed by the gateway but
-not validated with this pipe):
+not validated with this stack):
 
 - LiteLLM emits standard OpenAI-compatible responses: `reasoning_content` in
   both non-stream messages and stream deltas — no field normalization
   needed (the Bifrost-specific `reasoning`/`reasoning_details` handling was
   removed in v2.17.0).
 - LiteLLM warns when a tool-call continuation replays an assistant without
-  `reasoning_content` (blank reasoning chain) — the pipe's forcing step
-  exists for exactly that.
+  `reasoning_content` (blank reasoning chain) — the reasoning replay filter's
+  forcing step exists for exactly that.
 
 ### Open WebUI 0.13.5
 
@@ -442,12 +488,29 @@ pipes/agent_loop_guard/
 ├── RISKS.md               # 0.13.5 risk register (per-risk decisions)
 ├── DESIGN.md              # Full design document (reference)
 ├── EXAMPLE.md             # Before/after walkthrough
-├── agent_loop_guard.py    # Single-file pipe
-└── tests/                 # Unit tests (attached-files cleanup, reasoning forcing, replay patch)
+├── agent_loop_guard.py    # Single-file pipe (manifold + transport)
+└── tests/                 # Pipe transport tests (+ README)
+
+filters/
+├── attached_files_cleanup/
+│   ├── attached_files_cleanup.py
+│   ├── README.md
+│   └── tests/
+├── deepseek_reasoning/
+│   ├── deepseek_reasoning_replay.py
+│   ├── deepseek_thinking_default_off.py
+│   ├── deepseek_reasoning_effort_filter.py
+│   ├── README.md
+│   └── tests/
+└── tool_call_guard/
+    ├── tool_call_guard.py
+    ├── README.md
+    └── tests/
 ```
 
-The pipe is a single Python file because Open WebUI Functions are stored
-as a single source blob in the database. No `__init__.py`, no package.
+Each Open WebUI Function is a single self-contained Python file because
+Open WebUI stores each function as one source blob and executes it standalone
+(`exec`). No sibling imports, no `__init__.py`, no package.
 
 ## License
 

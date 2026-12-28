@@ -1,4 +1,4 @@
-"""Unit tests for valve resolution in agent_loop_guard.
+"""Unit tests for valve resolution in the tool_call_guard filter.
 
 Covers the fix for the "UserValves is inert" discrepancy: Open WebUI
 delivers per-user pipe valves under `__user__["valves"]` (verified in
@@ -20,8 +20,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import agent_loop_guard as alg  # noqa: E402
-from agent_loop_guard import Pipe  # noqa: E402
+import tool_call_guard as alg  # noqa: E402
+from tool_call_guard import Filter  # noqa: E402
 
 import pytest  # noqa: E402
 
@@ -33,12 +33,12 @@ def _reset_rate_limit_slots():
     yield
 
 
-def _pipe(admin_max: int = 15, admin_loop: int = 4) -> Pipe:
-    """Fresh Pipe whose admin valves are (admin_max, admin_loop).
+def _pipe(admin_max: int = 15, admin_loop: int = 4) -> Filter:
+    """Fresh Filter whose admin valves are (admin_max, admin_loop).
 
     Mirrors Open WebUI: `instance.valves = Valves(**stored_admin_config)`.
     """
-    p = Pipe()
+    p = Filter()
     p.valves = p.Valves(
         MAX_TOOL_CALLS_PER_TURN=admin_max,
         MAX_CONSECUTIVE_TOOL_CALLS=admin_loop,
@@ -86,18 +86,18 @@ def _turn(n_calls: int, identical: bool = True) -> dict:
 
 def test_admin_zero_runaway_is_valid_config():
     # The documented "0 = disabled" must survive Pydantic validation.
-    v = Pipe.Valves(MAX_TOOL_CALLS_PER_TURN=0, MAX_CONSECUTIVE_TOOL_CALLS=4)
+    v = Filter.Valves(MAX_TOOL_CALLS_PER_TURN=0, MAX_CONSECUTIVE_TOOL_CALLS=4)
     assert v.MAX_TOOL_CALLS_PER_TURN == 0
 
 
 def test_admin_nonzero_config_respected():
-    v = Pipe.Valves(MAX_TOOL_CALLS_PER_TURN=8, MAX_CONSECUTIVE_TOOL_CALLS=4)
+    v = Filter.Valves(MAX_TOOL_CALLS_PER_TURN=8, MAX_CONSECUTIVE_TOOL_CALLS=4)
     assert v.MAX_TOOL_CALLS_PER_TURN == 8
 
 
 def test_admin_config_rejects_runaway_le_loop():
     with pytest.raises(Exception):  # pydantic ValidationError
-        Pipe.Valves(MAX_TOOL_CALLS_PER_TURN=4, MAX_CONSECUTIVE_TOOL_CALLS=6)
+        Filter.Valves(MAX_TOOL_CALLS_PER_TURN=4, MAX_CONSECUTIVE_TOOL_CALLS=6)
 
 
 def test_admin_disabled_runaway_still_allows_loop_guard():

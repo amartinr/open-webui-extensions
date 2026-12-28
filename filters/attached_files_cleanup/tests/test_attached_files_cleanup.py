@@ -1,4 +1,4 @@
-"""Unit tests for the cache-safe <attached_files> cleanup in agent_loop_guard.
+"""Unit tests for the cache-safe <attached_files> cleanup in the attached_files_cleanup filter.
 
 The cleanup is a pure function of the payload: it must be deterministic,
 idempotent, and keep the history prefix byte-stable between consecutive
@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agent_loop_guard import (
+from attached_files_cleanup import (
     _build_block,
     _cleanup_attached_files,
     _collect_image_uuids,

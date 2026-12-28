@@ -1,7 +1,16 @@
 # Design Document: Agent Loop Guard
 
-**Version:** 3.1  
-**Based on:** `agent_loop_guard.py` (current implementation)
+**Version:** 4.0
+**Based on:** `agent_loop_guard.py` v3.0.0 (manifold + transport) and the
+extracted request filters (`attached_files_cleanup`,
+`deepseek_reasoning_replay`, `tool_call_guard`)
+
+> **Refactor note (v3.0.0):** the request transformations described in this
+> document now live in three self-contained global **request filters** that
+> run on every provider call before the pipe (priorities 10/20/30). The pipe
+> keeps only Manifold + Transport. Filter code lives in
+> `filters/attached_files_cleanup/`, `filters/deepseek_reasoning/` and
+> `filters/tool_call_guard/`.
 
 ---
 
@@ -14,35 +23,38 @@ that instructs the agent to stop repeating or summarise.
 
 ---
 
-## 2. Why a Pipe Instead of a Filter
+## 2. Why a Pipe + Request Filters
 
-Open WebUI offers two extensibility mechanisms that could intercept the LLM
-request path:
+Open WebUI offers two extensibility mechanisms that intercept the LLM
+request path. Since Open WebUI 0.13.5 the filter **`request` hook runs on
+every provider call**, including tool-call continuations, approval/resume and
+final-answer requests (inlet filters still run only once per user turn).
 
-| Capability | Filter (`inlet`) | Pipe (`pipe`) |
-|-----------|:----------------:|:--------------:|
-| Called on each tool-call iteration | ✅ | ✅ |
-| Detect consecutive duplicates | ✅ | ✅ |
-| Inject warning messages | ✅ | ✅ |
-| **Remove tools from body** | ❌ Unreliable | ✅ **Definitive** |
-| **Skip LLM call / force-terminate** | ❌ Must return body | ✅ Returns string (soft-block preferred) |
+| Capability | Request filter (`request`) | Pipe (`pipe`) |
+|-----------|:--------------------------:|:-------------:|
+| Called on every provider call / tool-call continuation | ✅ | ✅ |
+| Detect consecutive duplicates / inject guard messages | ✅ | ✅ |
+| Remove tools from body (`body["tools"][:]`) | ✅ | ✅ |
 | **Manifold** (dynamic model discovery) | ❌ | ✅ |
-| **Proxy + prefix stripping** | ❌ | ✅ |
+| **Proxy + prefix stripping + SSE filtering** | ❌ | ✅ |
+| **Skip LLM call / return a string (force-terminate)** | ❌ Must return body | ✅ (future admin-only escape hatch) |
 
-Since [commit 5064506](https://github.com/open-webui/open-webui/commit/5064506de4eb6c0aae560c82b79fcf8f1a56c123),
-both Filters and Pipes are invoked on every tool-call iteration. However,
-only a Pipe can **definitively remove tools** from the request body (via
-in-place slice assignment that survives the middleware's shallow copy),
-**skip the LLM call entirely**, and act as a **manifold proxy** with
-dynamic model discovery.
+The refactor therefore keeps the pipe for manifold discovery, the direct
+`httpx` gateway proxy with templated headers/auth, `_stream()` SSE filtering,
+and the possible future hard force-terminate. The request transformations are
+self-contained global filters: `attached_files_cleanup` (priority 10),
+`deepseek_reasoning_replay` (20) and `tool_call_guard` (30). They gate on
+`__model__["pipe"]` and the resolved model id
+(`__model__.info.base_model_id or body["model"]`) and are fail-open
+(`tool_call_guard` logs a critical rate-limited warning and degrades to open).
 
 ---
 
 ## 3. Core Mechanism
 
-The pipe sits between Open WebUI and the LLM gateway. On every tool-call
-iteration, the middleware calls `pipe()` with the accumulated message history.
-The pipe:
+The filters sit between Open WebUI's history reconstruction and the pipe.
+On every provider call, the middleware invokes the `request` filters with the
+accumulated message history; `tool_call_guard` then:
 
 1. **Analyses** the current turn's tool calls using `_analyse()` — scans
    backwards from the end of messages until the last user message, collects
@@ -53,8 +65,9 @@ The pipe:
    to the gateway so the LLM receives the instruction.
 3. **Does not remove tools from the body or metadata** — relies on the guard
    message to steer the LLM. If the LLM ignores the instruction and repeats,
-   the guard fires again on the next iteration (the guarded call is tracked
-   via its `tool_call_id`).
+   the guard fires again on the next iteration. On Open WebUI 0.13.5 the
+   guard marker does not persist into the next iteration (see §6.2), so the
+   guard simply re-fires on every repeated call.
 
 ### Why result replacement instead of tool removal?
 
@@ -192,19 +205,35 @@ while tool_calls and (iterations < CHAT_RESPONSE_MAX_TOOL_CALL_ITERATIONS):
 
 The model ID retains its pipe prefix, so every iteration routes through `pipe()`.
 
-### 6.2 `body["messages"]` is ephemeral for appending, but message dicts are shared
+### 6.2 `body["messages"]` is rebuilt per iteration; tool messages are shallow-copied (Open WebUI 0.13.5)
 
-`body["messages"]` is a **new list** on every iteration. However, each message
-dict inside is the **same object** as the previous iteration. This means
-**in-place mutation of a message's `content` field** (what the guard does)
-**does** survive to the next iteration — the same dict is referenced by the
-new list.
+`body["messages"]` is a **new list** on every iteration, rebuilt from the
+stored chat output. In 0.13.5, `process_messages_with_output` reconstructs
+tool messages with `dict(message)` (`middleware.py:2062`), i.e. shallow
+copies, and the assistant messages are rebuilt from output items too. An
+in-place mutation of a message's `content` made by a request filter (the
+guard result replacement, cleanup normalization, etc.) therefore applies to
+**that outbound request only**; it does not survive into the next
+iteration's rebuilt history.
+
+Consequences for the guard:
+
+- `GUARD_MARKER` written into the last tool result is only visible to the
+  current outbound call. On the next continuation `_analyse()` finds no
+  marker, so the `guarded_ids` grace period does not apply and the guard
+  re-fires on every subsequent repeated call.
+- This behavior matches the pre-refactor pipe (also true there) and is
+  refactor-neutral; the guard re-fire is expected and must be validated in
+  live integration.
+- `attached_files_cleanup` is deterministic and idempotent and re-runs on the
+  freshly rebuilt payload each request; historical messages remain
+  byte-stable so the prefix cache is preserved.
 
 ---
 
 ## 7. Tool-Call Analysis
 
-### 7.1 `_analyse()` — Single-pass analysis
+### 7.1 `_analyse()` (`tool_call_guard`) — Single-pass analysis
 
 ```python
 def _analyse(self, body: dict, user_valves=None, user_id=None) -> tuple[bool, str | None, str, int, int]:
@@ -385,7 +414,7 @@ counter so the user knows how many tool calls remain.
 > delivers them in `__user__["valves"]` on every request.
 > A user valve value of `0` means "use admin default".
 
-### Admin valves (Pipe.Valves)
+### Admin valves (`tool_call_guard` Filter.Valves)
 
 | Valve | Default | Description |
 |-------|---------|-------------|
@@ -403,7 +432,7 @@ counter so the user knows how many tool calls remain.
 `@model_validator`. If runaway is ≤ loop, the configuration is rejected with
 a clear error message.
 
-### User valves (Pipe.UserValves)
+### User valves (`tool_call_guard` Filter.UserValves)
 
 | Valve | Default | Description |
 |-------|---------|-------------|
@@ -573,10 +602,13 @@ block in its turn (v2.4.0).
 
 ### Interaction with the tool-call loop
 
-The cleanup mutates message dicts **in place** (same objects that survive
-the middleware's shallow copies, exactly like the guard does). It is
-**idempotent**: re-running it on an already-cleaned list is a no-op, so
-tool-call iterations re-submitting the shared history stay consistent.
+The cleanup runs in the `attached_files_cleanup` **request filter** and
+mutates the current request's message dicts in place. Since Open WebUI 0.13.5
+rebuilds history per iteration (tool messages are shallow-copied, see §6.2),
+the transformation applies to the outbound request; it is **deterministic and
+idempotent**, so re-running it on the rebuilt history produces the same
+byte-stable result and tool-call iterations stay consistent for prefix
+caching.
 
 ### Valve
 
@@ -693,7 +725,7 @@ the pipe substitution must be idempotent and cheap.
 - `Pipe._effective_limits(user_valves)` resolves the effective pair — the
   SAME single source of truth `_analyse()` uses for the guard thresholds —
   so prompt numbers and enforcement can never disagree. Per-user overrides
-  (`Pipe.UserValves`, `> 0` wins, `0` defers) apply per request.
+  (`tool_call_guard` `Filter.UserValves`, `> 0` wins, `0` defers) apply per request.
 - Module-level `_resolve_budget_tokens_in_system_prompt(messages, max_calls,
   max_consecutive)` replaces the tokens in `role:"system"` string messages
   only (multimodal list content skipped defensively). Effective limit `0`

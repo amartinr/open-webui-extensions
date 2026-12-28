@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agent_loop_guard import (
+from deepseek_reasoning_replay import (
     _reasoning_replay_snapshot,
     _should_warn_replay_ineffective,
     _thinking_disabled,

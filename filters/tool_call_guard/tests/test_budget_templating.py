@@ -1,9 +1,9 @@
-"""Unit tests for the system-prompt budget templating in agent_loop_guard.
+"""Unit tests for the system-prompt budget templating in the tool_call_guard filter.
 
 Covers the feature that substitutes {{MAX_TOOL_CALLS_PER_TURN}} /
 {{MAX_CONSECUTIVE_TOOL_CALLS}} in the model's system prompt with the
 EFFECTIVE guard limits (admin valve, overridden per user via
-Pipe.UserValves) before the payload is forwarded to the gateway. The
+Filter.UserValves) before the payload is forwarded to the gateway. The
 substitution uses the same `_effective_limits()` source as `_analyse()`, so
 the numbers the model sees can never disagree with the thresholds the guard
 enforces.
@@ -16,17 +16,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agent_loop_guard import (  # noqa: E402
+from tool_call_guard import (  # noqa: E402
     _SYSTEM_TOKEN_MAX_CALLS,
     _SYSTEM_TOKEN_MAX_CONSECUTIVE,
     _resolve_budget_tokens_in_system_prompt,
-    Pipe,
+    Filter,
 )
 
 
-def _pipe(admin_max: int = 15, admin_loop: int = 4) -> Pipe:
-    """Fresh Pipe whose admin valves are (admin_max, admin_loop)."""
-    p = Pipe()
+def _pipe(admin_max: int = 15, admin_loop: int = 4) -> Filter:
+    """Fresh Filter whose admin valves are (admin_max, admin_loop)."""
+    p = Filter()
     p.valves = p.Valves(
         MAX_TOOL_CALLS_PER_TURN=admin_max,
         MAX_CONSECUTIVE_TOOL_CALLS=admin_loop,

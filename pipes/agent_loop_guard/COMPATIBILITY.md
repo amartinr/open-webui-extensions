@@ -1,6 +1,8 @@
 # Agent Loop Guard — Open WebUI 0.13.5 compatibility audit
 
 Scope: `agent_loop_guard.py` v2.17.9 against Open WebUI **v0.13.5**
+(historical pre-split audit; v3.0.0 keeps only Manifold + Transport, while
+the request transformations moved to the three request filters)
 (commit `926f826`, `package.json` → `0.13.5`), compared with the previously
 validated **v0.11.1**.
 
@@ -34,7 +36,7 @@ Per-risk decisions and follow-up work are tracked in
 |---|---|---|
 | `pipe(body, __user__, __metadata__, __event_emitter__, __request__)` | same params built in `backend/open_webui/functions.py:196-270` | ✅ |
 | `self.valves` replaced with stored admin valves per request | `functions.py:53-70` | ✅ |
-| User valves under `__user__["valves"]` as `Pipe.UserValves` | `functions.py:205-214` | ✅ |
+| User valves under `__user__["valves"]` as `Pipe.UserValves` (now `Filter.UserValves` on `tool_call_guard`) | `functions.py:205-214` | ✅ |
 | Pipe model dict: `owned_by="openai"`, truthy `pipe` key | `functions.py:72-151`; workspace models inherit them in `utils/models.py:265-292` | ✅ |
 | `open_webui.utils.middleware.get_reasoning_format(model)` | `utils/middleware.py:1960`; still returns `None` for pipe models (the patch's trigger) | ✅ |
 | Hard-coded `backend/open_webui/utils/middleware.py` call sites call the module global (patch effective) | 9 call sites, all in `middleware.py` | ✅ |
@@ -262,7 +264,7 @@ $ OWUI_BACKEND=/work/open-webui/backend \
 
 # regression against the previously validated source
 $ OWUI_BACKEND=/tmp/owui-0.11.1/backend \
-  python -m pytest pipes/agent_loop_guard/tests/test_reasoning_replay_ab.py -q
+  python -m pytest filters/deepseek_reasoning/tests/test_reasoning_replay_ab.py -q
 8 passed
 ```
 

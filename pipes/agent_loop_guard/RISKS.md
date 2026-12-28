@@ -93,10 +93,10 @@ Tool search is a new, opt-in subsystem (`ENABLE_TOOL_SEARCH`, default
 - `metadata["tools"]` — not `body["tools"]` — is what
   `resolve_tool_call()` / `execute_tool_call()` consult.
 
-### Why it matters to the pipe
+### Why it matters to the guard
 
-`_apply_tool_blocklist()` (`agent_loop_guard.py:975`) only removes names
-from `body["tools"]`. In 0.11.1 the model could not see a blocked tool, so
+`_apply_tool_blocklist()` (`filters/tool_call_guard/tool_call_guard.py`) only
+removes names from `body["tools"]`. In 0.11.1 the model could not see a blocked tool, so
 the blocklist was effectively advisory but not reachable in normal use. In
 0.13.5 with tool search on, the model can discover the blocked tool through
 `search_tools` and invoke it through `call_tool`; execution will find it in
@@ -174,12 +174,12 @@ results back into **one** assistant tool call and **one**
 `function_call_output` containing `{"results": [...]}`
 (`utils/misc.py:394-456`).
 
-### Why it matters to the pipe
+### Why it matters to the guard
 
 - `_analyse()` counts the merged `call_tool` as **one** call, so
   `MAX_TOOL_CALLS_PER_TURN` measures provider calls, not executed sub-calls.
-- When the guard fires, `pipe()` replaces the last `role="tool"` message
-  (`agent_loop_guard.py:1319-1335`). With a merged batch that message holds
+- When the guard fires, `tool_call_guard.request()` replaces the last
+  `role="tool"` message (`filters/tool_call_guard/tool_call_guard.py`). With a merged batch that message holds
   **all** sub-results, so replacing it discards the entire batch's work.
 
 ### Impact if unchanged
@@ -238,9 +238,9 @@ consecutive failures. When a round is blocked, `stop_reason` is set and
 `final_answer_payload()` (`utils/tool_calling.py:335`) appends a user
 message and sets `tool_choice="none"` before the next call.
 
-### Why it matters to the pipe
+### Why it matters to the guard
 
-`_analyse()` (`agent_loop_guard.py:1079`) scans backwards from the end of
+`_analyse()` (`filters/tool_call_guard/tool_call_guard.py`) scans backwards from the end of
 `messages` and stops at the first `role="user"`. On the forced final-answer
 request the appended user message is the last message, so the pipe sees no
 tool history and does not block. Open WebUI's own error message reaches the
@@ -285,9 +285,9 @@ budget. README updated to describe the effective scope of
 - 2026-12-10 — Accepted (option 1). No pipe code change; documented in the
   component README. Failed identical retries are Open WebUI's policy; the
   pipe covers successful repeats and the per-turn budget.
-- Follow-up (non-blocking): the admin UI `Field` description in
-  `agent_loop_guard.py` still carries the old wording; update it with the
-  next pipe release (no behavior change).
+- Follow-up (non-blocking): the admin UI `Field` description in the
+  `tool_call_guard` filter carries the wording about successful repeats
+  (Open WebUI owns failed-retry policy).
 
 ---
 
